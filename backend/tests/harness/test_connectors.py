@@ -1,5 +1,5 @@
 """`add-config-first-agent-harness` tasks 6.2, 6.4 and 6.5 (plus the kb_search unit tests of 10.2): the MCP connector
-client against real stdio servers - the UNMODIFIED `agents/routing_mcp` server, the reference knowledge base and a
+client against real stdio servers - the `harness/connectors/routing_mcp` server, the reference knowledge base and a
 deliberately flaky test server - and the runtime's mediation of tool calls (spec `agent-harness-connectors`)."""
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT))
 from harness.connectors.kb_search import server as kb  # noqa: E402
 
 ROUTING = ConnectorTarget("routing-rules", "mcp_stdio",
-                          {"interpreter": "agents_venv", "args": ["-m", "routing_mcp.server"], "cwd": "agents"},
+                          {"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
                           ("resolve_route",), {}, 30.0, True)
 FLAKY_CFG = {"interpreter": "backend", "args": ["-m", "tests.harness.mcp_servers.flaky_server"], "cwd": "backend"}
 FLAKY_TOOLS = ("echo", "slow", "crash", "credential_fingerprint", "env_names")

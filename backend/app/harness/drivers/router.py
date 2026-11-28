@@ -132,7 +132,7 @@ def merge_complexity(classification: dict, args: dict, problem: str) -> dict:
     return {**classification, "complexity": {"label": complexity, "confidence": 1.0, "source": source}}
 
 
-# ------------------------------------------------------------------ inline rules (port of routing_mcp.server.resolve)
+# ------------------------------------------------------------------ inline rules (port of harness.connectors.routing_mcp.server.resolve)
 def resolve_inline(classification: dict[str, dict], rules: list[dict], default: dict) -> dict[str, Any]:
     for rule in rules:
         task_result = classification.get(rule["task"])

@@ -1,4 +1,4 @@
-# Routing-mapping config for routing_mcp/server.py's `resolve_route` tool (task 1.2, design.md Decision 7).
+# Routing-mapping config for harness/connectors/routing_mcp/server.py's `resolve_route` tool (task 1.2, design.md Decision 7).
 #
 # An ordered list of rules - first match wins. Each rule names a classifier `task` (one of the keys the
 # context-classifier service's `/classify` response's `results` object has, e.g. `ag_news`, `spam`) and the

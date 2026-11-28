@@ -15,6 +15,7 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "agents"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # harness/connectors/routing_mcp
 
 import classifier_router_agent as router_agent  # noqa: E402
 from eval_agent_sdk import AgentClient  # noqa: E402
@@ -343,7 +344,7 @@ def test_routing_decision_falls_back_to_the_heuristic_when_complexity_is_missing
 
 def test_capital_of_finland_resolves_to_the_chatbot_end_to_end_through_the_real_routes():
     """The reported bug: topic-only routing sent this to the reasoning agent."""
-    from routing_mcp.server import load_routes, resolve
+    from harness.connectors.routing_mcp.server import load_routes, resolve
 
     llm = _SequencedLLM([_FakeAIResponse([{"name": "resolve_route", "id": "1", "args": {
         "classification": {"ag_news": {"label": "Sci-Tech", "confidence": 0.6}}}}])])

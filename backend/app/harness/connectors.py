@@ -48,8 +48,9 @@ class StdioConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     # `agents_venv`: the reference agents' interpreter, resolved exactly like the playground resolves it, so a
-    # connector such as `agents/routing_mcp` runs with its own dependencies; `backend`: this process's interpreter.
-    # With an interpreter, `args` follow it (e.g. ["-m", "routing_mcp.server"]); without one, `command` is required.
+    # connector such as an `agents/` script runs with its own dependencies; `backend`: this process's interpreter.
+    # With an interpreter, `args` follow it (e.g. ["-m", "harness.connectors.routing_mcp.server"]); without one,
+    # `command` is required.
     interpreter: Literal["agents_venv", "backend"] | None = None
     command: str | None = None
     args: list[str] = []

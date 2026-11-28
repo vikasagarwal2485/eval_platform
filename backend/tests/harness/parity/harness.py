@@ -9,7 +9,7 @@ same input against the same scripted model, classifier and tool responses:
   `ChatOpenAI` routing LLM, the classifier call, the routing tool, the hand-off spawns), its events captured through a
   stub `AgentClient` transport and its spans through an in-memory exporter;
 - **hosted side**: the reference spec run by the real runtime against a `FakeGateway` answering with the same
-  replies, the real routing connector (the untouched `agents/routing_mcp` server) and an in-memory exporter.
+  replies, the real routing connector (the `harness/connectors/routing_mcp` server) and an in-memory exporter.
 
 `compare` normalises both (ids, timestamps and `harness.*` attributes dropped) and asserts equality of the
 `turn.start` fields, the `turn.end` status / output / error presence / models / tokens / cost / thinking, the ordered
@@ -35,12 +35,14 @@ from tests.harness.fakes import FakeGateway, Reply, classifier_transport, runtim
 AGENTS = Path(__file__).resolve().parents[4] / "agents"
 if str(AGENTS) not in sys.path:
     sys.path.insert(0, str(AGENTS))
+if str(AGENTS.parent) not in sys.path:
+    sys.path.insert(0, str(AGENTS.parent))  # the repository root (harness/connectors/routing_mcp)
 
 import chatbot  # noqa: E402
 import classifier_router_agent as router_script  # noqa: E402
 import reasoning_agent  # noqa: E402
 from eval_agent_sdk import AgentClient  # noqa: E402
-from routing_mcp.server import load_routes, resolve  # noqa: E402
+from harness.connectors.routing_mcp.server import load_routes, resolve  # noqa: E402
 
 VOLATILE_EVENT_FIELDS = {"event_id", "ts", "session_id", "turn_id", "trace_id"}
 HARNESS_ATTRS = {"harness.run_id", "harness.revision", "harness.spec_hash", "harness.traffic", "harness.data_classification",

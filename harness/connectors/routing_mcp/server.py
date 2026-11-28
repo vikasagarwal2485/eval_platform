@@ -15,12 +15,12 @@ result; a rule without `min_confidence` is ungated, matching on label alone as b
 extended by editing `routes.yaml` alone, with no change here or in the orchestrator agent's own code
 (`routes.yaml` is read fresh on every call, never cached).
 
-Runs as a standalone MCP server over stdio, spawned as a subprocess by `classifier_router_agent.py`
-(design.md Decision 6: a real, separate-process MCP server, not a long-running network service or a plain
-in-process tool).
+Runs as a standalone MCP server over stdio, spawned as a subprocess by `agents/classifier_router_agent.py`
+and by the platform as the `routing-rules` harness connector (design.md Decision 6: a real, separate-process MCP
+server, not a long-running network service or a plain in-process tool).
 
-Usage (spawned automatically by the router agent; rarely run by hand):
-    python -m routing_mcp.server
+Usage (spawned automatically; rarely run by hand), from the repository root:
+    python -m harness.connectors.routing_mcp.server
 """
 
 from __future__ import annotations

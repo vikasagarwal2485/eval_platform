@@ -1,5 +1,6 @@
 """`add-config-first-agent-harness` task 1.1: the backend's `mcp` pin must match the agents venv's, so the hosted
-runtime's connector client and the `agents/routing_mcp` server it talks to always speak the same protocol version
+runtime's connector client and the script agents' (which spawn `harness/connectors/routing_mcp` with the agents venv)
+always speak the same protocol version
 (design.md Risks: "`mcp` backend dependency drift against the agents venv")."""
 
 from __future__ import annotations

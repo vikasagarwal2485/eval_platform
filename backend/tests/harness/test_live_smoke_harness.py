@@ -55,7 +55,7 @@ def test_reference_router_routes_live_traffic_to_the_right_hosted_agents(session
                                               "base_url": env["EVAL_LIVE_CLASSIFIER_URL"]}).status_code in (200, 201)
         c.post("/api/harness/connectors", json={
             "name": "routing-rules", "transport": "mcp_stdio",
-            "stdio": {"interpreter": "agents_venv", "args": ["-m", "routing_mcp.server"], "cwd": "agents"},
+            "stdio": {"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
             "tools": ["resolve_route"]})
         ids = {}
         for name in ("chatbot", "reasoning", "router"):

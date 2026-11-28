@@ -147,8 +147,11 @@ def classify(classifier_url: str, problem: str, *, timeout: float = 30.0) -> dic
 def _mcp_server_params() -> StdioServerParameters:
     """The routing-mapping MCP server, spawned as a subprocess over stdio (design.md Decision 6) - this
     agent is the MCP client and owns that subprocess's lifecycle for exactly as long as resolving one turn's
-    routing decision takes."""
-    return StdioServerParameters(command=sys.executable, args=["-m", "routing_mcp.server"], cwd=str(AGENTS_DIR))
+    routing decision takes. The server lives in the repository's `harness/connectors/routing_mcp`, so it is run
+    from the repository root."""
+    return StdioServerParameters(
+        command=sys.executable, args=["-m", "harness.connectors.routing_mcp.server"], cwd=str(AGENTS_DIR.parent)
+    )
 
 
 async def _call_resolve_route(classification: dict) -> dict:

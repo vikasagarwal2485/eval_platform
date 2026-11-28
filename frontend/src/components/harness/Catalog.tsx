@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ApiError } from '../../api/client';
 import {
+  useAudit,
   routingExportUrl,
   useCatalog,
   useCatalogVersions,
@@ -140,7 +141,52 @@ export function CatalogSection({ name = 'tasks' }: { name?: string }) {
           </ul>
         </section>
       )}
+      <CatalogAudit name={name} />
     </div>
+  );
+}
+
+/** Who changed the catalog and when: its control-plane audit events (seed and every saved version), including the
+ * routers an accepted change stranded. */
+function CatalogAudit({ name }: { name: string }) {
+  const { data } = useAudit('catalog');
+  const events = (data ?? []).filter((e) => e.target_id === name);
+  if (!events.length) return null;
+  return (
+    <section className="card" aria-label="Catalog audit log">
+      <h2>Audit log</h2>
+      <ul className="list-tight">
+        {events.map((e) => {
+          const d = e.details as {
+            version?: number;
+            previous_version?: number | null;
+            impact_accepted?: boolean;
+            impacted_agents?: { agent: string; revision: number }[];
+          };
+          return (
+            <li key={e.id} className="small">
+              {fmtDate(e.ts)} <strong>{e.actor}</strong> <code>{e.action}</code>
+              {d.version != null && (
+                <>
+                  {' '}
+                  - version {d.previous_version != null ? `${d.previous_version} -> ` : ''}
+                  {d.version}
+                </>
+              )}
+              {d.impact_accepted && ' '}
+              {d.impact_accepted && (
+                <span className="badge warn">
+                  impact accepted
+                  {d.impacted_agents?.length
+                    ? `: ${d.impacted_agents.map((x) => `${x.agent} r${x.revision}`).join(', ')}`
+                    : ''}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 

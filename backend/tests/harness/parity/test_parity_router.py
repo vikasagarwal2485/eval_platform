@@ -1,6 +1,6 @@
 """Router parity (`add-config-first-agent-harness` task 10.7): `agents/classifier_router_agent.py` vs
 `harness/reference/router.yaml`, with the hosted router resolving routes through the real, unmodified
-`agents/routing_mcp` server registered as the `routing-rules` connector.
+`harness/connectors/routing_mcp` server registered as the `routing-rules` connector.
 
 Documented deviation D12.2: a hand-off is an in-process child invocation instead of a subprocess. The router's own
 turn - the thing compared here - is identical; the target's separate turn is recorded under the target agent (the
@@ -20,7 +20,7 @@ from tests.harness.fakes import make_hosted
 from tests.harness.parity.harness import AGENTS, Call, compare, run_hosted, run_router_script
 
 NAME = "classifier-router-agent-hosted"
-ROUTES = yaml.safe_load((AGENTS / "routing_mcp" / "routes.yaml").read_text())
+ROUTES = yaml.safe_load((AGENTS.parent / "harness" / "connectors" / "routing_mcp" / "routes.yaml").read_text())
 TOPIC = {"ag_news": {"label": "Sci-Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
 SPAM = {"ag_news": {"label": "World", "confidence": 0.4}, "spam": {"label": "spam", "confidence": 0.97}}
 CHATBOT_ANSWER = "Helsinki is the capital of Finland."
@@ -40,7 +40,7 @@ def world(session):
                          base_url="http://classifier.local", ack_at=None)
     connectors.create(session, connectors.ConnectorIn(
         name="routing-rules", transport="mcp_stdio",
-        stdio={"interpreter": "agents_venv", "args": ["-m", "routing_mcp.server"], "cwd": "agents"},
+        stdio={"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
         tools=["resolve_route"]), actor="t")
     targets = {
         "reasoning": make_hosted(session, specs.reference("reasoning")),

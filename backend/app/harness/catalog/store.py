@@ -128,7 +128,9 @@ def save(session: Session, name: str, source, *, actor: str, accept_impact: bool
     session.flush()
     audit.record(session, actor=actor, action="catalog.update", target_type="catalog", target_id=name,
                  details={"name": name, "version": version, "previous_version": latest.version if latest else None,
-                          "hash": row.hash, "impact_accepted": bool(impact)})
+                          "hash": row.hash, "impact_accepted": bool(impact),
+                          # which catalog routers the accepted change strands, so the audit trail says who was affected
+                          "impacted_agents": [{"agent": e["agent"], "revision": e["revision"]} for e in impact]})
     return row, True, impact
 
 

@@ -9,9 +9,9 @@ from pathlib import Path
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "agents"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # the repository root (harness/connectors/...)
 
-from routing_mcp.server import ROUTES_PATH, load_routes, resolve  # noqa: E402
+from harness.connectors.routing_mcp.server import ROUTES_PATH, load_routes, resolve  # noqa: E402
 
 
 def test_routes_yaml_parses_and_has_the_expected_shape():

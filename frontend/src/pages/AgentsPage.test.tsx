@@ -58,10 +58,13 @@ describe('agents list', () => {
     expect(link).toHaveAttribute('href', '/agents/1');
   });
 
-  it('paginates: shows a pager reflecting the real total, independent of this page\'s own size', async () => {
+  it("paginates: shows a pager reflecting the real total, independent of this page's own size", async () => {
     const { user } = setup([], {
       'GET /agents': () =>
-        new Response(JSON.stringify([agent()]), { status: 200, headers: { 'X-Total-Count': '75' } }),
+        new Response(JSON.stringify([agent()]), {
+          status: 200,
+          headers: { 'X-Total-Count': '75' },
+        }),
     });
     await screen.findByText('demo-chatbot');
     expect(screen.getByText('Showing 1-50 of 75')).toBeInTheDocument();
@@ -75,7 +78,7 @@ describe('registration', () => {
     const { user } = setup([], {
       'POST /agents': { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.click(screen.getByRole('button', { name: 'Register' }));
@@ -88,13 +91,13 @@ describe('registration', () => {
 
   it('does not show the hand-off agents picker for non-router kinds', async () => {
     const { user } = setup([agent({ name: 'reasoner', kind: 'reasoning' })]);
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     expect(screen.queryByRole('group', { name: 'Hand-off agents' })).not.toBeInTheDocument();
   });
 
   it('requires at least one hand-off agent before a router-kind agent can be registered', async () => {
     const { user } = setup([agent({ name: 'reasoner', kind: 'reasoning' })]);
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-router');
     await user.selectOptions(screen.getByLabelText('Kind'), 'router');
     const group = await screen.findByRole('group', { name: 'Hand-off agents' });
@@ -106,9 +109,12 @@ describe('registration', () => {
 
   it('sends the selected hand-off agents when registering a router', async () => {
     const { user, calls } = setup([agent({ name: 'reasoner', kind: 'reasoning' })], {
-      'POST /agents': { ...agent({ name: 'new-router', kind: 'router' }), token: 'RAW-TOKEN-VALUE' },
+      'POST /agents': {
+        ...agent({ name: 'new-router', kind: 'router' }),
+        token: 'RAW-TOKEN-VALUE',
+      },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-router');
     await user.selectOptions(screen.getByLabelText('Kind'), 'router');
     const group = await screen.findByRole('group', { name: 'Hand-off agents' });
@@ -123,9 +129,12 @@ describe('registration', () => {
 
   it('resets kind and hand-off agents after finishing registration', async () => {
     const { user } = setup([agent({ name: 'reasoner', kind: 'reasoning' })], {
-      'POST /agents': { ...agent({ name: 'new-router', kind: 'router' }), token: 'RAW-TOKEN-VALUE' },
+      'POST /agents': {
+        ...agent({ name: 'new-router', kind: 'router' }),
+        token: 'RAW-TOKEN-VALUE',
+      },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-router');
     await user.selectOptions(screen.getByLabelText('Kind'), 'router');
     const group = await screen.findByRole('group', { name: 'Hand-off agents' });
@@ -135,16 +144,28 @@ describe('registration', () => {
     await user.click(screen.getByRole('button', { name: 'Register' }));
     await screen.findByText('RAW-TOKEN-VALUE');
     await user.click(screen.getByRole('button', { name: 'Done' }));
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     expect((screen.getByLabelText('Kind') as HTMLSelectElement).value).toBe('chatbot');
     expect(screen.queryByRole('group', { name: 'Hand-off agents' })).not.toBeInTheDocument();
+  });
+
+  it('offers only the kinds the external agent code implements', async () => {
+    const { user } = setup([]);
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
+    expect(screen.getByRole('heading', { name: 'Register an external agent' })).toBeInTheDocument();
+    const options = within(screen.getByLabelText('Kind')).getAllByRole('option');
+    expect(options.map((o) => (o as HTMLOptionElement).value)).toEqual([
+      'chatbot',
+      'reasoning',
+      'router',
+    ]);
   });
 
   it('sends a temperature override as a declared-model object, not a plain string', async () => {
     const { user, calls } = setup([], {
       'POST /agents': { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.type(screen.getByLabelText('Temperature for declared model 1'), '0.2');
@@ -160,7 +181,7 @@ describe('registration', () => {
     const { user, calls } = setup([], {
       'POST /agents': { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.click(screen.getByRole('button', { name: 'Register' }));
@@ -173,7 +194,7 @@ describe('registration', () => {
     const { user, calls } = setup([], {
       'POST /agents': { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
 
     const taskSelect = screen.getByLabelText('Task type for declared model 1') as HTMLSelectElement;
@@ -202,7 +223,7 @@ describe('registration', () => {
     const { user, calls } = setup([], {
       'POST /agents': { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.type(screen.getByLabelText('Fallback model for declared model 1'), 'qwen3:14b');
@@ -227,7 +248,7 @@ describe('registration', () => {
         return { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' };
       },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.type(
@@ -255,7 +276,7 @@ describe('registration', () => {
         return { ...agent({ name: 'new-bot' }), token: 'RAW-TOKEN-VALUE' };
       },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), '@azure-main/gpt-4o-mini');
     await user.click(screen.getByRole('button', { name: 'Register' }));
@@ -274,7 +295,7 @@ describe('registration', () => {
         gateway_sync: { default: { status: 'error', detail: 'gateway unreachable' } },
       },
     });
-    await user.click(await screen.findByRole('button', { name: 'Register agent' }));
+    await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     await user.type(screen.getByLabelText('Name'), 'new-bot');
     await user.type(screen.getByLabelText('Model for declared model 1'), 'qwen3:8b');
     await user.click(screen.getByRole('button', { name: 'Register' }));

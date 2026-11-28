@@ -12,10 +12,10 @@ const connector = (over = {}) => ({
   name: 'routing-rules',
   transport: 'mcp_stdio',
   stdio: {
-    interpreter: 'agents_venv',
+    interpreter: 'backend',
     command: null,
-    args: ['-m', 'routing_mcp.server'],
-    cwd: 'agents',
+    args: ['-m', 'harness.connectors.routing_mcp.server'],
+    cwd: '.',
   },
   tools: ['resolve_route'],
   credential_env: {},
@@ -169,5 +169,23 @@ describe('audit log', () => {
     await user.selectOptions(screen.getByLabelText('Target'), 'connector');
     expect(await screen.findByText('No audit events')).toBeInTheDocument();
     expect(calls.some((c) => c.path === '/harness/audit?target_type=connector')).toBe(true);
+  });
+
+  it('filters to task catalog changes', async () => {
+    const event = {
+      id: 2,
+      ts: '2026-01-02T00:00:00Z',
+      actor: 'alice',
+      action: 'catalog.update',
+      target_type: 'catalog',
+      target_id: 'tasks',
+      details: { version: 2 },
+    };
+    const { user } = setup({ 'GET /harness/audit?target_type=catalog': [event] });
+    await user.click(screen.getByRole('tab', { name: 'Audit log' }));
+    await user.selectOptions(await screen.findByLabelText('Target'), 'catalog');
+    const table = await screen.findByRole('table', { name: 'Audit events' });
+    expect(within(table).getByText('catalog.update')).toBeInTheDocument();
+    expect(within(table).getByText('catalog tasks')).toBeInTheDocument();
   });
 });

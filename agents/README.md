@@ -233,10 +233,11 @@ Per turn:
    all. An unmapped classification result ends the turn in a visible error rather than guessing a branch - so
    does a routing decision wanting a hand-off kind this run was never given credentials for.
 
-The `resolve_route` tool is served by `routing_mcp/server.py`, a small standalone MCP server (stdio transport)
-this agent spawns and owns for the duration of resolving one turn's routing decision. Its label -> action mapping
-lives in `routing_mcp/routes.yaml` - edit that file to add, reorder or change rules; no code change is needed
-anywhere.
+The `resolve_route` tool is served by `harness/connectors/routing_mcp/server.py` (at the repository root), a small
+standalone MCP server (stdio transport) this agent spawns from the repository root and owns for the duration of
+resolving one turn's routing decision. The hosted router uses the same server as its `routing-rules` connector. Its
+label -> action mapping lives in `harness/connectors/routing_mcp/routes.yaml` - edit that file to add, reorder or
+change rules; no code change is needed anywhere.
 
 ### Prerequisites
 

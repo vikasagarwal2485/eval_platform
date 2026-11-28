@@ -218,3 +218,35 @@ def test_registered_model_is_unique_per_provider_and_cascades(tmp_path):
     with eng.begin() as conn:
         conn.execute(text("DELETE FROM provider WHERE id = 1"))  # FK cascade removes its models
         assert conn.execute(text("SELECT count(*) FROM registered_model")).scalar() == 0
+
+
+def test_0025_repoints_the_routing_connector_and_downgrades(tmp_path):
+    """The routing MCP server moved from agents/routing_mcp to harness/connectors/routing_mcp."""
+    import json
+
+    from alembic import command
+    from app.migrate import alembic_config
+
+    url = f"sqlite:///{tmp_path / 'conn.db'}"
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "0024")
+    old = {"interpreter": "agents_venv", "command": None, "args": ["-m", "routing_mcp.server"], "cwd": "agents"}
+    other = {"interpreter": "backend", "command": None, "args": ["-m", "harness.connectors.kb_search.server"], "cwd": "."}
+    eng = create_engine(url)
+    with eng.begin() as conn:
+        for i, (name, config) in enumerate((("routing-rules", old), ("kb-search", other)), start=1):
+            conn.execute(text(
+                "INSERT INTO harness_connector (id, name, transport, config, tools, credential_env, timeout_s, enabled, "
+                "created_at, updated_at) VALUES (:i, :n, 'mcp_stdio', :c, '[]', '{}', 30, 1, '2026-01-01', '2026-01-01')"),
+                {"i": i, "n": name, "c": json.dumps(config)})
+
+    def configs():
+        with eng.connect() as conn:
+            return {n: json.loads(c) for n, c in conn.execute(text("SELECT name, config FROM harness_connector"))}
+
+    command.upgrade(cfg, "0025")
+    assert configs() == {"routing-rules": {"interpreter": "backend", "command": None,
+                                           "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
+                         "kb-search": other}
+    command.downgrade(cfg, "0024")
+    assert configs() == {"routing-rules": old, "kb-search": other}

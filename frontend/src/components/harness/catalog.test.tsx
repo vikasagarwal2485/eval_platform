@@ -35,6 +35,7 @@ function setup(routes: Record<string, unknown> = {}) {
     'GET /harness/connectors': [],
     'GET /harness/catalog/tasks': CURRENT,
     'GET /harness/catalog/tasks/versions': [{ ...CURRENT, document: undefined }],
+    'GET /harness/audit?target_type=catalog': [],
     ...routes,
   });
   renderApp(<HarnessPage />);
@@ -43,6 +44,41 @@ function setup(routes: Record<string, unknown> = {}) {
 
 // ------------------------------------------------------------------ 10.2 catalog editor
 describe('task catalog', () => {
+  it('shows who changed the catalog, including routers an accepted change stranded', async () => {
+    const { user } = setup({
+      'GET /harness/audit?target_type=catalog': [
+        {
+          id: 2,
+          ts: '2026-01-02T00:00:00Z',
+          actor: 'alice',
+          action: 'catalog.update',
+          target_type: 'catalog',
+          target_id: 'tasks',
+          details: {
+            version: 2,
+            previous_version: 1,
+            impact_accepted: true,
+            impacted_agents: [{ agent: 'default-router-agent', revision: 4 }],
+          },
+        },
+        {
+          id: 1,
+          ts: '2026-01-01T00:00:00Z',
+          actor: 'seed',
+          action: 'catalog.seed',
+          target_type: 'catalog',
+          target_id: 'tasks',
+          details: { version: 1 },
+        },
+      ],
+    });
+    await user.click(await screen.findByRole('tab', { name: 'Task catalog' }));
+    const log = await screen.findByRole('region', { name: 'Catalog audit log' });
+    expect(log).toHaveTextContent('alice catalog.update - version 1 -> 2');
+    expect(log).toHaveTextContent('impact accepted: default-router-agent r4');
+    expect(log).toHaveTextContent('seed catalog.seed - version 1');
+  });
+
   it('shows the current version and history, validates and saves a new version', async () => {
     const { user, calls } = setup({
       'POST /harness/catalog/tasks/validate': { ok: true, errors: [], hash: 'b', impact: [] },

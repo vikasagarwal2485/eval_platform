@@ -20,11 +20,12 @@ from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_h
 
 AGENTS = Path(__file__).resolve().parents[3] / "agents"
 sys.path.insert(0, str(AGENTS))
+sys.path.insert(0, str(AGENTS.parent))  # the repository root (harness/connectors/routing_mcp)
 
 import classifier_router_agent as script  # noqa: E402
-from routing_mcp import server as routing_server  # noqa: E402
+from harness.connectors.routing_mcp import server as routing_server  # noqa: E402
 
-ROUTES = yaml.safe_load((AGENTS / "routing_mcp" / "routes.yaml").read_text())
+ROUTES = yaml.safe_load((AGENTS.parent / "harness" / "connectors" / "routing_mcp" / "routes.yaml").read_text())
 CLASSIFICATION = {"ag_news": {"label": "Sci-Tech", "confidence": 0.8}, "spam": {"label": "ham", "confidence": 0.9}}
 SPAM = {"spam": {"label": "spam", "confidence": 0.95}, "ag_news": {"label": "World", "confidence": 0.5}}
 

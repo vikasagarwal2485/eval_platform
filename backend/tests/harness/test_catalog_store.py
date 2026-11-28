@@ -102,6 +102,11 @@ def test_saving_a_stranding_change_needs_the_impact_accepted(session, classifier
     assert store.current(session)[1].version == 1
     row, created, impact = store.save(session, "tasks", doc, actor="alice", accept_impact=True)
     assert created and row.version == 2 and impact == exc.value.impact
+    from app.harness import audit
+
+    [event] = [e for e in audit.list_events(session, target_type="catalog") if e.action == "catalog.update"]
+    assert event.details["impact_accepted"] is True
+    assert event.details["impacted_agents"] == [{"agent": "catalog-router", "revision": 1}]
 
 
 # ------------------------------------------------------------------ 3.1 spec

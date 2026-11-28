@@ -613,6 +613,7 @@ export const useSaveOrgPolicy = () => {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: hkeys.orgPolicy });
       qc.invalidateQueries({ queryKey: hkeys.compliance });
+      qc.invalidateQueries({ queryKey: ['harness-audit'] });
     },
   });
 };
@@ -838,6 +839,7 @@ export const useSaveCatalog = (name = 'tasks') => {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: hkeys.catalog(name) });
       qc.invalidateQueries({ queryKey: hkeys.catalogVersions(name) });
+      qc.invalidateQueries({ queryKey: ['harness-audit'] });
     },
   });
 };

@@ -1,7 +1,7 @@
 # Hosted equivalent of agents/classifier_router_agent.py (add-config-first-agent-harness, spec
 # `reference-harness-agents`). classify (the custom-kind context classifier) -> one routing call forced onto
-# resolve_route -> short-circuit / hand-off / error. Routing rules come from the UNMODIFIED agents/routing_mcp
-# server and its routes.yaml, registered as the `routing-rules` connector (make harness-seed). Hand-offs run the
+# resolve_route -> short-circuit / hand-off / error. Routing rules come from the harness/connectors/routing_mcp
+# server and its routes.yaml (shared with the script agent), registered as the `routing-rules` connector (make harness-seed). Hand-offs run the
 # hosted chatbot / reasoning agents in-process under their own identity (design.md D10, D12.2).
 apiVersion: harness/v1
 kind: AgentSpec

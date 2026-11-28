@@ -157,7 +157,7 @@ function ConnectorForm({ existing, onDone }: { existing?: Connector; onDone: () 
               id="c-args"
               value={args}
               onChange={(e) => setArgs(e.target.value)}
-              placeholder="-m routing_mcp.server"
+              placeholder="-m harness.connectors.routing_mcp.server"
             />
           </div>
           <div className="field">
@@ -386,6 +386,7 @@ function AuditSection() {
           <option value="">All</option>
           <option value="agent">Agents and revisions</option>
           <option value="connector">Connectors</option>
+          <option value="catalog">Task catalog</option>
           <option value="org_policy">Org baseline</option>
         </select>
       </div>

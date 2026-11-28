@@ -243,7 +243,7 @@ function CreateAgentForm() {
   if (token) {
     return (
       <div className="card">
-        <h3>Agent registered</h3>
+        <h3>External agent registered</h3>
         <p>Ingest token (shown once - copy it now):</p>
         <pre className="output">{token}</pre>
         <GatewaySyncStatus result={gatewaySync} />
@@ -269,7 +269,7 @@ function CreateAgentForm() {
   if (!open)
     return (
       <button type="button" onClick={() => setOpen(true)}>
-        Register agent
+        Register an external agent
       </button>
     );
 
@@ -281,7 +281,7 @@ function CreateAgentForm() {
         register();
       }}
     >
-      <h3>Register an agent</h3>
+      <h3>Register an external agent</h3>
       {ackNeeded && !pendingAcks.includes(ackNeeded) && (
         <Banner kind="warn">
           A declared model from <strong>{ackNeeded}</strong> sends this agent&apos;s live
@@ -302,13 +302,12 @@ function CreateAgentForm() {
       </div>
       <div className="field">
         <label htmlFor="agent-kind">Kind</label>
+        {/* Only the kinds the external agent code in agents/ implements (chatbot.py, reasoning_agent.py,
+            classifier_router_agent.py). An agent's settings still accept every kind. */}
         <select id="agent-kind" value={kind} onChange={(e) => setKind(e.target.value as AgentKind)}>
           <option value="chatbot">Chatbot</option>
           <option value="reasoning">Reasoning</option>
           <option value="router">Router</option>
-          <option value="classification">Classification</option>
-          <option value="qa">Q&amp;A</option>
-          <option value="generation">Generation</option>
         </select>
       </div>
       {kind === 'router' && (
@@ -338,7 +337,9 @@ function CreateAgentForm() {
               </label>
             ))}
             {handoffCandidates.length === 0 && (
-              <p className="small muted">No other agents are registered yet - register one first.</p>
+              <p className="small muted">
+                No other agents are registered yet - register one first.
+              </p>
             )}
           </div>
           {handoffAgentNames.length === 0 && (

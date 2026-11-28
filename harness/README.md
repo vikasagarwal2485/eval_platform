@@ -16,6 +16,7 @@ This directory holds **data only**; the code lives in `backend/app/harness/`.
 | `reference/*.yaml` | Reference specs: hosted equivalents of the three script agents, plus classification, generation and Q&A examples |
 | `schema/agent-spec.v1.json` | The published JSON Schema (generated: `make harness-schema`) |
 | `org-baseline.yaml` | The org baseline policy, seeded into the database on first start |
+| `connectors/routing_mcp/` | The routing-rules MCP connector (`resolve_route` over `routes.yaml`), shared with `agents/classifier_router_agent.py` |
 | `connectors/kb_search/` | A reference knowledge-base MCP connector (keyword search over Markdown files) |
 
 ## Quick start
@@ -159,7 +160,8 @@ timeout fails only that call.
 
 The two reference connectors, registered by `make harness-seed`, are:
 
-- `routing-rules`: the unmodified `agents/routing_mcp` server and its `routes.yaml`;
+- `routing-rules`: `connectors/routing_mcp` (`resolve_route`) and its `routes.yaml`. The script router
+  `agents/classifier_router_agent.py` spawns the same server;
 - `kb-search`: `connectors/kb_search` (`search(query, top_k)`). Point `KB_CORPUS_DIR` at your own folder of
   Markdown files to search it instead.
 
