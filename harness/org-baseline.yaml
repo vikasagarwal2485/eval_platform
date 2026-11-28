@@ -1,0 +1,57 @@
+# The org baseline policy for hosted agents (add-config-first-agent-harness, spec `agent-harness-policies`).
+#
+# Seeded into the database on first start (version 1) and edited afterwards through
+# `PUT /api/harness/org-policy` (or Settings -> Org baseline in the UI); later edits are versioned and audited,
+# and this file is never read again once a version exists.
+#
+# The shipped baseline is permissive except for sensitive data (design.md D7; add-classification-aware-model-routing
+# D9): no required policies, generous caps, every connector allowed, every provider allowed for `public` and
+# `internal` data - but `confidential` and `restricted` data only ever go to local and custom-kind models. Every
+# hosted request is classified first (the agent's level, the caller's, and the `classify_as` policies below), and a
+# call to a provider its level does not allow is never sent: the slot's policy fallback answers, or the call is
+# refused. Tightening further is an explicit operator action; the compliance report
+# (`GET /api/harness/org-policy/compliance`) lists every active revision a tighter baseline would make invalid.
+
+# Policies applied to every hosted agent, at every hook they name, BEFORE the agent's own policies.
+# Same shape as a spec's `policies` entries. `action: classify` only detects: a match raises the request's data
+# classification to `classify_as` (never denies, never redacts), so personal data in a request keeps it on local
+# models. Other examples:
+#   - {id: org-pii, type: pii, hooks: [output], action: redact}
+#   - {id: codenames, type: pattern_guard, hooks: [input], action: classify, classify_as: restricted,
+#      config: {patterns: ["project falcon"]}}
+policies:
+- id: pii-confidential
+  type: pii
+  hooks: [input]
+  action: classify
+  classify_as: confidential
+
+# Policy ids every spec must declare (and keep enabled), e.g. [pii-output].
+required_policies: []
+
+# Upper bounds for every spec's `budgets`. A spec declaring more is rejected; a turn is always bounded by
+# min(spec budget, cap), so lowering a cap takes effect on the next turn.
+budget_caps:
+  max_llm_calls: 50
+  max_tool_calls: 50
+  max_total_tokens: 2000000
+  max_cost_usd: 50.0
+  timeout_s: 1800
+  max_handoff_depth: 3
+  max_concurrent_turns: 16
+
+# Connector names hosted agents may use; "*" allows every registered connector.
+allowed_connectors: ["*"]
+
+# Per data classification, the model providers a spec may use. Entries are registered provider names,
+# "local" (bare Ollama references and ollama-kind providers), "custom" (custom-kind providers, e.g. the context
+# classifier) or "*" (any provider).
+allowed_providers:
+  public: ["*"]
+  internal: ["*"]
+  confidential: [local, custom]
+  restricted: [local, custom]
+
+# Whether every promotion / every rollback must pass an evaluation gate (in addition to specs that ask for one).
+require_gate_on_promote: false
+require_gate_on_rollback: false

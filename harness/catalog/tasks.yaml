@@ -1,0 +1,85 @@
+# The shared task catalog (add-harness-task-catalog, spec `agent-harness-task-catalog`; design.md D1).
+#
+# What a request to a hosted catalog router can be - independent of the classifier that produces the signals:
+#   guards      evaluated first, in order; the first triggered one short-circuits the turn
+#   intents     what is being asked; each picks the KIND of agent the request is handed to
+#   domains     an intent's subject vocabulary; recorded and reported, never picks an agent
+#   difficulty  0-1 in named bands; picks the model tier inside the target agent, not the agent
+#   overrides   the few (intent, band) pairs that go to a different kind
+#   signals     how a custom-kind classifier's heads/labels translate into the above (a chat-model classifier
+#               returns catalog values directly)
+#
+# Seeded into the platform as version 1 of catalog `tasks` on first start; after that, edit it through the Harness
+# page (Catalog) or `PUT /api/harness/catalog/tasks` - every save is versioned and audited, and applies to every
+# catalog router's next turn. Routers bind kinds to their own agents (hand-off targets + `kind_map`).
+apiVersion: harness/v1
+kind: TaskCatalog
+name: tasks
+description: What a request to a hosted router can be.
+
+guards:
+- id: spam
+  description: Unsolicited advertising, scams, prize or lottery bait, or phishing.
+  action: short_circuit
+  response: This message looks like spam and was not forwarded to any agent.
+
+intents:
+  chat:
+    description: Greetings, small talk, thanks, opinions and conversational follow-ups.
+    examples: ["hi there", "thanks, that helped", "what do you think about that?"]
+    target_kind: chatbot
+  qa:
+    description: A factual question answered from general knowledge or documents.
+    examples: ["What is the capital of Finland?", "Who won the 2022 World Cup?", "How do I reset my password?"]
+    target_kind: qa
+    domains: [world, sports, business, sci-tech, product]
+  reasoning:
+    description: A problem that needs several steps - maths, logic, code or planning.
+    examples: ["What is 17 * 23?", "Solve 2x + 3 = 11", "Plan a 3-city trip under $2000"]
+    target_kind: reasoning
+    domains: [arithmetic, algebra, geometry, probability, logic, code, planning]
+  generation:
+    description: Write, rewrite, summarise or translate a text.
+    examples: ["Summarise this article", "Draft release notes for v2", "Translate this into French"]
+    target_kind: generation
+    domains: [summarise, draft, rewrite, translate]
+  classification:
+    description: Assign one label from a given set to a given text.
+    examples: ["Is this ticket about billing or a bug?"]
+    target_kind: classification
+
+default:
+  action: error
+
+difficulty:
+  bands:
+  - {id: simple, from: 0.0, to: 0.35}
+  - {id: moderate, from: 0.35, to: 0.75}
+  - {id: complex, from: 0.75, to: 1.0}
+  # Where difficulty comes from, tried in order (design.md D15): a classifier head mapped to a score (none yet - see
+  # `signals`), then a chat model's estimate - used only when it states a confidence of at least 0.6 - then the
+  # deterministic heuristic. Every rejected candidate is recorded on the run.
+  estimate: [classifier, llm, heuristic]
+  llm_min_confidence: 0.6
+
+overrides:
+# A multi-hop "why / compare" question needs the reasoning pipeline, not a one-call answer.
+- {intent: qa, band: complex, target_kind: reasoning}
+
+signals:
+# The local classifier (llms/classifier_model): an SMS spam head and a news-topic head.
+- head: spam
+  guard: spam
+  when: spam
+  min_confidence: 0.8
+- head: ag_news
+  domain: {World: world, Sports: sports, Business: business, Sci/Tech: sci-tech}
+  min_confidence: 0.6
+# A difficulty head would map its labels to scores, and comes first in `difficulty.estimate`:
+# - head: difficulty
+#   difficulty: {easy: 0.15, medium: 0.5, hard: 0.85}
+#   min_confidence: 0.7
+# When the local classifier gains an intent head, map it here and every catalog router uses it - no router change:
+# - head: intent
+#   intent: {chat: chat, qa: qa, reasoning: reasoning, generation: generation, classification: classification}
+#   min_confidence: 0.7

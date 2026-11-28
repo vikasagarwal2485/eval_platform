@@ -5,6 +5,7 @@ import { ConfirmProvider } from './components/ConfirmDialog';
 import ErrorBoundary from './components/ErrorBoundary';
 import ThemeToggle from './components/ThemeToggle';
 import { ToastProvider } from './components/Toast';
+import HarnessPage from './pages/HarnessPage';
 import HistoryPage from './pages/HistoryPage';
 import NotFound from './pages/NotFound';
 import ProvidersPage from './pages/ProvidersPage';
@@ -76,6 +77,7 @@ export default function App() {
             <NavLink to="/providers">Models</NavLink>
             <NavLink to="/skills">Skills</NavLink>
             <NavLink to="/agents">Agents</NavLink>
+            <NavLink to="/harness">Harness</NavLink>
           </nav>
           <span className="spacer" />
           <ThemeToggle />
@@ -94,6 +96,7 @@ export default function App() {
               <Route path="/skills" element={<SkillsPage />} />
               <Route path="/agents" element={<AgentsPage />} />
               <Route path="/agents/:id" element={<AgentPage />} />
+              <Route path="/harness" element={<HarnessPage />} />
               <Route path="*" element={<NotFound />} />
             </Routes>
           </ErrorBoundary>

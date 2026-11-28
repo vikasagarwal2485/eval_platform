@@ -36,7 +36,10 @@ model_list:
 litellm_settings:
   drop_params: true
   num_retries: 3
-  request_timeout: 60
+  # Seconds per upstream call. The global default for every group, including those the platform creates at runtime
+  # (they set no timeout of their own). 60 was too short for local models: a hosted reasoning agent's `solve` step on
+  # ollama_chat/qwen3:8b ran past it on a proof. Each hosted turn is still bounded by its own `budgets.timeout_s`.
+  request_timeout: 300
   # fallbacks intentionally unconfigured in this phase (design.md: "No fallback between
   # providers configured in phase 1") - each group has exactly one deployment for now.
 

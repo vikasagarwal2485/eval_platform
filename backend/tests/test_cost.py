@@ -36,3 +36,12 @@ def test_missing_token_counts_return_none():
 def test_missing_or_empty_model_returns_none():
     assert compute_cost(None, prompt_tokens=200, completion_tokens=200) is None
     assert compute_cost("", prompt_tokens=200, completion_tokens=200) is None
+
+
+def test_a_gateway_reported_model_with_a_provider_prefix_is_priced():
+    """Found live (add-harness-task-catalog): the gateway reports `azure/o3-mini`, the price list says `o3-mini`."""
+    direct = compute_cost("o3-mini", 1000, 1000)
+    assert direct is not None
+    assert compute_cost("azure/o3-mini", 1000, 1000) == direct
+    assert compute_cost("openai/gpt-4o-mini-2024-07-18", 1000, 1000) == compute_cost("gpt-4o-mini", 1000, 1000)
+    assert compute_cost("ollama_chat/qwen3:8b", 1000, 1000) is None  # local models stay unpriced (None, not 0)

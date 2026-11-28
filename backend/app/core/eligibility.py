@@ -20,15 +20,35 @@ def _base_family(model_id: str) -> str:
     return model_id.split(":", 1)[0]
 
 
+# add-config-first-agent-harness: a gateway-routed call is recorded with the concrete deployment the gateway reports
+# (`x-litellm-model-name`), e.g. `ollama_chat/qwen3:8b` for the local model the registry calls `qwen3:8b`. Those are
+# the same model, so a local reference is compared without LiteLLM's local-provider prefix - otherwise an evaluator
+# `qwen3:8b` would be wrongly allowed to judge turns its own model produced through the gateway.
+_LITELLM_LOCAL_PREFIXES = ("ollama_chat/", "ollama/")
+
+
+def _local_name(ref: str) -> str:
+    for prefix in _LITELLM_LOCAL_PREFIXES:
+        if ref.startswith(prefix) and len(ref) > len(prefix):
+            return ref[len(prefix) :]
+    return ref
+
+
+def _parse(ref: str):
+    r = parse_ref(ref)
+    return r if r.is_cloud else parse_ref(_local_name(ref))
+
+
 def same_model(a: str, b: str, digest_of: DigestLookup | None = None) -> bool:
     """True if `a` and `b` refer to the same model.
 
     Two enterprise references match only on (provider, model id) - providers report no digest. Two Ollama names
-    match on the normalized reference, or, when `digest_of` resolves both to the same non-empty digest, on that
-    (so `qwen3:8b` and `qwen3:latest` count as the same model when they resolve to one download).
+    match on the normalized reference (ignoring a LiteLLM local-provider prefix such as `ollama_chat/`), or, when
+    `digest_of` resolves both to the same non-empty digest, on that (so `qwen3:8b` and `qwen3:latest` count as the
+    same model when they resolve to one download).
     """
     try:
-        ra, rb = parse_ref(a), parse_ref(b)
+        ra, rb = _parse(a), _parse(b)
     except ValueError:
         return a == b
     if ra == rb:
@@ -36,7 +56,7 @@ def same_model(a: str, b: str, digest_of: DigestLookup | None = None) -> bool:
     if ra.is_cloud or rb.is_cloud:
         return False  # cloud references never match by digest; providers report none
     if digest_of is not None:
-        da, db = digest_of(a), digest_of(b)
+        da, db = digest_of(ra.model), digest_of(rb.model)
         if da and db and da == db:
             return True
     return False
@@ -45,7 +65,7 @@ def same_model(a: str, b: str, digest_of: DigestLookup | None = None) -> bool:
 def same_family(a: str, b: str) -> bool:
     """True if `a` and `b` are different models of the same family/provider (e.g. `qwen3:8b` vs `qwen3:32b`)."""
     try:
-        ra, rb = parse_ref(a), parse_ref(b)
+        ra, rb = _parse(a), _parse(b)
     except ValueError:
         return False
     if ra.provider != rb.provider:

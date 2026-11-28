@@ -1,0 +1,36 @@
+# Reference tiered chatbot (add-tiered-model-routing, spec `reference-tiered-agents`; design.md D11).
+# The chatbot shape (one call per turn) with its one slot tiered: the difficulty it receives from the default router
+# (or the slot's `default` tier when invoked directly) picks the model per call - `low` qwen2.5:0.5b below 0.35,
+# `medium` qwen3:8b from 0.35, `high` gemma4:e4b from 0.75. All local.
+apiVersion: harness/v1
+kind: AgentSpec
+name: chatbot-tiered
+description: A single-call chatbot whose model tier follows the difficulty of each message (reference tiered pattern).
+profile: chatbot
+models:
+  default:
+    tiers:
+      low: qwen2.5:0.5b
+      medium: qwen3:8b
+      high: gemma4:e4b
+    default: medium
+    thresholds: [0.35, 0.75]
+instructions:
+  system_prompt: You are a helpful, concise assistant.
+  skills: []
+driver:
+  type: single_shot
+  model: default
+  history:
+    enabled: true
+    max_turns: 50
+tiering:
+  objective:
+    quality_floor: 0.8
+    max_cost_per_turn_usd: 0.02
+budgets:
+  max_llm_calls: 1
+  timeout_s: 300
+governance:
+  owner: platform-team
+  data_classification: internal

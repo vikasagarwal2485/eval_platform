@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from sqlalchemy.orm import Session
 
 from app import repo
-from app.api.deps import get_session
+from app.api.deps import get_actor, get_session
 from app.core import agent_catalog
 from app.core.agent_export import export_rows, to_csv
 from app.core.agent_summary import build_agent_summary, list_needs_attention
@@ -19,6 +20,8 @@ from app.core.events import agent_channel
 from app.core.gateway_sync import mint_virtual_key, sync_agent_model_groups
 from app.core.playground_spawn import AgentBusy, SpawnError, spawn_agent
 from app.core.secrets import encrypt
+from app.harness import audit as harness_audit
+from app.harness import governance
 from app.models import Agent, AgentSpan, AgentTurn, TurnEvaluation, TurnJudgement, utcnow
 from app.schemas import (
     AgentCreate,
@@ -81,6 +84,10 @@ def _agent_out(agent: Agent) -> dict:
         "flavor": agent.flavor,
         "playground_gateway_key_configured": agent.playground_gateway_key_enc is not None,
         "handoff_agent_names": agent.handoff_agent_names,
+        # add-config-first-agent-harness: `external` (run by the user, reporting through ingest) or `hosted` (run by
+        # the platform from its active spec revision).
+        "runtime": agent.runtime or "external",
+        "active_revision_id": agent.active_revision_id,
     }
 
 
@@ -233,7 +240,29 @@ def get_agent(agent_id: int, session: Session = Depends(get_session)):
 
 @router.patch("/{agent_id}")
 def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, session: Session = Depends(get_session)):
-    previous_declared_models = dict(repo.get_agent(session, agent_id).declared_models or {})
+    current = repo.get_agent(session, agent_id)
+    if (current.runtime or "external") == "hosted":
+        # add-config-first-agent-harness (design.md D5): a hosted agent's declared models, hand-off targets and kind
+        # come from its active spec revision; they change only by promoting or rolling back a revision.
+        # An unchanged value (a settings form re-sending what it was given) is not a change: it is dropped from the
+        # update rather than rejected, so evaluation settings can be saved from the same form.
+        sent = body.model_dump(mode="json", include={"declared_models", "handoff_agent_names"}, exclude_none=True)
+        managed = []
+        for f, value in sent.items():
+            if value == (getattr(current, f) or type(value)()):
+                setattr(body, f, None)
+            else:
+                managed.append(f)
+        if body.kind is not None and body.kind != current.kind:
+            managed.append("kind")
+        if managed:
+            return _err(
+                422,
+                "managed_by_spec",
+                f"{', '.join(managed)} of a hosted agent come from its active spec revision; create, stage and "
+                "promote a new revision instead",
+            )
+    previous_declared_models = dict(current.declared_models or {})
     try:
         agent = repo.update_agent_settings(session, agent_id, body)
     except repo.AckRequired as exc:
@@ -262,14 +291,26 @@ def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, ses
     return out
 
 
+def _audit_hosted(session: Session, agent: Agent, action: str, actor: str) -> None:
+    """Hosted agents' lifecycle changes are audited (spec `agent-harness-governance`); external agents' are not."""
+    if (agent.runtime or "external") == "hosted":
+        harness_audit.record(session, actor=actor, action=action, target_type="agent", target_id=agent.id,
+                             details={"name": agent.name})
+
+
 @router.post("/{agent_id}/pause")
-def pause_agent(agent_id: int, session: Session = Depends(get_session)):
-    return _agent_out(repo.set_agent_status(session, agent_id, "paused"))
+def pause_agent(agent_id: int, actor: str = Depends(get_actor), session: Session = Depends(get_session)):
+    # For a hosted agent this is its kill switch: further invocations and hand-offs to it are rejected.
+    agent = repo.set_agent_status(session, agent_id, "paused")
+    _audit_hosted(session, agent, "agent.pause", actor)
+    return _agent_out(agent)
 
 
 @router.post("/{agent_id}/resume")
-def resume_agent(agent_id: int, session: Session = Depends(get_session)):
-    return _agent_out(repo.set_agent_status(session, agent_id, "active"))
+def resume_agent(agent_id: int, actor: str = Depends(get_actor), session: Session = Depends(get_session)):
+    agent = repo.set_agent_status(session, agent_id, "active")
+    _audit_hosted(session, agent, "agent.resume", actor)
+    return _agent_out(agent)
 
 
 @router.post("/{agent_id}/rotate-token")
@@ -281,8 +322,18 @@ def rotate_token(agent_id: int, session: Session = Depends(get_session)):
 
 
 @router.delete("/{agent_id}", status_code=204)
-def delete_agent(agent_id: int, session: Session = Depends(get_session)):
+def delete_agent(agent_id: int, request: Request, actor: str = Depends(get_actor), session: Session = Depends(get_session)):
+    agent = repo.get_agent(session, agent_id)
+    if (agent.runtime or "external") == "hosted":
+        # add-config-first-agent-harness: blocked while another hosted router hands off to it; removes its gateway
+        # groups (primary and candidate); the cascade removes its revisions and runs.
+        try:
+            governance.delete_hosted(session, agent, actor=actor, settings=request.app.state.settings)
+        except governance.GovernanceError as exc:
+            return _err(exc.http_status, exc.code, exc.message)
+        return Response(status_code=204)
     repo.delete_agent(session, agent_id)
+    return Response(status_code=204)
 
 
 # ------------------------------------------------------------------ playground eligibility (spec agent-playground)
@@ -308,6 +359,13 @@ def enable_playground(
 ):
     settings = request.app.state.settings
     agent = repo.get_agent(session, agent_id)
+    if (agent.runtime or "external") == "hosted":
+        return _err(
+            422,
+            "hosted_agent",
+            "A hosted agent has no script to spawn; use its Harness test console (POST /api/harness/agents/"
+            f"{agent_id}/invoke) instead.",
+        )
     flavor = agent_catalog.get_flavor(body.flavor)
     if flavor is None:
         return _err(422, "unknown_flavor", f"No catalog flavor named '{body.flavor}' exists.")
@@ -436,9 +494,11 @@ def reevaluate_bulk(agent_id: int, body: BulkReevaluateRequest, session: Session
 
 # ------------------------------------------------------------------ monitoring (spec agent-monitoring)
 @router.get("/{agent_id}/summary")
-def agent_summary(agent_id: int, window: str = "24h", session: Session = Depends(get_session)):
+def agent_summary(agent_id: int, window: str = "24h", tier: Literal["low", "medium", "high"] | None = None,
+                  session: Session = Depends(get_session)):
     agent = repo.get_agent(session, agent_id)
-    return build_agent_summary(session, agent, window=window)
+    # add-tiered-model-routing (task 8.4): `tier` narrows a hosted agent's figures to turns that used that tier.
+    return build_agent_summary(session, agent, window=window, tier=tier)
 
 
 @router.get("/{agent_id}/attention")

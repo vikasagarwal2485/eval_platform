@@ -1,0 +1,53 @@
+# Hosted equivalent of agents/classifier_router_agent.py (add-config-first-agent-harness, spec
+# `reference-harness-agents`). classify (the custom-kind context classifier) -> one routing call forced onto
+# resolve_route -> short-circuit / hand-off / error. Routing rules come from the UNMODIFIED agents/routing_mcp
+# server and its routes.yaml, registered as the `routing-rules` connector (make harness-seed). Hand-offs run the
+# hosted chatbot / reasoning agents in-process under their own identity (design.md D10, D12.2).
+apiVersion: harness/v1
+kind: AgentSpec
+name: classifier-router-agent-hosted
+description: Classifies, routes via a forced tool call, then short-circuits or hands off (hosted equivalent of agents/classifier_router_agent.py).
+profile: router
+models:
+  routing: qwen3:8b
+  classification: '@classifier_model/classifier_model'
+instructions:
+  system_prompt: null
+  skills: []
+driver:
+  type: router
+  workflow_name: classifier-router-graph
+  classifier: classification
+  routing_model: routing
+  routing:
+    system_prompt: You are a routing assistant for an AI agent platform. You will be given a problem and a context-classifier's
+      result for it, as a JSON object keyed by classifier task. Call the resolve_route tool exactly once, passing
+      that exact JSON object as its `classification` argument, and set its `complexity` argument to 'simple' if
+      the problem is a factual lookup, definition, greeting or short conversational question answerable in one step,
+      or 'reasoning' if it needs math, logic, code, multi-step analysis, planning or comparison. Do not call any
+      other tool, and do not call resolve_route more than once. Do not answer, solve or comment on the problem itself
+      - your only job is to make that one tool call.
+    retry_prompt: You did not call the resolve_route tool. Do not reply with text. Call resolve_route now, passing
+      the classifier result above, unchanged, as its `classification` argument.
+    max_attempts: 2
+  rules:
+    connector: routing-rules
+    tool: resolve_route
+  handoff_targets:
+  - reasoning-agent-hosted
+  - chatbot-agent-hosted
+  handoff_kinds:
+  - reasoning
+  - chatbot
+connectors:
+- name: routing-rules
+  tools:
+  - resolve_route
+budgets:
+  max_llm_calls: 2
+  max_tool_calls: 1
+  max_handoff_depth: 1
+  timeout_s: 900
+governance:
+  owner: platform-team
+  data_classification: internal

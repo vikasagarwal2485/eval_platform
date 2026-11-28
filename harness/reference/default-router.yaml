@@ -1,0 +1,47 @@
+# Reference "default agent" (add-tiered-model-routing; moved onto the shared task catalog by add-harness-task-catalog,
+# spec `reference-catalog-routers`; design.md D13).
+#
+# Routes by harness/catalog/tasks.yaml - the same rules every catalog router uses:
+#   classify  the local classifier (@classifier_model/classifier_model): its `spam` head feeds the spam guard and its
+#             `ag_news` head the `qa` domains, through the catalog's signal maps
+#   complete  one forced routing call (gemma4:e4b) for what the classifier cannot say yet - the intent and difficulty;
+#             its prompt and tool schema are generated from the catalog
+#   resolve   guards -> intent -> override by difficulty band -> kind_map -> hand off with the difficulty, intent and
+#             domain; each tiered target picks its own model tier
+# The catalog decides which KIND of agent a request needs; this router binds kinds to its agents. Until dedicated
+# Q&A, generation and classification agents are registered, `kind_map` sends those kinds to the tiered chatbot -
+# add a target of that kind and drop its kind_map entry to route there instead (no catalog change).
+# For the same routing with an Azure OpenAI classifier (and this classifier as its shadow), see default-router-llm.yaml.
+apiVersion: harness/v1
+kind: AgentSpec
+name: default-router-agent
+description: Routes each request by the shared task catalog to a tiered chatbot or reasoning agent, passing on its difficulty, intent and domain (reference default-agent pattern).
+profile: router
+models:
+  routing: gemma4:e4b
+  classification: '@classifier_model/classifier_model'
+instructions:
+  system_prompt: null
+  skills: []
+driver:
+  type: router
+  workflow_name: default-router
+  classifier: classification
+  routing_model: routing
+  rules:
+    catalog: tasks
+  handoff_targets:
+  - reasoning-tiered
+  - chatbot-tiered
+  kind_map:
+    qa: chatbot
+    generation: chatbot
+    classification: chatbot
+budgets:
+  max_llm_calls: 2
+  max_tool_calls: 0
+  max_handoff_depth: 1
+  timeout_s: 900
+governance:
+  owner: platform-team
+  data_classification: internal

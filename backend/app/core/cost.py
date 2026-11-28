@@ -24,6 +24,28 @@ def _load_prices() -> dict[str, dict[str, float]]:
     return data.get("models") or {}
 
 
+def _price_entry(model: str) -> dict | None:
+    prices = _load_prices()
+    names = [model]
+    # The LLM gateway (LiteLLM) reports the concrete model with its provider route prefix - `azure/o3-mini`,
+    # `openai/gpt-4o-mini`, `ollama_chat/qwen3:8b` - which the price list (keyed by the model id itself) never
+    # contains. Try the id after the prefix too, so gateway-routed calls are priced like direct ones.
+    if "/" in model:
+        names.append(model.split("/", 1)[1])
+    for name in names:
+        entry = prices.get(name)
+        if entry is None:
+            # A provider often reports a dated snapshot (e.g. "gpt-4o-2024-08-06") for a priced family
+            # ("gpt-4o"). Match the longest price-list key the model id starts with, so the most
+            # specific family entry wins (e.g. "gpt-4o-mini" over "gpt-4o" for "gpt-4o-mini-2024-07-18").
+            candidates = [key for key in prices if name.startswith(key)]
+            if candidates:
+                entry = prices[max(candidates, key=len)]
+        if entry is not None:
+            return entry
+    return None
+
+
 def compute_cost(model: str | None, prompt_tokens: int | None, completion_tokens: int | None) -> float | None:
     """USD cost for one request, or None when it cannot be computed.
 
@@ -34,15 +56,7 @@ def compute_cost(model: str | None, prompt_tokens: int | None, completion_tokens
     """
     if not model or prompt_tokens is None or completion_tokens is None:
         return None
-    prices = _load_prices()
-    entry = prices.get(model)
-    if entry is None:
-        # A provider often reports a dated snapshot (e.g. "gpt-4o-2024-08-06") for a priced family
-        # ("gpt-4o"). Match the longest price-list key the model id starts with, so the most
-        # specific family entry wins (e.g. "gpt-4o-mini" over "gpt-4o" for "gpt-4o-mini-2024-07-18").
-        candidates = [key for key in prices if model.startswith(key)]
-        if candidates:
-            entry = prices[max(candidates, key=len)]
+    entry = _price_entry(model)
     if entry is None:
         return None
     input_per_1k, output_per_1k = entry.get("input_per_1k"), entry.get("output_per_1k")

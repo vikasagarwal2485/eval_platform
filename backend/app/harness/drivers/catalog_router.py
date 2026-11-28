@@ -1,0 +1,217 @@
+"""Catalog rules for the router driver (spec `agent-harness-catalog-routing`; design.md D5-D9).
+
+    classify      the classifier slot: a custom-kind model (`/classify`, translated through the catalog's signal
+                  maps) or a chat model (one forced `classify_request` call generated from the catalog)
+    complete      a forced `route_request` routing call for whatever is still missing, then the heuristic
+    resolve       guards -> intent -> override by band -> kind_map -> default (`catalog.resolve`)
+    shadow        the optional shadow classifier, measured on the same input and recorded, never used
+    act           short-circuit, hand off (with difficulty, intent and domain) or fail with the catalog default
+
+Which kind of classifier produced the signal never changes how it is resolved.
+"""
+
+from __future__ import annotations
+
+import json
+
+from app.harness import telemetry as T
+from app.harness.budgets import BudgetExceeded
+from app.harness.catalog import prompts, signal
+from app.harness.catalog.resolve import resolve
+from app.harness.context import DriverError, HandoffFailed, RunContext
+from app.harness.drivers.router import (
+    CLASSIFY_DESCRIPTION,
+    SHORT_CIRCUIT_DESCRIPTION,
+    NoRouteMatched,
+    RoutingToolNotCalled,
+    _add_usage,
+    first_route_call,
+    heuristic_difficulty,
+)
+from app.harness.model_client import ChatResult, GatewayError
+from app.harness.spec import RouterDriver
+from app.schemas import declared_model_ref
+
+ROUTE_DESCRIPTION = "Resolves the request's catalog signal to a guard, a hand-off kind or the catalog default"
+
+
+def _is_custom(ctx: RunContext, slot: str) -> bool:
+    return slot in ctx.classifier_endpoints
+
+
+def _model_ref(ctx: RunContext, slot: str) -> str | None:
+    """The model reference behind a slot or an implicit key (an inline policy fallback, a model-reference shadow)."""
+    for _path, key, entry in ctx.spec.model_entries():
+        if key == slot:
+            try:
+                return declared_model_ref(entry)
+            except (KeyError, TypeError):
+                return None
+    return None
+
+
+async def _forced_call(ctx: RunContext, slot: str, messages: list[dict], tool: dict, *, attempts: int,
+                       retry_prompt: str) -> tuple[ChatResult, dict | None, dict]:
+    name = tool["function"]["name"]
+    tool_choice = {"type": "function", "function": {"name": name}}
+    usage: dict = {"prompt_tokens": None, "completion_tokens": None}
+    result: ChatResult | None = None
+    call = None
+    for attempt in range(attempts):
+        try:
+            result = await ctx.chat(slot, messages, tools=[tool], tool_choice=tool_choice)
+        except GatewayError as exc:
+            raise DriverError(str(exc)) from None
+        _add_usage(usage, result)
+        call = first_route_call(result, name)
+        if call is not None:
+            break
+        if attempt + 1 < attempts:
+            messages = [*messages, {"role": "assistant", "content": result.content or ""},
+                        {"role": "user", "content": retry_prompt}]
+    return result, call, usage  # type: ignore[return-value]
+
+
+async def classify_with(ctx: RunContext, slot: str, *, span_kind: str) -> dict:
+    """One classifier's signal for the input (custom-kind or chat model), with its spans recorded. The slot is first
+    resolved against the request's data classification (add-classification-aware-model-routing, design.md D3): a
+    disallowed classifier is replaced by its policy fallback - a chat model by the local custom-kind one, or the
+    reverse - before deciding how to call it."""
+    cat = ctx.catalog
+    slot, _ = ctx.resolve_slot(slot)
+    if _is_custom(ctx, slot):
+        results, endpoint = await ctx.classify(slot, ctx.input)
+        ctx.recorder.tool_call(name=span_kind, args={"text": ctx.input}, result=json.dumps(results), model=endpoint,
+                               description=CLASSIFY_DESCRIPTION)
+        return signal.from_custom(cat, results, model=_model_ref(ctx, slot))
+    messages = [{"role": "system", "content": prompts.classifier_instructions(cat)},
+                {"role": "user", "content": f"Request:\n{ctx.input}"}]
+    tool = prompts.classify_tool(cat)
+    result, call, usage = await _forced_call(
+        ctx, slot, messages, tool, attempts=2,
+        retry_prompt=prompts.DEFAULT_RETRY_PROMPT.format(tool=prompts.CLASSIFY_TOOL))
+    ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
+                          prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                          kind=span_kind, attributes=result.harness_attributes or None)
+    if call is None:
+        return signal.empty()  # the completion call fills everything in
+    return signal.from_tool_args(cat, call.get("args") or {}, step="classify", model=_model_ref(ctx, slot),
+                                 tool=prompts.CLASSIFY_TOOL)
+
+
+async def _complete(ctx: RunContext, driver: RouterDriver, sig: dict) -> dict:
+    cat = ctx.catalog
+    missing = signal.missing(cat, sig)
+    if not missing:
+        return sig
+    extra = "\n\n".join(t for t in ((driver.routing.system_prompt if driver.routing else None), ctx.system_prompt) if t)
+    known = {d: (sig[d] or {}).get("value") for d in ("intent", "domain", "difficulty") if sig[d] is not None}
+    human = f"Request:\n{ctx.input}" + (f"\n\nAlready classified:\n{json.dumps(known)}" if known else "")
+    messages = [{"role": "system", "content": prompts.routing_instructions(cat, missing, extra or None)},
+                {"role": "user", "content": human}]
+    tool = prompts.route_tool(cat, missing)
+    attempts = driver.routing.max_attempts if driver.routing else 2
+    retry = (driver.routing.retry_prompt if driver.routing
+             else prompts.DEFAULT_RETRY_PROMPT.format(tool=prompts.ROUTE_TOOL))
+    result, call, usage = await _forced_call(ctx, driver.routing_model, messages, tool, attempts=attempts,
+                                             retry_prompt=retry)
+    ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
+                          prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
+                          kind="routing", attributes=result.harness_attributes or None)
+    if call is None:
+        if "intent" in missing:
+            snippet = (result.content or "").strip()[:300]
+            raise RoutingToolNotCalled(
+                f"the routing model did not call {prompts.ROUTE_TOOL} after {attempts} attempt(s)"
+                + (f"; it replied: {snippet!r}" if snippet else ""))
+        return sig
+    fill = signal.from_tool_args(cat, call.get("args") or {}, step="complete",
+                                 model=_model_ref(ctx, driver.routing_model), tool=prompts.ROUTE_TOOL, fields=missing)
+    return signal.prefer_fitting_domain(cat, signal.merge(sig, fill), sig, fill)
+
+
+async def _shadow(ctx: RunContext, driver: RouterDriver) -> dict | None:
+    shadow = ctx.spec.shadow_key()
+    if shadow is None:
+        return None
+    out: dict = {"classifier": _model_ref(ctx, shadow)}
+    if not ctx.slot_allowed(shadow):
+        # design.md D5: a shadow exists only to be measured - never substituted, never sent where it may not go
+        out["skipped"] = f"provider_not_allowed: not allowed for {ctx.data_classification} data"
+        return out
+    try:
+        raw = await classify_with(ctx, shadow, span_kind="shadow_classify")
+        out["signal"] = signal.finalize_shadow(ctx.catalog, raw)
+    except BudgetExceeded as exc:
+        out["skipped"] = f"budget: {exc}"
+    except Exception as exc:  # noqa: BLE001 - a shadow never fails the turn
+        out["error"] = str(exc)
+    return out
+
+
+def _route_attributes(decision: dict, meta: dict, sig: dict) -> dict:
+    """Flat, filterable attributes (design.md D15): each dimension's value, method and model."""
+    attrs = {
+        T.HARNESS_ROUTE_INTENT: decision.get("intent"), T.HARNESS_ROUTE_DOMAIN: decision.get("domain"),
+        T.HARNESS_ROUTE_BAND: decision.get("band"),
+        T.HARNESS_ROUTE_KIND: decision.get("routed_kind") or decision.get("guard") or decision.get("action"),
+        T.HARNESS_ROUTE_CATALOG_VERSION: meta.get("version"),
+        T.HARNESS_ROUTE_DIFFICULTY: (sig.get("difficulty") or {}).get("value"),
+    }
+    for dim in ("intent", "domain", "difficulty"):
+        prod = (sig.get(dim) or {}).get("producer") or {}
+        attrs[f"harness.route.{dim}.method"] = prod.get("method")
+        attrs[f"harness.route.{dim}.model"] = prod.get("model")
+    return attrs
+
+
+async def run_catalog(ctx: RunContext) -> str:
+    driver = ctx.spec.driver
+    assert isinstance(driver, RouterDriver)
+    cat = ctx.catalog
+    if cat is None:
+        raise DriverError(f"task catalog '{driver.rules.catalog}' does not exist")  # type: ignore[union-attr]
+    meta = dict(ctx.catalog_meta or {})
+
+    raw = await classify_with(ctx, driver.classifier, span_kind="classify")
+    # A guard the classifier already triggered short-circuits regardless of intent, so no routing call is spent on it.
+    guarded = any(g.get("triggered") for g in raw["guards"].values())
+    completed = raw if guarded else await _complete(ctx, driver, raw)
+    final = signal.finalize(cat, completed, lambda: heuristic_difficulty(ctx.input))
+    decision = resolve(cat, final, driver.kind_map)
+    target_name = ctx.handoff_targets.get(decision.get("routed_kind")) if decision["action"] == "handoff" else None
+    if target_name:
+        decision["target_agent"] = target_name
+    ctx.route_signal = {"difficulty": final["difficulty"]["value"], "source": final["difficulty"]["producer"]["method"],
+                        "intent": decision.get("intent"), "domain": decision.get("domain")}
+    if ctx.difficulty_only:
+        ctx.routing_record = {"signal": final, "decision": decision, "catalog": meta,
+                              "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
+        return ""
+    ctx.recorder.tool_call(name="route", args=final, result=json.dumps(decision), description=ROUTE_DESCRIPTION,
+                           attributes=_route_attributes(decision, meta, final))
+    shadow = await _shadow(ctx, driver)
+    ctx.routing_record = {"signal": final, "shadow": shadow, "decision": decision, "catalog": meta,
+                          "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
+
+    if decision["action"] == "short_circuit":
+        ctx.recorder.tool_call(name="short_circuit", args=decision, result=decision["response"],
+                               description=SHORT_CIRCUIT_DESCRIPTION)
+        return decision["response"]
+    if decision["action"] != "handoff":
+        raise NoRouteMatched(f"no route for intent {decision.get('intent')!r} ({decision.get('reason')}) in catalog "
+                             f"'{meta.get('name')}' v{meta.get('version')}")
+    kind = decision["routed_kind"]
+    if kind not in ctx.handoff_targets:
+        raise DriverError(f"the catalog routes to kind '{kind}', but this router has no hand-off target of that kind")
+    name = f"handoff_to_{kind}_agent"
+    description = f"Runs the hosted {kind} agent as its own governed turn and returns its final answer"
+    try:
+        result = await ctx.handoff(kind, signal=ctx.route_signal)
+    except HandoffFailed as exc:
+        ctx.recorder.tool_call(name=name, args={**decision, "target_agent": getattr(exc, "target_name", None)},
+                               error=str(exc), description=description)
+        raise
+    ctx.recorder.tool_call(name=name, args={**decision, "target_agent": result.target_name}, result=result.output,
+                           description=description)
+    return result.output

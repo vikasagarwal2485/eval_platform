@@ -75,6 +75,16 @@ def fallback_group_name(slug: str, task_type: str) -> str:
     return f"{model_group_name(slug, task_type)}__fallback"
 
 
+def candidate_group_name(slug: str, task_type: str) -> str:
+    """A staged revision's candidate group for a slot whose model differs from the active revision's
+    (`add-config-first-agent-harness`, design.md D6) - lets a draft be tested on its own model before promotion."""
+    return f"{slug}__candidate__{task_type}"
+
+
+def candidate_fallback_group_name(slug: str, task_type: str) -> str:
+    return f"{candidate_group_name(slug, task_type)}__fallback"
+
+
 def to_litellm_params(session: Session, ref: str, params: dict[str, Any] | None, settings: Settings) -> dict[str, Any]:
     """Translates one platform model reference (`refs.py`'s bare-name or `@provider/model` format) into the
     `litellm_params` object the gateway's `/model/new`/`/model/update` expects. Never resolves a provider's
@@ -192,7 +202,127 @@ def agent_gateway_group_names(session: Session, agent: Agent) -> list[str]:
         names.append(model_group_name(slug, task_type))
         if declared_model_fallback_ref(entry) is not None:
             names.append(fallback_group_name(slug, task_type))
+    # add-config-first-agent-harness (design.md D6): a hosted agent with a staged revision may also call that
+    # revision's candidate groups (test mode), so its scoped key must allow-list them too.
+    if (getattr(agent, "runtime", None) or "external") == "hosted":
+        for task_type, entry in staged_candidate_models(session, agent).items():
+            if custom_kind_endpoint(session, declared_model_ref(entry)) is not None:
+                continue
+            names.append(candidate_group_name(slug, task_type))
+            if declared_model_fallback_ref(entry) is not None:
+                names.append(candidate_fallback_group_name(slug, task_type))
     return names
+
+
+def staged_candidate_models(session: Session, agent: Agent) -> dict[str, Any]:
+    """The staged revision's model entries for slots that differ from the agent's current declared models (which
+    mirror its active revision) - exactly the slots that need candidate groups. Empty when nothing is staged."""
+    from app.models import AgentSpecRevision
+
+    staged = session.scalar(
+        select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id, AgentSpecRevision.status == "staged")
+    )
+    if staged is None:
+        return {}
+    current = agent.declared_models or {}
+    # add-tiered-model-routing (design.md D2): compared in `declared_models` shape, so each tier of a tiered slot is
+    # its own `<slot>__<tier>` entry and gets its own candidate group.
+    from app.harness.spec import AgentSpec
+
+    staged_models = AgentSpec.model_validate(staged.spec).declared_models()
+    return {slot: entry for slot, entry in staged_models.items() if current.get(slot) != entry}
+
+
+def sync_candidate_groups(
+    session: Session, agent: Agent, settings: Settings, *, previous: dict[str, Any] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Creates/updates `<slug>__candidate__<task>` (and its fallback) for every slot in `staged_candidate_models`,
+    and removes every candidate group of `previous` (the candidate map before this change) no longer needed - so
+    staging, re-staging, unstaging and promotion all converge on exactly the current staged revision's changed
+    slots. Same never-raises, report-every-outcome convention as `sync_agent_model_groups`."""
+    if not settings.gateway_url:
+        return {"*": SyncResult("skipped", "no gateway configured (EVAL_GATEWAY_URL unset)").as_dict()}
+    admin_key = os.environ.get("EVAL_GATEWAY_ADMIN_KEY")
+    if not admin_key:
+        return {"*": SyncResult("skipped", "no gateway admin credential configured").as_dict()}
+    slug = agent_slug(agent.name)
+    current = staged_candidate_models(session, agent)
+    previous = previous or {}
+    results: dict[str, dict[str, Any]] = {}
+    try:
+        client = httpx.Client(
+            base_url=settings.gateway_url, timeout=settings.gateway_sync_timeout_s,
+            headers={"Authorization": f"Bearer {admin_key}"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"*": SyncResult("error", f"could not reach gateway: {exc}").as_dict()}
+    try:
+        for task_type, entry in previous.items():
+            keep = task_type in current
+            keep_fallback = keep and declared_model_fallback_ref(current[task_type]) is not None
+            if not keep:
+                results[f"candidate:{task_type}"] = _delete_group(client, candidate_group_name(slug, task_type)).as_dict()
+            if declared_model_fallback_ref(entry) is not None and not keep_fallback:
+                results[f"candidate:{task_type}__fallback"] = _delete_group(
+                    client, candidate_fallback_group_name(slug, task_type)
+                ).as_dict()
+        for task_type, entry in current.items():
+            ref = declared_model_ref(entry)
+            if custom_kind_endpoint(session, ref) is not None:
+                results[f"candidate:{task_type}"] = SyncResult("not_gateway_routed").as_dict()
+                continue
+            params = entry.get("params") if isinstance(entry, dict) else None
+            try:
+                litellm_params = to_litellm_params(session, ref, params, settings)
+            except ValueError as exc:
+                results[f"candidate:{task_type}"] = SyncResult("error", str(exc)).as_dict()
+                continue
+            results[f"candidate:{task_type}"] = _upsert_group(
+                client, candidate_group_name(slug, task_type), litellm_params
+            ).as_dict()
+            fallback_ref = declared_model_fallback_ref(entry)
+            if fallback_ref is not None:
+                try:
+                    fb_params = to_litellm_params(session, fallback_ref, params, settings)
+                except ValueError as exc:
+                    results[f"candidate:{task_type}__fallback"] = SyncResult("error", str(exc)).as_dict()
+                else:
+                    results[f"candidate:{task_type}__fallback"] = _upsert_group(
+                        client, candidate_fallback_group_name(slug, task_type), fb_params
+                    ).as_dict()
+    finally:
+        client.close()
+    return results
+
+
+def delete_all_agent_groups(session: Session, agent: Agent, settings: Settings) -> dict[str, dict[str, Any]]:
+    """Removes every gateway group of `agent` - its declared tasks' primary and fallback groups and every
+    `<slug>__candidate__*` group - when a hosted agent is deleted (`add-config-first-agent-harness`). Never raises."""
+    if not settings.gateway_url or not os.environ.get("EVAL_GATEWAY_ADMIN_KEY"):
+        return {"*": SyncResult("skipped", "no gateway configured").as_dict()}
+    slug = agent_slug(agent.name)
+    results = sync_agent_model_groups(session, _Gone(), settings, previous_declared_models=agent.declared_models or {},
+                                      slug_override=slug)
+    names = list_model_group_names(settings) or []
+    try:
+        with httpx.Client(
+            base_url=settings.gateway_url, timeout=settings.gateway_sync_timeout_s,
+            headers={"Authorization": f"Bearer {os.environ['EVAL_GATEWAY_ADMIN_KEY']}"},
+        ) as client:
+            for name in names:
+                if name.startswith(f"{slug}__candidate__"):
+                    results[name] = _delete_group(client, name).as_dict()
+    except Exception as exc:  # noqa: BLE001
+        results["candidates"] = SyncResult("error", f"could not reach gateway: {exc}").as_dict()
+    return results
+
+
+class _Gone:
+    """Stands in for a deleted agent in `sync_agent_model_groups`: no declared models, so every previously declared
+    task's groups are removed."""
+
+    name = ""
+    declared_models: dict = {}
 
 
 @dataclass(frozen=True)
@@ -270,6 +400,7 @@ def sync_agent_model_groups(
     settings: Settings,
     *,
     previous_declared_models: dict[str, Any] | None = None,
+    slug_override: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Creates/updates the gateway's `<agent-slug>__<task-type>` model group for every entry in
     `agent.declared_models`, and removes the group for any task type present in
@@ -290,7 +421,7 @@ def sync_agent_model_groups(
     if not admin_key:
         return {"*": SyncResult("skipped", "no gateway admin credential configured").as_dict()}
 
-    slug = agent_slug(agent.name)
+    slug = slug_override or agent_slug(agent.name)
     results: dict[str, dict[str, Any]] = {}
     try:
         client = httpx.Client(
@@ -355,3 +486,25 @@ def sync_agent_model_groups(
     finally:
         client.close()
     return results
+
+
+def list_model_group_names(settings: Settings) -> list[str] | None:
+    """Every model group name the gateway currently has (static or db-backed), or `None` when the gateway is not
+    configured or cannot be read - used by the harness compliance report to find orphaned candidate groups
+    (`add-config-first-agent-harness`). Never raises."""
+    if not settings.gateway_url:
+        return None
+    admin_key = os.environ.get("EVAL_GATEWAY_ADMIN_KEY")
+    if not admin_key:
+        return None
+    try:
+        with httpx.Client(
+            base_url=settings.gateway_url,
+            timeout=settings.gateway_sync_timeout_s,
+            headers={"Authorization": f"Bearer {admin_key}"},
+        ) as client:
+            resp = client.get("/model/info")
+            resp.raise_for_status()
+            return sorted({e.get("model_name") for e in resp.json().get("data", []) if e.get("model_name")})
+    except Exception:  # noqa: BLE001 - a report, never a failure
+        return None

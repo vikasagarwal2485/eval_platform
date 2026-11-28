@@ -254,11 +254,24 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
       ? ((update.error.detail as { provider?: string } | undefined)?.provider ?? null)
       : null;
 
+  // A hosted agent's kind, declared models and hand-off targets come from its active spec revision
+  // (they change by promoting a revision on the Harness tab), so the form shows them read-only and
+  // saves only the evaluation settings.
+  const hosted = agent.runtime === 'hosted';
+
   const save = () => {
     update.mutate(
       {
-        kind,
-        declared_models: rowsToDeclaredModels(declaredModelRows),
+        ...(hosted
+          ? {}
+          : {
+              kind,
+              declared_models: rowsToDeclaredModels(declaredModelRows),
+              // Driven by the *edited* kind, not agent.kind: handoff_agent_names is only meaningful
+              // for a router, so changing kind away from it must clear the now-invalid list in the
+              // same request - [] unambiguously means "cleared".
+              handoff_agent_names: kind === 'router' ? handoffAgentNames : [],
+            }),
         eval_config: {
           evaluators,
           sample_rate: sampleRate,
@@ -269,11 +282,6 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
         rubric: useCustomRubric ? rubric.filter((c) => c.name.trim()) : null,
         clear_rubric: !useCustomRubric,
         provider_acks: pendingAcks,
-        // Driven by the *edited* kind, not agent.kind: handoff_agent_names is only meaningful for a
-        // router, so changing kind away from it must clear the now-invalid list in the same
-        // request - [] unambiguously means "cleared" (no separate clear_* flag needed, unlike the
-        // single-name field this replaced).
-        handoff_agent_names: kind === 'router' ? handoffAgentNames : [],
       },
       { onSuccess: (a) => setGatewaySync(a.gateway_sync) },
     );
@@ -302,79 +310,110 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
         <div className="card-head">
           <h2>Agent</h2>
         </div>
-        <div className="field">
-          <label htmlFor="agent-kind">Kind</label>
-          <select
-            id="agent-kind"
-            value={kind}
-            onChange={(e) => setKind(e.target.value as AgentKind)}
-            className="w-220"
-          >
-            <option value="chatbot">Chatbot</option>
-            <option value="reasoning">Reasoning</option>
-            <option value="router">Router</option>
-          </select>
-          {kind !== agent.kind && (
-            <p className="small muted">
-              Changing kind also changes the built-in rubric used when no custom rubric is set, and
-              is rejected if this agent is playground-eligible under a flavor that no longer
-              matches, or is another router&apos;s hand-off target (and the new kind isn&apos;t
-              &quot;reasoning&quot;).
-            </p>
-          )}
-        </div>
-        <DeclaredModelsEditor
-          rows={declaredModelRows}
-          onChange={setDeclaredModelRows}
-          models={models}
-          loading={isLoading}
-          acknowledgedProviders={[...agent.provider_acks, ...pendingAcks]}
-        />
-        {kind === 'router' && (
+        {hosted ? (
           <div className="field">
-            <span>Hand-off agents</span>
-            <p className="small muted mt-0">
-              One or more separate, independently registered agents this router may hand problems
-              off to - any kind (its own registered kind is purely descriptive; nothing in the
-              spawn mechanism depends on it). At least one is required for a router-kind agent; the
-              platform places no limit on how many, though today&apos;s reference router script
-              only ever uses the first.
+            <dl className="small mt-0">
+              <dt>Kind</dt>
+              <dd>{agent.kind}</dd>
+              <dt>Declared models</dt>
+              <dd>
+                {Object.entries(agent.declared_models)
+                  .map(([task, m]) => `${task}: ${typeof m === 'string' ? m : m.model}`)
+                  .join(', ')}
+              </dd>
+              {agent.handoff_agent_names.length > 0 && (
+                <>
+                  <dt>Hand-off agents</dt>
+                  <dd>{agent.handoff_agent_names.join(', ')}</dd>
+                </>
+              )}
+            </dl>
+            <p className="small muted">
+              These come from this hosted agent&apos;s active spec revision. To change them, create,
+              stage and promote a new revision on the Harness tab.
             </p>
-            <div className="stack gap-sm" role="group" aria-label="Hand-off agents">
-              {(allAgents ?? [])
-                .filter((a) => a.id !== agent.id)
-                .map((a) => (
-                  <label key={a.id} className="check">
-                    <input
-                      type="checkbox"
-                      checked={handoffAgentNames.includes(a.name)}
-                      onChange={(e) =>
-                        setHandoffAgentNames(
-                          e.target.checked
-                            ? [...handoffAgentNames, a.name]
-                            : handoffAgentNames.filter((n) => n !== a.name),
-                        )
-                      }
-                    />
-                    <span>
-                      {a.name} <span className="muted small">({a.kind})</span>
-                    </span>
-                  </label>
-                ))}
-              {(allAgents ?? []).filter((a) => a.id !== agent.id).length === 0 && (
-                <p className="small muted">No other agents are registered yet - register one first.</p>
+          </div>
+        ) : (
+          <>
+            <div className="field">
+              <label htmlFor="agent-kind">Kind</label>
+              <select
+                id="agent-kind"
+                value={kind}
+                onChange={(e) => setKind(e.target.value as AgentKind)}
+                className="w-220"
+              >
+                <option value="chatbot">Chatbot</option>
+                <option value="reasoning">Reasoning</option>
+                <option value="router">Router</option>
+              </select>
+              {kind !== agent.kind && (
+                <p className="small muted">
+                  Changing kind also changes the built-in rubric used when no custom rubric is set,
+                  and is rejected if this agent is playground-eligible under a flavor that no longer
+                  matches, or is another router&apos;s hand-off target (and the new kind isn&apos;t
+                  &quot;reasoning&quot;).
+                </p>
               )}
             </div>
-            {handoffAgentNames.length === 0 && (
-              <p className="small field-error">At least one hand-off agent is required.</p>
+            <DeclaredModelsEditor
+              rows={declaredModelRows}
+              onChange={setDeclaredModelRows}
+              models={models}
+              loading={isLoading}
+              acknowledgedProviders={[...agent.provider_acks, ...pendingAcks]}
+            />
+            {kind === 'router' && (
+              <div className="field">
+                <span>Hand-off agents</span>
+                <p className="small muted mt-0">
+                  One or more separate, independently registered agents this router may hand
+                  problems off to - any kind (its own registered kind is purely descriptive; nothing
+                  in the spawn mechanism depends on it). At least one is required for a router-kind
+                  agent; the platform places no limit on how many, though today&apos;s reference
+                  router script only ever uses the first.
+                </p>
+                <div className="stack gap-sm" role="group" aria-label="Hand-off agents">
+                  {(allAgents ?? [])
+                    .filter((a) => a.id !== agent.id)
+                    .map((a) => (
+                      <label key={a.id} className="check">
+                        <input
+                          type="checkbox"
+                          checked={handoffAgentNames.includes(a.name)}
+                          onChange={(e) =>
+                            setHandoffAgentNames(
+                              e.target.checked
+                                ? [...handoffAgentNames, a.name]
+                                : handoffAgentNames.filter((n) => n !== a.name),
+                            )
+                          }
+                        />
+                        <span>
+                          {a.name} <span className="muted small">({a.kind})</span>
+                        </span>
+                      </label>
+                    ))}
+                  {(allAgents ?? []).filter((a) => a.id !== agent.id).length === 0 && (
+                    <p className="small muted">
+                      No other agents are registered yet - register one first.
+                    </p>
+                  )}
+                </div>
+                {handoffAgentNames.length === 0 && (
+                  <p className="small field-error">At least one hand-off agent is required.</p>
+                )}
+              </div>
             )}
-          </div>
+          </>
         )}
         <div className="row">
           <button
             type="button"
             onClick={save}
-            disabled={update.isPending || (kind === 'router' && handoffAgentNames.length === 0)}
+            disabled={
+              update.isPending || (!hosted && kind === 'router' && handoffAgentNames.length === 0)
+            }
           >
             {update.isPending ? 'Saving…' : 'Save settings'}
           </button>
@@ -526,8 +565,8 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             })()}
         </pre>
         <p className="small muted">
-          Prefer not to run this by hand? Enable this agent for the{' '}
-          <strong>Playground</strong> tab above to spawn it from the browser instead.
+          Prefer not to run this by hand? Enable this agent for the <strong>Playground</strong> tab
+          above to spawn it from the browser instead.
         </p>
       </section>
     </div>

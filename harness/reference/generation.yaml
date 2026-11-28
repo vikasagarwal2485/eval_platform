@@ -1,0 +1,34 @@
+# Example generation agent (add-config-first-agent-harness, spec `reference-harness-agents`).
+# Single-shot drafting with personal data redacted from whatever it writes before it is returned or recorded.
+apiVersion: harness/v1
+kind: AgentSpec
+name: release-notes-writer-hosted
+description: Drafts short, customer-facing release notes from a list of changes.
+profile: generation
+models:
+  default: gemma4:e4b
+instructions:
+  system_prompt: |-
+    You write concise, friendly release notes for customers. Use short bullet points, plain language, and no
+    internal ticket numbers.
+driver:
+  type: single_shot
+  model: default
+policies:
+  - id: output-pii
+    type: pii
+    hooks: [output]
+    action: redact
+  - id: no-internal-hosts
+    type: pattern_guard
+    hooks: [output]
+    action: redact
+    config:
+      patterns: ['\b[a-z0-9-]+\.internal\.example\.com\b']
+      replacement: '[internal host]'
+budgets:
+  max_llm_calls: 1
+  timeout_s: 180
+governance:
+  owner: product-marketing
+  data_classification: internal

@@ -214,6 +214,26 @@ cross-model judging (same rubric mechanics, same "never self-judged" guarantee -
 - A turn's agent-reported latency and token counts are **not comparable** to a benchmark run's own measurements -
   they come from the agent's side, not this platform's.
 
+## Hosted agents (agent harness)
+
+Besides observing agents you run yourself, the platform can **run agents for you from a declarative spec**. A
+hosted agent is one `harness/v1` YAML document covering its profile (chatbot, reasoning, router, classification, Q&A
+or generation), model slots, instructions and skills, driver, connectors (MCP tools), policies, budgets and
+governance. The platform validates it, keeps it as immutable revisions (draft, staged, active, retired), and lets you
+test a staged revision on its own models, promote it (optionally behind an evaluation gate) and roll it back in one
+step. Every model call goes through the gateway with a key the platform holds, and every tool call through a
+registered connector, with guardrails and budgets enforced. Hosted turns are evaluated and monitored exactly like
+external ones.
+
+```bash
+make harness-seed   # registers the hosted reference agents (equivalents of agents/*.py) and two connectors
+```
+
+Hosted agents appear under **Agents** with a `hosted` badge, and their pages gain Harness, Test console and Runs
+tabs. Connectors, the org baseline policy and the audit log live under **Harness**. See
+[`harness/README.md`](harness/README.md) for the spec reference, policies, connectors, the governance lifecycle and
+the documented parity differences from the script agents.
+
 ## How scoring works
 
 | Category | How it is scored |

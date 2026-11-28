@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import type { AgentEvaluation, AgentJudgement, AgentTurnDetail } from '../../api/types';
-import { useEvaluateTurn } from '../../api/hooks';
+import { useAgent, useEvaluateTurn } from '../../api/hooks';
+import { useTurnRun } from '../../api/harness';
+import { RunDetail } from '../harness/RunLedger';
 import { fmtDate, fmtMs, fmtPct } from '../../lib/format';
 import SpanTree from '../SpanTree';
 import { OutcomeBadge } from '../ui';
@@ -20,6 +22,23 @@ function CriteriaList({
         </li>
       ))}
     </ul>
+  );
+}
+
+/** add-config-first-agent-harness: a hosted agent's turn links to the run, revision and spec hash that produced it. */
+function HostedRunLink({ agentId, turnId }: { agentId: number; turnId: number }) {
+  const { data: agent } = useAgent(agentId);
+  const hosted = agent?.runtime === 'hosted';
+  const { data: run } = useTurnRun(agentId, turnId, hosted);
+  if (!hosted || !run) return null;
+  return (
+    <details className="mt-sm">
+      <summary>
+        Hosted run {run.id.slice(0, 8)} · revision {run.revision} ·{' '}
+        <code>{run.spec_hash.slice(0, 12)}</code>
+      </summary>
+      <RunDetail run={run} />
+    </details>
   );
 }
 
@@ -139,6 +158,8 @@ export default function AgentTurnDrilldown({
           ))}
         </details>
       )}
+
+      <HostedRunLink agentId={agentId} turnId={turn.id} />
 
       <h2 className="eval-heading">Evaluation</h2>
       {evaluations.length === 0 && <div className="muted">Not evaluated yet.</div>}

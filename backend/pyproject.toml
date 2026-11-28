@@ -22,6 +22,12 @@ dependencies = [
   # add-agent-playground: Fernet symmetric encryption for a playground-eligible agent's stored
   # spawn credentials (design.md D2) - the platform's first reversibly-stored secret.
   "cryptography>=42",
+  # add-config-first-agent-harness: the hosted runtime's connector client (MCP over stdio/HTTP, design.md D8).
+  # Pinned to exactly agents/requirements.txt's version - tests/harness/test_dependency_pins.py fails if they drift.
+  "mcp==2.3.0",
+  # add-config-first-agent-harness: the `output_schema` policy's JSON Schema check and the offline validation of
+  # reference specs against the published `harness/v1` schema.
+  "jsonschema>=4.20",
 ]
 
 [project.optional-dependencies]
@@ -38,7 +44,6 @@ dev = [
   "langchain==1.4.6",
   "langchain-openai==1.7.2",
   "langgraph==1.2.16",
-  "mcp==2.3.0",
 ]
 
 [tool.setuptools.packages.find]

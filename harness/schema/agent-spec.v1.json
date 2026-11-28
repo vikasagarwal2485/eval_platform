@@ -1,0 +1,1624 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eval-platform.local/harness/schema/agent-spec.v1.json",
+  "$defs": {
+    "Budgets": {
+      "additionalProperties": false,
+      "description": "Per-turn budgets; any omitted budget takes the platform default (`budgets.PLATFORM_DEFAULTS`), and every\nbudget is bounded by the org baseline's cap.",
+      "properties": {
+        "max_llm_calls": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Llm Calls"
+        },
+        "max_tool_calls": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Tool Calls"
+        },
+        "max_total_tokens": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Total Tokens"
+        },
+        "max_cost_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Cost Usd"
+        },
+        "timeout_s": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout S"
+        },
+        "max_handoff_depth": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Handoff Depth"
+        },
+        "max_concurrent_turns": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Concurrent Turns"
+        }
+      },
+      "title": "Budgets",
+      "type": "object"
+    },
+    "CatalogRules": {
+      "additionalProperties": false,
+      "description": "add-harness-task-catalog (design.md D4, D7): routes are resolved in-process from the named shared task catalog.",
+      "properties": {
+        "catalog": {
+          "description": "Name of the task catalog (e.g. `tasks`).",
+          "minLength": 1,
+          "title": "Catalog",
+          "type": "string"
+        }
+      },
+      "required": [
+        "catalog"
+      ],
+      "title": "CatalogRules",
+      "type": "object"
+    },
+    "ConnectorRules": {
+      "additionalProperties": false,
+      "properties": {
+        "connector": {
+          "minLength": 1,
+          "title": "Connector",
+          "type": "string"
+        },
+        "tool": {
+          "default": "resolve_route",
+          "minLength": 1,
+          "title": "Tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "connector"
+      ],
+      "title": "ConnectorRules",
+      "type": "object"
+    },
+    "ConnectorUse": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "tools": {
+          "description": "The tools of this connector the spec may call.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Tools",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "tools"
+      ],
+      "title": "ConnectorUse",
+      "type": "object"
+    },
+    "EvalGate": {
+      "additionalProperties": false,
+      "properties": {
+        "suite": {
+          "description": "Name of the test suite to replay.",
+          "minLength": 1,
+          "title": "Suite",
+          "type": "string"
+        },
+        "categories": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Categories",
+          "type": "array"
+        },
+        "min_pass_rate": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Min Pass Rate",
+          "type": "number"
+        }
+      },
+      "required": [
+        "suite",
+        "min_pass_rate"
+      ],
+      "title": "EvalGate",
+      "type": "object"
+    },
+    "Governance": {
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Owner"
+        },
+        "data_classification": {
+          "default": "internal",
+          "enum": [
+            "public",
+            "internal",
+            "confidential",
+            "restricted"
+          ],
+          "title": "Data Classification",
+          "type": "string"
+        },
+        "eval_gate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EvalGate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "policy_fallbacks": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Deprecated: declare `policy_fallback` on the slot's model instead.",
+          "title": "Policy Fallbacks",
+          "type": "object"
+        }
+      },
+      "title": "Governance",
+      "type": "object"
+    },
+    "HarnessModelSpec": {
+      "additionalProperties": false,
+      "description": "A slot's model object in a harness spec: the registry's `DeclaredModelSpec` (model, params, gateway fallback)\nplus `policy_fallback` - the model used instead when the org baseline does not allow this model's provider for a\nrequest's data classification. Omitted from the normalised form while unset.",
+      "properties": {
+        "model": {
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Params"
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fallback"
+        },
+        "policy_fallback": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model used instead when this model's provider is not allowed for the request's classification.",
+          "title": "Policy Fallback"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "HarnessModelSpec",
+      "type": "object"
+    },
+    "HistoryConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "max_turns": {
+          "default": 20,
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Max Turns",
+          "type": "integer"
+        }
+      },
+      "title": "HistoryConfig",
+      "type": "object"
+    },
+    "InlineRules": {
+      "additionalProperties": false,
+      "properties": {
+        "inline": {
+          "items": {
+            "$ref": "#/$defs/RouteRule"
+          },
+          "minItems": 1,
+          "title": "Inline",
+          "type": "array"
+        },
+        "default": {
+          "$ref": "#/$defs/RouteDefault",
+          "default": {
+            "action": "error"
+          }
+        }
+      },
+      "required": [
+        "inline"
+      ],
+      "title": "InlineRules",
+      "type": "object"
+    },
+    "InputLengthConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "max_chars": {
+          "minimum": 1,
+          "title": "Max Chars",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "max_chars"
+      ],
+      "title": "InputLengthConfig",
+      "type": "object"
+    },
+    "InputLengthPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "hooks": {
+          "items": {
+            "enum": [
+              "input",
+              "pre_model",
+              "post_model",
+              "pre_tool",
+              "post_tool",
+              "output"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Hooks",
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "input_length",
+          "title": "Type",
+          "type": "string"
+        },
+        "action": {
+          "const": "deny",
+          "default": "deny",
+          "title": "Action",
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/InputLengthConfig"
+        }
+      },
+      "required": [
+        "id",
+        "hooks",
+        "type",
+        "config"
+      ],
+      "title": "InputLengthPolicy",
+      "type": "object"
+    },
+    "Instructions": {
+      "additionalProperties": false,
+      "description": "The agent's system prompt and skills. Skills' instructions are prepended, in declared order, ahead of the\nsystem prompt, joined by blank lines - exactly the scripts' `compose_system_prompt`.",
+      "properties": {
+        "system_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "System Prompt"
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Skills",
+          "type": "array"
+        }
+      },
+      "title": "Instructions",
+      "type": "object"
+    },
+    "LlmStep": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "llm",
+          "title": "Type",
+          "type": "string"
+        },
+        "model": {
+          "description": "The model slot this step calls.",
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "prompt": {
+          "description": "Template: {input}, {steps.<id>.output}; {{ and }} escape braces.",
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "system_prompt": {
+          "default": true,
+          "description": "Whether the composed system prompt is sent.",
+          "title": "System Prompt",
+          "type": "boolean"
+        },
+        "record_thinking": {
+          "default": true,
+          "description": "Whether the call's thinking text is recorded.",
+          "title": "Record Thinking",
+          "type": "boolean"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The `eval.kind` span label; defaults to the step id.",
+          "title": "Kind"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "model",
+        "prompt"
+      ],
+      "title": "LlmStep",
+      "type": "object"
+    },
+    "ModelObject": {
+      "additionalProperties": false,
+      "description": "A model given as an object in a harness spec (a slot's or a tier's): the registry's `DeclaredModelSpec` with\nits unset optional fields omitted from the normalised form, so a stored revision shows only what was declared.",
+      "properties": {
+        "model": {
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "params": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Params"
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fallback"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "ModelObject",
+      "type": "object"
+    },
+    "OutputSchemaConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "labels": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Labels"
+        },
+        "json_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Schema"
+        },
+        "on_fail": {
+          "default": "deny",
+          "enum": [
+            "deny",
+            "retry_once"
+          ],
+          "title": "On Fail",
+          "type": "string"
+        },
+        "retry_prompt": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Retry Prompt"
+        }
+      },
+      "title": "OutputSchemaConfig",
+      "type": "object"
+    },
+    "OutputSchemaPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "hooks": {
+          "items": {
+            "enum": [
+              "input",
+              "pre_model",
+              "post_model",
+              "pre_tool",
+              "post_tool",
+              "output"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Hooks",
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "output_schema",
+          "title": "Type",
+          "type": "string"
+        },
+        "action": {
+          "const": "deny",
+          "default": "deny",
+          "title": "Action",
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/OutputSchemaConfig",
+          "default": {
+            "labels": null,
+            "json_schema": null,
+            "on_fail": "deny",
+            "retry_prompt": null
+          }
+        }
+      },
+      "required": [
+        "id",
+        "hooks",
+        "type"
+      ],
+      "title": "OutputSchemaPolicy",
+      "type": "object"
+    },
+    "OutputSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "labels": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Labels"
+        },
+        "json_schema": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Schema"
+        }
+      },
+      "title": "OutputSpec",
+      "type": "object"
+    },
+    "PatternGuardConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "patterns": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Patterns",
+          "type": "array"
+        },
+        "replacement": {
+          "default": "[REDACTED]",
+          "title": "Replacement",
+          "type": "string"
+        },
+        "ignore_case": {
+          "default": true,
+          "title": "Ignore Case",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "patterns"
+      ],
+      "title": "PatternGuardConfig",
+      "type": "object"
+    },
+    "PatternGuardPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "hooks": {
+          "items": {
+            "enum": [
+              "input",
+              "pre_model",
+              "post_model",
+              "pre_tool",
+              "post_tool",
+              "output"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Hooks",
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "pattern_guard",
+          "title": "Type",
+          "type": "string"
+        },
+        "action": {
+          "default": "deny",
+          "enum": [
+            "deny",
+            "redact",
+            "classify"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/PatternGuardConfig"
+        },
+        "classify_as": {
+          "anyOf": [
+            {
+              "enum": [
+                "public",
+                "internal",
+                "confidential",
+                "restricted"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A match on the input raises the request's data classification to at least this level.",
+          "title": "Classify As"
+        }
+      },
+      "required": [
+        "id",
+        "hooks",
+        "type",
+        "config"
+      ],
+      "title": "PatternGuardPolicy",
+      "type": "object"
+    },
+    "PiiConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "types": {
+          "default": [
+            "email",
+            "phone",
+            "card",
+            "ip",
+            "national_id"
+          ],
+          "items": {
+            "enum": [
+              "email",
+              "phone",
+              "card",
+              "ip",
+              "national_id"
+            ],
+            "type": "string"
+          },
+          "title": "Types",
+          "type": "array"
+        }
+      },
+      "title": "PiiConfig",
+      "type": "object"
+    },
+    "PiiPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "hooks": {
+          "items": {
+            "enum": [
+              "input",
+              "pre_model",
+              "post_model",
+              "pre_tool",
+              "post_tool",
+              "output"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Hooks",
+          "type": "array"
+        },
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "pii",
+          "title": "Type",
+          "type": "string"
+        },
+        "action": {
+          "default": "redact",
+          "enum": [
+            "deny",
+            "redact",
+            "classify"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/PiiConfig",
+          "default": {
+            "types": [
+              "email",
+              "phone",
+              "card",
+              "ip",
+              "national_id"
+            ]
+          }
+        },
+        "classify_as": {
+          "anyOf": [
+            {
+              "enum": [
+                "public",
+                "internal",
+                "confidential",
+                "restricted"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A match on the input raises the request's data classification to at least this level.",
+          "title": "Classify As"
+        }
+      },
+      "required": [
+        "id",
+        "hooks",
+        "type"
+      ],
+      "title": "PiiPolicy",
+      "type": "object"
+    },
+    "PipelineDriver": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "pipeline",
+          "title": "Type",
+          "type": "string"
+        },
+        "steps": {
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "llm": "#/$defs/LlmStep",
+                "tool": "#/$defs/ToolStep"
+              },
+              "propertyName": "type"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/LlmStep"
+              },
+              {
+                "$ref": "#/$defs/ToolStep"
+              }
+            ]
+          },
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The step whose output is the turn's output; default last.",
+          "title": "Output"
+        },
+        "workflow_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow Name"
+        }
+      },
+      "required": [
+        "type",
+        "steps"
+      ],
+      "title": "PipelineDriver",
+      "type": "object"
+    },
+    "RouteDefault": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "const": "error",
+          "default": "error",
+          "title": "Action",
+          "type": "string"
+        }
+      },
+      "title": "RouteDefault",
+      "type": "object"
+    },
+    "RouteRule": {
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "minLength": 1,
+          "title": "Task",
+          "type": "string"
+        },
+        "label": {
+          "description": "The label to match, or `*` for any label of that task.",
+          "minLength": 1,
+          "title": "Label",
+          "type": "string"
+        },
+        "min_confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Confidence"
+        },
+        "action": {
+          "enum": [
+            "short_circuit",
+            "handoff"
+          ],
+          "title": "Action",
+          "type": "string"
+        },
+        "response": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Response"
+        },
+        "target_kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Kind"
+        },
+        "target_agent": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target Agent"
+        }
+      },
+      "required": [
+        "task",
+        "label",
+        "action"
+      ],
+      "title": "RouteRule",
+      "type": "object"
+    },
+    "RouterDriver": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "router",
+          "title": "Type",
+          "type": "string"
+        },
+        "classifier": {
+          "description": "Model slot of the classifier: a custom-kind model, or (with catalog rules) a chat model.",
+          "minLength": 1,
+          "title": "Classifier",
+          "type": "string"
+        },
+        "routing_model": {
+          "description": "Model slot of the routing call.",
+          "minLength": 1,
+          "title": "Routing Model",
+          "type": "string"
+        },
+        "routing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoutingInstructions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rules": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InlineRules"
+            },
+            {
+              "$ref": "#/$defs/ConnectorRules"
+            },
+            {
+              "$ref": "#/$defs/CatalogRules"
+            }
+          ],
+          "title": "Rules"
+        },
+        "handoff_targets": {
+          "default": [],
+          "description": "Registered names of the hosted hand-off targets.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Handoff Targets",
+          "type": "array"
+        },
+        "handoff_kinds": {
+          "default": [],
+          "description": "Agent kinds the router may hand off to.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Handoff Kinds",
+          "type": "array"
+        },
+        "workflow_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workflow Name"
+        },
+        "emit_difficulty": {
+          "default": false,
+          "description": "Ask the routing call for a 0-1 difficulty and pass it to the hand-off target.",
+          "title": "Emit Difficulty",
+          "type": "boolean"
+        },
+        "kind_map": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Catalog kind -> this router's kind (or `error`), e.g. {qa: chatbot}.",
+          "title": "Kind Map",
+          "type": "object"
+        },
+        "shadow_classifier": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A classifier measured alongside, never used for routing: a model reference, or a model slot.",
+          "title": "Shadow Classifier"
+        }
+      },
+      "required": [
+        "type",
+        "classifier",
+        "routing_model",
+        "rules"
+      ],
+      "title": "RouterDriver",
+      "type": "object"
+    },
+    "RoutingInstructions": {
+      "additionalProperties": false,
+      "properties": {
+        "system_prompt": {
+          "description": "The routing contract; always sent, never replaced.",
+          "minLength": 1,
+          "title": "System Prompt",
+          "type": "string"
+        },
+        "retry_prompt": {
+          "description": "The corrective message sent when no tool call is found.",
+          "minLength": 1,
+          "title": "Retry Prompt",
+          "type": "string"
+        },
+        "max_attempts": {
+          "default": 2,
+          "maximum": 5,
+          "minimum": 1,
+          "title": "Max Attempts",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "system_prompt",
+        "retry_prompt"
+      ],
+      "title": "RoutingInstructions",
+      "type": "object"
+    },
+    "SingleShotDriver": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "single_shot",
+          "title": "Type",
+          "type": "string"
+        },
+        "model": {
+          "default": "default",
+          "description": "The model slot every call uses.",
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "history": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistoryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional `eval.kind` label recorded on the call's span.",
+          "title": "Kind"
+        },
+        "record_thinking": {
+          "default": false,
+          "title": "Record Thinking",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "title": "SingleShotDriver",
+      "type": "object"
+    },
+    "TieredSlot": {
+      "additionalProperties": false,
+      "description": "A slot whose model is chosen per call from its tiers by difficulty (design.md D1). `thresholds[i]` is the\ndifficulty from which the (i+1)-th declared tier (in low < medium < high order) applies; a threshold of 1 makes\nthe tiers above it unreachable by difficulty while still declared.",
+      "properties": {
+        "tiers": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/ModelObject"
+              }
+            ]
+          },
+          "description": "Two or more of low / medium / high.",
+          "minProperties": 2,
+          "propertyNames": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ]
+          },
+          "title": "Tiers",
+          "type": "object"
+        },
+        "default": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": "string",
+          "description": "The tier used when the run has no difficulty.",
+          "title": "Default"
+        },
+        "thresholds": {
+          "description": "One per adjacent pair of declared tiers, non-decreasing in (0, 1].",
+          "items": {
+            "type": "number"
+          },
+          "title": "Thresholds",
+          "type": "array"
+        },
+        "policy_fallback": {
+          "anyOf": [
+            {
+              "maxLength": 300,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Model used when no tier's provider is allowed for the request's classification.",
+          "title": "Policy Fallback"
+        }
+      },
+      "required": [
+        "tiers",
+        "default",
+        "thresholds"
+      ],
+      "title": "TieredSlot",
+      "type": "object"
+    },
+    "Tiering": {
+      "additionalProperties": false,
+      "properties": {
+        "objective": {
+          "$ref": "#/$defs/TieringObjective",
+          "default": {
+            "quality_floor": null,
+            "max_cost_per_turn_usd": null
+          }
+        },
+        "estimator": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TieringEstimator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "expected_completion_tokens": {
+          "default": 512,
+          "description": "Completion tokens assumed by the cost-ceiling estimate without history.",
+          "minimum": 1,
+          "title": "Expected Completion Tokens",
+          "type": "integer"
+        }
+      },
+      "title": "Tiering",
+      "type": "object"
+    },
+    "TieringEstimator": {
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "description": "An untiered slot that rates the input's difficulty.",
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "title": "TieringEstimator",
+      "type": "object"
+    },
+    "TieringObjective": {
+      "additionalProperties": false,
+      "properties": {
+        "quality_floor": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Target evaluation score.",
+          "title": "Quality Floor"
+        },
+        "max_cost_per_turn_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Hard per-turn cost ceiling.",
+          "title": "Max Cost Per Turn Usd"
+        }
+      },
+      "title": "TieringObjective",
+      "type": "object"
+    },
+    "ToolStep": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[A-Za-z_][A-Za-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "tool",
+          "title": "Type",
+          "type": "string"
+        },
+        "connector": {
+          "minLength": 1,
+          "title": "Connector",
+          "type": "string"
+        },
+        "tool": {
+          "minLength": 1,
+          "title": "Tool",
+          "type": "string"
+        },
+        "arguments": {
+          "additionalProperties": true,
+          "default": {},
+          "title": "Arguments",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "connector",
+        "tool"
+      ],
+      "title": "ToolStep",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "harness/v1",
+      "description": "Always `harness/v1`."
+    },
+    "kind": {
+      "const": "AgentSpec",
+      "title": "Kind",
+      "type": "string"
+    },
+    "name": {
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9 ._-]{0,199}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "profile": {
+      "enum": [
+        "chatbot",
+        "reasoning",
+        "router",
+        "classification",
+        "qa",
+        "generation"
+      ],
+      "title": "Profile",
+      "type": "string"
+    },
+    "models": {
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "string"
+          },
+          {
+            "$ref": "#/$defs/HarnessModelSpec"
+          },
+          {
+            "$ref": "#/$defs/TieredSlot"
+          }
+        ]
+      },
+      "minProperties": 1,
+      "title": "Models",
+      "type": "object"
+    },
+    "instructions": {
+      "$ref": "#/$defs/Instructions",
+      "default": {
+        "system_prompt": null,
+        "skills": []
+      }
+    },
+    "driver": {
+      "discriminator": {
+        "mapping": {
+          "pipeline": "#/$defs/PipelineDriver",
+          "router": "#/$defs/RouterDriver",
+          "single_shot": "#/$defs/SingleShotDriver"
+        },
+        "propertyName": "type"
+      },
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SingleShotDriver"
+        },
+        {
+          "$ref": "#/$defs/PipelineDriver"
+        },
+        {
+          "$ref": "#/$defs/RouterDriver"
+        }
+      ],
+      "title": "Driver"
+    },
+    "connectors": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ConnectorUse"
+      },
+      "title": "Connectors",
+      "type": "array"
+    },
+    "policies": {
+      "default": [],
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "input_length": "#/$defs/InputLengthPolicy",
+            "output_schema": "#/$defs/OutputSchemaPolicy",
+            "pattern_guard": "#/$defs/PatternGuardPolicy",
+            "pii": "#/$defs/PiiPolicy"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/InputLengthPolicy"
+          },
+          {
+            "$ref": "#/$defs/PatternGuardPolicy"
+          },
+          {
+            "$ref": "#/$defs/PiiPolicy"
+          },
+          {
+            "$ref": "#/$defs/OutputSchemaPolicy"
+          }
+        ]
+      },
+      "title": "Policies",
+      "type": "array"
+    },
+    "budgets": {
+      "$ref": "#/$defs/Budgets",
+      "default": {
+        "max_llm_calls": null,
+        "max_tool_calls": null,
+        "max_total_tokens": null,
+        "max_cost_usd": null,
+        "timeout_s": null,
+        "max_handoff_depth": null,
+        "max_concurrent_turns": null
+      }
+    },
+    "output": {
+      "$ref": "#/$defs/OutputSpec",
+      "default": {
+        "labels": null,
+        "json_schema": null
+      }
+    },
+    "governance": {
+      "$ref": "#/$defs/Governance",
+      "default": {
+        "owner": null,
+        "data_classification": "internal",
+        "eval_gate": null
+      }
+    },
+    "tiering": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Tiering"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "name",
+    "profile",
+    "models",
+    "driver"
+  ],
+  "title": "AgentSpec",
+  "type": "object"
+}

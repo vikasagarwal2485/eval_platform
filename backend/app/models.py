@@ -310,8 +310,22 @@ class Agent(Base):
     # Required (non-empty) whenever `kind == "router"`; must be empty for every other kind.
     handoff_agent_names: Mapped[list] = mapped_column(JSON, default=list)
 
+    # add-config-first-agent-harness (design.md D15): `external` - the only behaviour before that change - is an
+    # agent the user runs themselves and that reports in through ingest; `hosted` is one the platform runs from its
+    # active spec revision. `active_revision_id` is a denormalised pointer to the revision whose `status` is
+    # `active` (the revision row is the source of truth) - a plain integer rather than a foreign key, so the
+    # agent <-> revision pair has no circular constraint for SQLite's batch migrations or the ORM's delete order.
+    # A hosted agent's scoped gateway key reuses `playground_gateway_key_enc` above ("the agent's stored scoped
+    # key"), so no new credential column exists.
+    runtime: Mapped[str] = mapped_column(String(10), default="external", server_default="external")
+    active_revision_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     sessions: Mapped[list[AgentSession]] = relationship(back_populates="agent", cascade="all, delete-orphan")
     turns: Mapped[list[AgentTurn]] = relationship(back_populates="agent", cascade="all, delete-orphan")
+    spec_revisions: Mapped[list[AgentSpecRevision]] = relationship(
+        back_populates="agent", cascade="all, delete-orphan", order_by="AgentSpecRevision.number"
+    )
+    harness_runs: Mapped[list[HarnessRun]] = relationship(cascade="all, delete-orphan", passive_deletes=True)
 
 
 class AgentSession(Base):
@@ -435,3 +449,212 @@ class TurnJudgement(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     evaluation: Mapped[TurnEvaluation] = relationship(back_populates="judgements")
+
+
+# ------------------------------------------------------------------ config-first agent harness (design.md D15)
+class AgentSpecRevision(Base):
+    """One immutable revision of a hosted agent's spec (spec `agent-harness-governance`). `spec` is the
+    normalised `harness/v1` document and is never modified once stored; only the lifecycle fields change.
+    At most one `active` and one `staged` revision per agent is enforced in `app.harness.governance`."""
+
+    __tablename__ = "agent_spec_revision"
+    __table_args__ = (UniqueConstraint("agent_id", "number", name="uq_agent_spec_revision_number"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    number: Mapped[int] = mapped_column(Integer)
+    spec: Mapped[dict] = mapped_column(JSON)
+    spec_hash: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(10), default="draft")  # draft | staged | active | retired
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The latest evaluation gate's state and verdict: {status: waiting|running|passed|failed|error, pass_rate,
+    # min_pass_rate, cases: [...], ...} - None until a gate is ever requested.
+    gate_result: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    staged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    agent: Mapped[Agent] = relationship(back_populates="spec_revisions")
+
+
+class HarnessConnector(Base):
+    """A platform-registered MCP connector (spec `agent-harness-connectors`). `credential_env` maps an
+    environment variable name *inside the connector process* to the name of an environment variable of the
+    platform's own process - only ever references, never values."""
+
+    __tablename__ = "harness_connector"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    transport: Mapped[str] = mapped_column(String(20))  # mcp_stdio | mcp_http
+    config: Mapped[dict] = mapped_column(JSON, default=dict)
+    tools: Mapped[list] = mapped_column(JSON, default=list)  # the allowlist
+    credential_env: Mapped[dict] = mapped_column(JSON, default=dict)
+    timeout_s: Mapped[float] = mapped_column(Float, default=30.0)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessOrgPolicy(Base):
+    """One version of the org baseline (spec `agent-harness-policies`). Each change appends a new row; the
+    highest `version` is the one in force, earlier rows are the history."""
+
+    __tablename__ = "harness_org_policy"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, unique=True)
+    policy: Mapped[dict] = mapped_column(JSON)
+    policy_hash: Mapped[str] = mapped_column(String(64))
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_by: Mapped[str] = mapped_column(String(200), default="unknown")
+
+
+class HarnessRun(Base):
+    """The run ledger (spec `agent-harness-governance`, "Every hosted run is recorded in a run ledger"): one row per
+    hosted invocation, including hand-off children and test/gate runs. Test and gate runs never create
+    `agent_turn` rows (design.md D15), so their input, output and span records live here instead."""
+
+    __tablename__ = "harness_run"
+    __table_args__ = (Index("ix_harness_run_agent_started", "agent_id", "started_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    revision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("agent_spec_revision.id", ondelete="SET NULL"), nullable=True
+    )
+    revision_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    spec_hash: Mapped[str] = mapped_column(String(64), default="")
+    traffic: Mapped[str] = mapped_column(String(10), default="live")  # live | test | gate
+    turn_external_id: Mapped[str] = mapped_column(String(200), index=True)
+    session_external_id: Mapped[str] = mapped_column(String(200))
+    parent_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("harness_run.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    depth: Mapped[int] = mapped_column(Integer, default=0)
+    # running | ok | error | denied | budget_exceeded | timeout
+    status: Mapped[str] = mapped_column(String(20), default="running")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input: Mapped[str] = mapped_column(Text, default="")
+    reference: Mapped[str | None] = mapped_column(Text, nullable=True)
+    output: Mapped[str] = mapped_column(Text, default="")
+    decisions: Mapped[list] = mapped_column(JSON, default=list)
+    usage: Mapped[dict] = mapped_column(JSON, default=dict)
+    spans: Mapped[list] = mapped_column(JSON, default=list)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # add-tiered-model-routing (design.md D6, D13): the run's difficulty and its source (router | estimator |
+    # forced), and one entry per tiered model call - what the tier analysis and the ceiling estimate read.
+    difficulty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    difficulty_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    tier_choices: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # add-harness-task-catalog (design.md D9): a catalog router's normalised signal, shadow, decision and catalog
+    # version; and, on a hand-off child, the intent and domain it was routed with.
+    routing_signal: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    route_intent: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    route_domain: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # add-classification-aware-model-routing (design.md D8): the request's data classification and why.
+    data_classification: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    classification_reasons: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+
+
+class HarnessTaskCatalog(Base):
+    """A version of a task catalog (spec `agent-harness-task-catalog`, "The catalog is a versioned, audited platform
+    resource"): append-only; the highest version per name is in force."""
+
+    __tablename__ = "harness_task_catalog"
+    __table_args__ = (UniqueConstraint("name", "version", name="uq_harness_task_catalog_version"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(64), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    document: Mapped[dict] = mapped_column(JSON)
+    hash: Mapped[str] = mapped_column(String(64))
+    updated_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessTierSweep(Base):
+    """A tier sweep (spec `agent-harness-tier-learning`, "A tier sweep measures every tier on the same inputs"):
+    one test suite replayed once per declared tier of one revision, forcing that tier."""
+
+    __tablename__ = "harness_tier_sweep"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    revision_number: Mapped[int] = mapped_column(Integer)
+    suite_id: Mapped[int | None] = mapped_column(ForeignKey("suite.id", ondelete="SET NULL"), nullable=True)
+    categories: Mapped[list] = mapped_column(JSON, default=list)
+    # pending | running | done | error | cancelled
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    budget_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    spent_usd: Mapped[float] = mapped_column(Float, default=0.0)
+    estimate: Mapped[dict] = mapped_column(JSON, default=dict)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    cases: Mapped[list[HarnessTierSweepCase]] = relationship(
+        back_populates="sweep", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class HarnessTierSweepCase(Base):
+    __tablename__ = "harness_tier_sweep_case"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sweep_id: Mapped[int] = mapped_column(ForeignKey("harness_tier_sweep.id", ondelete="CASCADE"), index=True)
+    case_id: Mapped[int | None] = mapped_column(ForeignKey("test_case.id", ondelete="SET NULL"), nullable=True)
+    slot: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tier: Mapped[str] = mapped_column(String(10))
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="ok")
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    method: Mapped[str] = mapped_column(String(20), default="unscored")  # deterministic | judge | unscored
+    cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    difficulty: Mapped[float | None] = mapped_column(Float, nullable=True)
+    difficulty_source: Mapped[str | None] = mapped_column(String(20), nullable=True)
+
+    sweep: Mapped[HarnessTierSweep] = relationship(back_populates="cases")
+
+
+class HarnessTierAnalysis(Base):
+    """A tier analysis (spec `agent-harness-tier-learning`): the slot x bucket x tier matrix from a sweep plus live
+    observations, per-slot recommendations and findings; `applied_revision` once applied as a draft."""
+
+    __tablename__ = "harness_tier_analysis"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    sweep_id: Mapped[int | None] = mapped_column(ForeignKey("harness_tier_sweep.id", ondelete="SET NULL"), nullable=True)
+    source_revision: Mapped[int] = mapped_column(Integer)
+    objective: Mapped[dict] = mapped_column(JSON, default=dict)
+    matrix: Mapped[dict] = mapped_column(JSON, default=dict)
+    live: Mapped[dict] = mapped_column(JSON, default=dict)
+    recommendations: Mapped[dict] = mapped_column(JSON, default=dict)
+    findings: Mapped[list] = mapped_column(JSON, default=list)
+    applied_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessAuditEvent(Base):
+    """Append-only control-plane audit log (spec `agent-harness-governance`, "Control-plane changes are audited").
+    Written only through `app.harness.audit.record`; no update or delete function exists anywhere."""
+
+    __tablename__ = "harness_audit_event"
+    __table_args__ = (Index("ix_harness_audit_target", "target_type", "target_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    actor: Mapped[str] = mapped_column(String(200), default="unknown")
+    action: Mapped[str] = mapped_column(String(60))
+    target_type: Mapped[str] = mapped_column(String(30))
+    target_id: Mapped[str] = mapped_column(String(200))
+    details: Mapped[dict] = mapped_column(JSON, default=dict)

@@ -1,0 +1,51 @@
+# Example Q&A agent (add-config-first-agent-harness, spec `reference-harness-agents`).
+# A deterministic retrieve-then-answer pipeline: search the reference knowledge base through the `kb-search`
+# connector (harness/connectors/kb_search, registered by `make harness-seed`), then answer from that context only.
+apiVersion: harness/v1
+kind: AgentSpec
+name: help-center-qa-hosted
+description: Answers product questions from the help-center knowledge base.
+profile: qa
+models:
+  generation: qwen3:8b
+instructions:
+  system_prompt: |-
+    You answer questions about the product using only the provided context. If the context does not contain the
+    answer, say that you don't know.
+driver:
+  type: pipeline
+  workflow_name: retrieve-then-answer
+  output: answer
+  steps:
+    - id: retrieve
+      type: tool
+      connector: kb-search
+      tool: search
+      arguments:
+        query: '{input}'
+        top_k: 3
+    - id: answer
+      type: llm
+      model: generation
+      kind: answer
+      prompt: |-
+        Context:
+        {steps.retrieve.output}
+
+        Question: {input}
+
+        Answer using only the context above.
+connectors:
+  - name: kb-search
+    tools: [search]
+policies:
+  - id: output-pii
+    type: pii
+    hooks: [output]
+budgets:
+  max_llm_calls: 1
+  max_tool_calls: 1
+  timeout_s: 180
+governance:
+  owner: support-team
+  data_classification: internal

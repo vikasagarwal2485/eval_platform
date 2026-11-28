@@ -22,10 +22,10 @@ from sqlalchemy.orm import Session
 
 from app import repo
 from app.api.deps import get_session
-from app.core.events import agent_channel
 from app.core.gateway_sync import agent_slug, custom_kind_endpoint, model_group_name
+from app.core.ingest_apply import apply_ingest_events
 from app.schemas import declared_model_ref
-from app.traces.schemas import TurnEndEvent, TurnStartEvent, UnsupportedSchemaVersion, validate_batch
+from app.traces.schemas import UnsupportedSchemaVersion
 
 router = APIRouter(prefix="/api/ingest")
 
@@ -113,39 +113,12 @@ async def ingest_events(
         return _err(403, "agent_paused", "This agent is paused; stop sending events until it is resumed.")
 
     try:
-        result = validate_batch(events)
+        # add-config-first-agent-harness (design.md D2): the per-event loop is shared with the hosted-agent
+        # recorder, so both kinds of agent are stored, sampled and evaluated by exactly the same code.
+        outcome = apply_ingest_events(session, request.app.state.hub, agent, events)
     except UnsupportedSchemaVersion as exc:
         return _err(400, "unsupported_version", str(exc), version=exc.version)
     except ValueError as exc:
         return _err(400, "batch_too_large", str(exc))
-
-    hub = request.app.state.hub
-    channel = agent_channel(agent.id)
-    accepted_new = 0
-    duplicates = 0
-    for event, was_truncated in zip(result.accepted, result.was_truncated, strict=True):
-        sess_row = repo.get_or_create_agent_session(session, agent, event.session_id)
-        turn = repo.get_or_create_turn(session, agent, sess_row, event.turn_id)
-        if isinstance(event, TurnStartEvent):
-            dup = repo.apply_turn_start(session, turn, event, was_truncated=was_truncated)
-            if not dup:
-                hub.publish(channel, "turn_started", {"turn_id": turn.id, "input": turn.input})
-        elif isinstance(event, TurnEndEvent):
-            dup = repo.apply_turn_end(session, turn, event, was_truncated=was_truncated)
-            if not dup:
-                hub.publish(channel, "turn_finished", {"turn_id": turn.id, "status": turn.status})
-                if turn.status == "ok":
-                    repo.maybe_queue_evaluation(session, agent, turn)
-        else:  # pragma: no cover - validate_batch only yields the two known types
-            dup = True
-        if dup:
-            duplicates += 1
-        else:
-            accepted_new += 1
-    repo.touch_agent_liveness(session, agent)
     session.commit()
-    return {
-        "accepted": accepted_new,
-        "duplicates": duplicates,
-        "rejected": [r.model_dump() for r in result.rejected],
-    }
+    return outcome.response()

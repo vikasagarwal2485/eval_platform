@@ -246,7 +246,11 @@ class RunCreate(_BM):
 # "router" (add-agent-playground): a classifier-router orchestrator - classifies, then routes via
 # a tool call, never reasoning through a problem itself. Added so a new classifier-router
 # registration no longer has to reuse "reasoning"'s kind and its built-in rubric.
-AgentKind = Literal["chatbot", "reasoning", "router"]
+# "classification" / "qa" / "generation" (add-config-first-agent-harness): the remaining harness profiles - an
+# agent of any kind may still be external; the kind only selects its built-in rubric and, for a hosted agent, its
+# spec profile.
+AgentKind = Literal["chatbot", "reasoning", "router", "classification", "qa", "generation"]
+AGENT_KINDS: tuple[str, ...] = ("chatbot", "reasoning", "router", "classification", "qa", "generation")
 
 
 class RubricCriterionIn(_BM):

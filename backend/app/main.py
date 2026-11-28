@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -10,7 +11,20 @@ from fastapi.staticfiles import StaticFiles
 
 import app.models  # noqa: F401  (register tables)
 from app import repo
-from app.api import agents, export, health, ingest, providers, runs, skills, suites, traces
+from app.api import (
+    agents,
+    export,
+    harness,
+    harness_catalog,
+    harness_tiering,
+    health,
+    ingest,
+    providers,
+    runs,
+    skills,
+    suites,
+    traces,
+)
 from app.config import Settings, load_settings
 from app.core.eval_worker import EvaluationWorker
 from app.core.events import EventHub, agent_channel
@@ -19,6 +33,9 @@ from app.core.runner import Runner
 from app.core.suite_io import seed_starter_suite
 from app.core.tracing import setup_tracing
 from app.db import make_engine, make_session_factory
+from app.harness.catalog.store import ensure_catalog_seeded
+from app.harness.org_policy import ensure_seeded as ensure_org_baseline
+from app.harness.runtime import HarnessRuntime
 from app.migrate import upgrade_to_head
 from app.ollama.client import HttpOllamaClient, OllamaClient
 from app.providers.backend import ModelRouter
@@ -32,15 +49,19 @@ def create_app(
     session_factory=None,
     provider_transport=None,
     tempo_transport=None,
+    harness_gateway_transport=None,
+    harness_classifier_transport=None,
 ) -> FastAPI:
     settings = settings or load_settings()
     setup_tracing(settings)  # add-otel-tracing: a graceful no-op when settings.otel_endpoint is unset
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.harness.bind_loop(asyncio.get_running_loop())
         await app.state.runner.start()
         await app.state.eval_worker.start()
         yield
+        await app.state.harness.aclose()
         await app.state.eval_worker.stop()
         await app.state.runner.stop()
         await app.state.router.aclose()  # closes enterprise backends and the Ollama client
@@ -83,8 +104,21 @@ def create_app(
         on_event=_publish_eval_event,
     )
 
+    # add-config-first-agent-harness: the hosted runtime (design.md D1) - in-process, behind `invoke()`. The two
+    # transports are test seams for the gateway and the custom-kind classifier, exactly like `provider_transport`.
+    app.state.harness = HarnessRuntime(
+        session_factory,
+        app.state.hub,
+        settings,
+        gateway_transport=harness_gateway_transport,
+        classifier_transport=harness_classifier_transport,
+        is_measuring=app.state.runner.is_measuring,
+    )
+
     with session_factory() as session:
         seed_starter_suite(session)
+        ensure_org_baseline(session)  # first start: version 1 of the org baseline, from harness/org-baseline.yaml
+        ensure_catalog_seeded(session)  # first start: version 1 of the `tasks` catalog, from harness/catalog/tasks.yaml
         session.commit()
 
     @app.exception_handler(repo.NotFound)
@@ -103,6 +137,9 @@ def create_app(
     app.include_router(runs.router)
     app.include_router(ingest.router)
     app.include_router(agents.router)
+    app.include_router(harness.router)
+    app.include_router(harness_tiering.router)
+    app.include_router(harness_catalog.router)
     app.include_router(traces.router)
     _mount_frontend(app, settings)
     return app

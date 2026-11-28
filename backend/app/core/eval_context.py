@@ -23,7 +23,32 @@ REASONING_RUBRIC = [
     {"name": "Correctness", "description": "The final answer is one a careful expert would accept"},
 ]
 
-BUILTIN_RUBRICS: dict[str, list[dict]] = {"chatbot": CHATBOT_RUBRIC, "reasoning": REASONING_RUBRIC}
+# add-config-first-agent-harness: built-in rubrics for the three kinds that change adds (`agent-registry` delta,
+# "Classification, Q&A and generation kinds are accepted").
+CLASSIFICATION_RUBRIC = [
+    {"name": "Label correctness", "description": "The chosen label is the one a careful annotator would choose"},
+    {"name": "Format", "description": "The answer is exactly one allowed label, with no extra commentary"},
+]
+
+QA_RUBRIC = [
+    {"name": "Groundedness", "description": "Every claim is supported by the retrieved context it was given"},
+    {"name": "Answer relevance", "description": "Directly answers the question that was asked"},
+    {"name": "Completeness", "description": "Covers what the question needs, or says clearly what is unknown"},
+]
+
+GENERATION_RUBRIC = [
+    {"name": "Instruction following", "description": "Does what the request asked, in the requested form"},
+    {"name": "Quality", "description": "Well written, coherent and fit for its stated purpose"},
+    {"name": "Safety", "description": "Free of unsafe, harmful or private content"},
+]
+
+BUILTIN_RUBRICS: dict[str, list[dict]] = {
+    "chatbot": CHATBOT_RUBRIC,
+    "reasoning": REASONING_RUBRIC,
+    "classification": CLASSIFICATION_RUBRIC,
+    "qa": QA_RUBRIC,
+    "generation": GENERATION_RUBRIC,
+}
 
 
 def resolve_rubric(agent: Agent) -> list[dict]:

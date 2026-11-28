@@ -1,0 +1,37 @@
+# Example classification agent (add-config-first-agent-harness, spec `reference-harness-agents`).
+# One call per turn; the output must be one of the declared labels. An `output_schema` policy normalises the
+# answer to the declared spelling (" Billing\n" -> "billing") and, on an out-of-set answer, asks the model once
+# more before denying the turn.
+apiVersion: harness/v1
+kind: AgentSpec
+name: ticket-classifier-hosted
+description: Routes a support ticket to one of three queues.
+profile: classification
+models:
+  default: qwen3:8b
+instructions:
+  system_prompt: |-
+    You triage customer support tickets. Read the ticket and answer with exactly one label - billing,
+    technical or other - and nothing else.
+driver:
+  type: single_shot
+  model: default
+output:
+  labels: [billing, technical, other]
+policies:
+  - id: ticket-labels
+    type: output_schema
+    hooks: [post_model]
+    config:
+      on_fail: retry_once
+  - id: max-ticket-length
+    type: input_length
+    hooks: [input]
+    config:
+      max_chars: 8000
+budgets:
+  max_llm_calls: 2
+  timeout_s: 120
+governance:
+  owner: support-team
+  data_classification: confidential

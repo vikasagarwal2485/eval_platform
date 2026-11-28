@@ -7,6 +7,11 @@ import AgentSettingsPanel from '../components/agents/AgentSettingsPanel';
 import AgentTurnsPanel from '../components/agents/AgentTurnsPanel';
 import PlaygroundPanel from '../components/agents/PlaygroundPanel';
 import Breadcrumb from '../components/Breadcrumb';
+import HarnessPanel from '../components/harness/HarnessPanel';
+import RunLedger from '../components/harness/RunLedger';
+import TestConsole from '../components/harness/TestConsole';
+import TieringPanel from '../components/harness/Tiering';
+import RuntimeBadge from '../components/harness/RuntimeBadge';
 import { ErrorBox, Spinner } from '../components/ui';
 
 /** The model reference out of one declared_models entry, whichever shape it is (mirrors the backend's
@@ -15,13 +20,29 @@ function declaredModelRef(entry: DeclaredModels[string]): string {
   return typeof entry === 'string' ? entry : entry.model;
 }
 
-const TABS = ['live', 'conversations', 'quality', 'playground', 'settings'] as const;
-type Tab = (typeof TABS)[number];
+const EXTERNAL_TABS = ['live', 'conversations', 'quality', 'playground', 'settings'] as const;
+// add-config-first-agent-harness: a hosted agent has no script to spawn, so no Playground - it has the harness
+// views instead (its spec and revisions, a test console, and its run ledger).
+const HOSTED_TABS = [
+  'live',
+  'conversations',
+  'quality',
+  'harness',
+  'console',
+  'runs',
+  'tiering',
+  'settings',
+] as const;
+type Tab = (typeof EXTERNAL_TABS)[number] | (typeof HOSTED_TABS)[number];
 const TAB_LABEL: Record<Tab, string> = {
   live: 'Live',
   conversations: 'Conversations',
   quality: 'Quality',
   playground: 'Playground',
+  harness: 'Harness',
+  console: 'Test console',
+  runs: 'Runs',
+  tiering: 'Tiering',
   settings: 'Settings',
 };
 
@@ -34,6 +55,8 @@ export default function AgentPage() {
   if (isLoading) return <Spinner label="Loading agent" />;
   if (error) return <ErrorBox error={error} title="Could not load this agent." />;
   if (!agent) return null;
+  const hosted = agent.runtime === 'hosted';
+  const TABS: readonly Tab[] = hosted ? HOSTED_TABS : EXTERNAL_TABS;
 
   return (
     <>
@@ -41,7 +64,7 @@ export default function AgentPage() {
       <div className="page-head">
         <div className="grow">
           <h1>
-            {agent.name} <span className="badge">{agent.kind}</span>{' '}
+            {agent.name} <span className="badge">{agent.kind}</span> <RuntimeBadge agent={agent} />{' '}
             <span
               className={`badge ${agent.liveness === 'live' ? 'good' : agent.liveness === 'offline' ? 'warn' : ''}`}
             >
@@ -87,8 +110,12 @@ export default function AgentPage() {
             <div key={t} role="tabpanel" id={`panel-${t}`} aria-labelledby={`tab-${t}`}>
               {t === 'live' && <AgentTurnsPanel agentId={agent.id} mode="live" />}
               {t === 'conversations' && <AgentTurnsPanel agentId={agent.id} mode="conversations" />}
-              {t === 'quality' && <AgentQualityPanel agentId={agent.id} />}
+              {t === 'quality' && <AgentQualityPanel agentId={agent.id} hosted={hosted} />}
               {t === 'playground' && <PlaygroundPanel agent={agent} />}
+              {t === 'harness' && <HarnessPanel agentId={agent.id} />}
+              {t === 'console' && <TestConsole agentId={agent.id} />}
+              {t === 'runs' && <RunLedger agentId={agent.id} />}
+              {t === 'tiering' && <TieringPanel agentId={agent.id} />}
               {t === 'settings' && <AgentSettingsPanel agent={agent} />}
             </div>
           ),

@@ -441,7 +441,10 @@ export interface AvailableModel {
 }
 
 // ---------------------------------------------------------------- agents (live evaluation)
-export type AgentKind = 'chatbot' | 'reasoning' | 'router';
+export type AgentKind = 'chatbot' | 'reasoning' | 'router' | 'classification' | 'qa' | 'generation';
+/** add-config-first-agent-harness: `external` agents run themselves and report in; `hosted` ones run on the
+ * platform from their active spec revision. */
+export type AgentRuntime = 'external' | 'hosted';
 export type AgentStatus = 'active' | 'paused';
 export type AgentLiveness = 'live' | 'idle' | 'offline' | 'paused';
 
@@ -516,6 +519,9 @@ export interface Agent {
   flavor: string | null;
   playground_gateway_key_configured: boolean;
   handoff_agent_names: string[];
+  /** absent only in fixtures predating the harness; treat missing as `external` */
+  runtime?: AgentRuntime;
+  active_revision_id?: number | null;
 }
 export interface AgentCreate {
   name: string;

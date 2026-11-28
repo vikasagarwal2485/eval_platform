@@ -145,9 +145,17 @@ class EvaluationWorker:
         for ev in ready:
             turn = ev.turn
             repo.set_evaluation_status(session, ev.id, "running")
+            evaluators = self._allowed_evaluators(session, ev, turn)
+            if not evaluators:
+                repo.set_evaluation_status(session, ev.id, "skipped", skip_reason="provider_not_allowed")
+                stats.skipped += 1
+                self._pending_events.append(
+                    (turn.agent_id, "evaluation_finished", {"turn_id": turn.id, "status": "skipped"})
+                )
+                continue
             resolved = resolve_evaluators(
                 self.router,
-                ev.evaluators,
+                evaluators,
                 turn.models,
                 models_unknown=turn.models_unknown,
                 digest_of=digests.get,
@@ -167,6 +175,37 @@ class EvaluationWorker:
                     order.append(name)
         session.commit()
         return tasks, touched_ids, order
+
+    def _allowed_evaluators(self, session, ev, turn) -> list[str]:
+        """add-classification-aware-model-routing (design.md D7): a hosted turn's evaluators, minus those on a provider
+        the org baseline does not allow for that turn's data classification - each recorded as a `skipped`
+        judgement with the reason `provider_not_allowed`, never sent the turn. External agents' turns are unchanged."""
+        agent = turn.agent
+        if (getattr(agent, "runtime", None) or "external") != "hosted":
+            return list(ev.evaluators)
+        from sqlalchemy import select
+
+        from app.harness.classification import tags_allowed
+        from app.harness.org_policy import current_baseline
+        from app.harness.validate import provider_tags
+        from app.models import AgentSpecRevision, HarnessRun
+
+        run = session.scalar(select(HarnessRun).where(HarnessRun.agent_id == agent.id,
+                                                      HarnessRun.turn_external_id == turn.external_id))
+        level = run.data_classification if run is not None else None
+        if level is None:
+            rev = session.scalar(select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id,
+                                                                 AgentSpecRevision.status == "active"))
+            level = ((rev.spec or {}).get("governance") or {}).get("data_classification", "internal") if rev else "internal"
+        org = current_baseline(session)
+        allowed = []
+        for ref in ev.evaluators:
+            if tags_allowed(org, level, provider_tags(session, ref)[0]):
+                allowed.append(ref)
+            else:
+                repo.add_turn_judgement(session, ev.id, judge_model=ref, value=None, outcome="skipped",
+                                        detail={"reason": "provider_not_allowed", "classification": level})
+        return allowed
 
     async def _run_tasks(
         self, session: Session, order: list[str], tasks: list[_Task], thinking: dict, stats: TickStats

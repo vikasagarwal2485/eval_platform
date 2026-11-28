@@ -1,0 +1,118 @@
+"""`add-config-first-agent-harness` tasks 4.2 and 4.4: the recorder produces exactly the events and spans
+`eval_agent_sdk` produces for the same simulated calls, and skill composition matches the scripts' helper."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import httpx
+import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from app.harness import telemetry
+from app.harness.history import compose_system_prompt
+from app.harness.recorder import TurnRecorder
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "agents"))
+
+import chatbot  # noqa: E402
+import reasoning_agent  # noqa: E402
+from eval_agent_sdk import AgentClient  # noqa: E402
+from eval_agent_sdk import tracing as sdk_tracing  # noqa: E402
+
+VOLATILE = {"event_id", "ts", "trace_id"}
+HARNESS_ATTRS = {"harness.run_id", "harness.revision", "harness.spec_hash", "harness.traffic"}
+
+
+def _provider():
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return provider, exporter
+
+
+def _simulate(target) -> None:
+    target.llm_call(model="ollama_chat/qwen3:8b", output="plan text", thinking="I think", prompt_tokens=12,
+                    completion_tokens=30, kind="plan")
+    target.llm_call(model="gpt-4o-2024-08-06", output="final", prompt_tokens=100, completion_tokens=50, kind="verify")
+    target.tool_call(name="classify", args={"text": "q"}, result='{"a": 1}', model="http://classifier",
+                     description="d")
+    target.tool_call(name="handoff_to_reasoning_agent", args={"x": 1}, error="boom", description="h")
+
+
+def _span_view(spans):
+    out = []
+    for s in sorted(spans, key=lambda s: (s.name != "agent.turn", s.start_time)):
+        attrs = {k: v for k, v in s.attributes.items() if k not in HARNESS_ATTRS}
+        out.append((s.name, attrs, s.status.status_code.name, s.parent is not None))
+    return out
+
+
+def test_events_and_spans_match_the_sdk():
+    received: list[dict] = []
+    sdk_provider, sdk_exporter = _provider()
+    client = AgentClient(
+        "http://platform.local", "tok", transport=httpx.MockTransport(
+            lambda r: (received.extend(json.loads(r.content)), httpx.Response(202, json={}))[1]
+        ),
+        tracer_provider=sdk_provider, agent_name="bot", workflow_name="wf", flush_interval_s=0.01,
+    )
+    with client.turn("sess", input="q", reference="ref", turn_id="t1", system_prompt="SYS") as t:
+        _simulate(t)
+        t.finish("final")
+    client.close()
+
+    hz_provider, hz_exporter = _provider()
+    emitted: list[dict] = []
+    rec = TurnRecorder(session_id="sess", turn_id="t1", input_text="q", reference="ref", system_prompt="SYS",
+                       agent_name="bot", workflow_name="wf", emit=emitted.append, tracer_provider=hz_provider,
+                       harness_attributes={"harness.run_id": "r", "harness.revision": 1})
+    _simulate(rec)
+    rec.finish(output="final", error=None)
+
+    def strip(e):
+        return {k: v for k, v in e.items() if k not in VOLATILE}
+
+    assert [strip(e) for e in emitted] == [strip(e) for e in received]
+    assert emitted[1]["cost"] == pytest.approx(0.0025 * 0.1 + 0.01 * 0.05)
+    assert emitted[1]["thinking"] == "I think" and emitted[1]["models"] == ["ollama_chat/qwen3:8b", "gpt-4o-2024-08-06"]
+    assert _span_view(hz_exporter.get_finished_spans()) == _span_view(sdk_exporter.get_finished_spans())
+    root = [s for s in hz_exporter.get_finished_spans() if s.name == "agent.turn"][0]
+    assert root.attributes["harness.run_id"] == "r"  # additive only
+    assert emitted[1]["trace_id"] == format(root.context.trace_id, "032x")
+
+
+def test_telemetry_off_still_records_events():
+    emitted: list[dict] = []
+    rec = TurnRecorder(session_id="s", turn_id="t", input_text="q", reference=None, system_prompt=None,
+                       agent_name="bot", emit=emitted.append, tracer_provider=None)
+    rec.llm_call(model="m", output="o", prompt_tokens=1, completion_tokens=1)
+    end = rec.finish(output="o", error=None)
+    assert end["trace_id"] is None and end["models"] == ["m"] and len(emitted) == 2
+
+
+def test_attribute_constants_equal_the_sdks():
+    for name in telemetry.SDK_CONSTANT_NAMES:
+        assert getattr(telemetry, name) == getattr(sdk_tracing, name), name
+
+
+@pytest.mark.parametrize("model", ["gpt-4o", "gpt-4o-mini-2024-07-18", "o3-mini", "claude-3-5-haiku", "claude-sonnet-5", "qwen3:8b"])
+def test_cost_matches_the_sdks(model):
+    from app.core.cost import compute_cost
+
+    assert compute_cost(model, 1234, 567) == sdk_tracing.compute_cost(model, 1234, 567)
+
+
+# ------------------------------------------------------------------ 4.4 skill composition
+@pytest.mark.parametrize(
+    "base,skills",
+    [("Be helpful.", []), ("Be helpful.", ["S1", "S2"]), (None, ["S1"]), (None, []), ("", ["S1", ""])],
+)
+def test_composition_matches_the_scripts_helper(base, skills):
+    assert compose_system_prompt(base, skills) == reasoning_agent.compose_system_prompt(base, skills)
+    # chatbot.py returns "" (not None) for "nothing", and always has a base prompt in practice
+    assert (compose_system_prompt(base, skills) or "") == chatbot.compose_system_prompt(base or "", skills)

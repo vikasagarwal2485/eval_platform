@@ -1,0 +1,76 @@
+# Hosted equivalent of agents/reasoning_agent.py (add-config-first-agent-harness, spec `reference-harness-agents`).
+# classify -> plan -> solve -> verify within one turn, over the script's three task slots and with its exact
+# prompt texts; the system prompt (if any) applies to plan/solve/verify only, and thinking is recorded for
+# those three only - exactly like the script.
+apiVersion: harness/v1
+kind: AgentSpec
+name: reasoning-agent-hosted
+description: A multi-step reasoning pipeline (hosted equivalent of agents/reasoning_agent.py).
+profile: reasoning
+models:
+  classification: qwen2.5:0.5b
+  reasoning: qwen3:8b
+  generation: gemma4:e4b
+instructions:
+  system_prompt: null
+  skills: []
+driver:
+  type: pipeline
+  workflow_name: reasoning-pipeline
+  output: verify
+  steps:
+  - id: classify
+    type: llm
+    model: classification
+    kind: classify
+    system_prompt: false
+    record_thinking: false
+    prompt: |-
+      In a few words, classify the following problem by domain and difficulty (for example: "arithmetic, easy" or "logic puzzle, hard"). Do not solve it.
+
+      Problem: {input}
+  - id: plan
+    type: llm
+    model: reasoning
+    kind: plan
+    system_prompt: true
+    record_thinking: true
+    prompt: |-
+      Break the following problem into a short numbered plan. Do not solve it yet.
+
+      Problem: {input}
+  - id: solve
+    type: llm
+    model: generation
+    kind: solve
+    system_prompt: true
+    record_thinking: true
+    prompt: |-
+      Problem: {input}
+
+      Plan:
+      {steps.plan.output}
+
+      Follow the plan and work through the problem step by step.
+  - id: verify
+    type: llm
+    model: reasoning
+    kind: verify
+    system_prompt: true
+    record_thinking: true
+    prompt: |-
+      Problem: {input}
+
+      Working:
+      {steps.solve.output}
+
+      Check the working for mistakes, then restate the result as: Final answer: <answer>
+budgets:
+  max_llm_calls: 4
+  timeout_s: 600
+governance:
+  owner: platform-team
+  data_classification: internal
+  # No evaluation gate: the script has none, and a gate would make seeding depend on live model quality.
+  # To gate promotions, add e.g.:
+  #   eval_gate: {suite: Starter suite, categories: [reasoning], min_pass_rate: 0.5}

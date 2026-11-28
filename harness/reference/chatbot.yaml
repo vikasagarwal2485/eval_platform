@@ -1,0 +1,26 @@
+# Hosted equivalent of agents/chatbot.py (add-config-first-agent-harness, spec `reference-harness-agents`).
+# One model call per turn: the composed system prompt, the session's prior successful exchanges, then the input.
+# Documented deviation (design.md D12.1): the call goes through this agent's own gateway group instead of
+# straight to Ollama, so the recorded model is the gateway-reported concrete model (ollama_chat/qwen3:8b).
+apiVersion: harness/v1
+kind: AgentSpec
+name: chatbot-agent-hosted
+description: A single-call chatbot answering one message per turn (hosted equivalent of agents/chatbot.py).
+profile: chatbot
+models:
+  default: qwen3:8b
+instructions:
+  system_prompt: You are a helpful, concise assistant.
+  skills: []
+driver:
+  type: single_shot
+  model: default
+  history:
+    enabled: true
+    max_turns: 50
+budgets:
+  max_llm_calls: 1
+  timeout_s: 300
+governance:
+  owner: platform-team
+  data_classification: internal

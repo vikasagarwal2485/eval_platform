@@ -50,12 +50,27 @@ def _latest_by_turn(evals: list[TurnEvaluation]) -> dict[int, TurnEvaluation]:
     return out
 
 
-def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h") -> dict:
+def tier_turn_ids(session: Session, agent_id: int, tier: str) -> set[str]:
+    """add-tiered-model-routing (task 8.4): the external ids of a hosted agent's live turns in which any tiered slot
+    was called on `tier` (from the run ledger's tier choices)."""
+    from app.models import HarnessRun
+
+    rows = session.execute(
+        select(HarnessRun.turn_external_id, HarnessRun.tier_choices)
+        .where(HarnessRun.agent_id == agent_id, HarnessRun.traffic == "live", HarnessRun.tier_choices.is_not(None))
+    ).all()
+    return {ext for ext, choices in rows if any(c.get("used") == tier for c in choices or [])}
+
+
+def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", tier: str | None = None) -> dict:
     since = window_since(window)
     q = select(AgentTurn).where(AgentTurn.agent_id == agent.id)
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     turns = list(session.scalars(q))
+    if tier is not None:
+        keep = tier_turn_ids(session, agent.id, tier)
+        turns = [t for t in turns if t.external_id in keep]
 
     by_status: dict[str, int] = {}
     latencies: list[float] = []

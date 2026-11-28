@@ -1,0 +1,77 @@
+# Reference tiered reasoning pipeline (add-tiered-model-routing, spec `reference-tiered-agents`; design.md D11).
+# The reasoning agent's classify -> plan -> solve -> verify shape. `classification` stays pinned to a small model
+# (it never needs a large one) and `generation` (solve) to qwen3:8b; `reasoning` (plan and verify) is tiered -
+# `low` qwen2.5:0.5b below difficulty 0.3, `medium` qwen3:8b from 0.3, `high` gemma4:e4b from 0.7. All local.
+apiVersion: harness/v1
+kind: AgentSpec
+name: reasoning-tiered
+description: A multi-step reasoning pipeline whose planner tier follows the problem's difficulty (reference tiered pattern).
+profile: reasoning
+models:
+  classification: qwen2.5:0.5b
+  reasoning:
+    tiers:
+      low: qwen2.5:0.5b
+      medium: qwen3:8b
+      high: gemma4:e4b
+    default: medium
+    thresholds: [0.3, 0.7]
+  generation: qwen3:8b
+instructions:
+  system_prompt: null
+  skills: []
+driver:
+  type: pipeline
+  workflow_name: reasoning-pipeline
+  output: verify
+  steps:
+  - id: classify
+    type: llm
+    model: classification
+    kind: classify
+    system_prompt: false
+    record_thinking: false
+    prompt: |-
+      In a few words, classify the following problem by domain and difficulty (for example: "arithmetic, easy" or "logic puzzle, hard"). Do not solve it.
+
+      Problem: {input}
+  - id: plan
+    type: llm
+    model: reasoning
+    kind: plan
+    prompt: |-
+      Break the following problem into a short numbered plan. Do not solve it yet.
+
+      Problem: {input}
+  - id: solve
+    type: llm
+    model: generation
+    kind: solve
+    prompt: |-
+      Problem: {input}
+
+      Plan:
+      {steps.plan.output}
+
+      Follow the plan and work through the problem step by step.
+  - id: verify
+    type: llm
+    model: reasoning
+    kind: verify
+    prompt: |-
+      Problem: {input}
+
+      Working:
+      {steps.solve.output}
+
+      Check the working for mistakes, then restate the result as: Final answer: <answer>
+tiering:
+  objective:
+    quality_floor: 0.8
+    max_cost_per_turn_usd: 0.05
+budgets:
+  max_llm_calls: 4
+  timeout_s: 900
+governance:
+  owner: platform-team
+  data_classification: internal

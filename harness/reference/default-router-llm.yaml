@@ -1,0 +1,49 @@
+# The reference default router with a CHAT-MODEL classifier (add-harness-task-catalog, spec
+# `reference-catalog-routers`; design.md D13). Identical to default-router.yaml - same catalog, same hand-off targets,
+# same kind_map, so the same routes - except:
+#   classifier         Azure OpenAI o3-mini: one forced `classify_request` call (generated from the catalog) returns
+#                      every dimension, so usually no completion call is needed
+#   routing            o3-mini too, for the rare completion call (a dimension the classifier missed)
+#   policy_fallback    on each slot: for a request whose data classification the org baseline does not let reach
+#                      Azure (e.g. `confidential`, raised automatically by personal data), the local classifier
+#                      classifies and gemma4:e4b completes instead - same catalog, same routes, nothing sent to Azure
+#   shadow_classifier  the local classifier (a model reference), measured on every turn and recorded, never used -
+#                      compare the two on the router's agreement report, and export the Azure labels to train new
+#                      local heads
+# Not registered by `make harness-seed`. To use it: register an Azure OpenAI provider named `azure-openai` with a
+# `o3-mini` deployment, register this spec, and acknowledge data sharing with `azure-openai` when asked. The gateway
+# needs the provider's key variable (AZURE_OPENAI_API_KEY) in its own environment.
+apiVersion: harness/v1
+kind: AgentSpec
+name: default-router-llm
+description: Routes each request by the shared task catalog with an Azure OpenAI classifier, shadowed by the local classifier (reference default-agent pattern).
+profile: router
+models:
+  classification: {model: '@azure-openai/o3-mini', policy_fallback: '@classifier_model/classifier_model'}
+  routing:        {model: '@azure-openai/o3-mini', policy_fallback: gemma4:e4b}
+instructions:
+  system_prompt: null
+  skills: []
+driver:
+  type: router
+  workflow_name: default-router
+  classifier: classification
+  routing_model: routing
+  rules:
+    catalog: tasks
+  handoff_targets:
+  - reasoning-tiered
+  - chatbot-tiered
+  shadow_classifier: '@classifier_model/classifier_model'
+  kind_map:
+    qa: chatbot
+    generation: chatbot
+    classification: chatbot
+budgets:
+  max_llm_calls: 2
+  max_tool_calls: 0
+  max_handoff_depth: 1
+  timeout_s: 900
+governance:
+  owner: platform-team
+  data_classification: internal

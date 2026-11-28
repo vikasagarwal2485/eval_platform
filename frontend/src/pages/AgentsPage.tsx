@@ -4,6 +4,8 @@ import { ApiError } from '../api/client';
 import { useAgents, useAgentsPage, useCreateAgent, useModels } from '../api/hooks';
 import type { Agent, AgentKind, DeclaredModels, GatewaySyncResult, ModelInfo } from '../api/types';
 import DeclaredModelPicker from '../components/agents/DeclaredModelPicker';
+import HostedAgentForm from '../components/harness/HostedAgentForm';
+import RuntimeBadge from '../components/harness/RuntimeBadge';
 import Pagination, { usePagination } from '../components/Pagination';
 import { Banner, Empty, ErrorBox, Spinner } from '../components/ui';
 import { DECLARED_MODELS_HINT, TASK_TYPE_OPTIONS } from '../lib/declaredModelTasks';
@@ -25,6 +27,7 @@ function AgentCard({ agent }: { agent: Agent }) {
       <div className="card-head">
         <h2>{agent.name}</h2>
         <span className="badge">{agent.kind}</span>
+        <RuntimeBadge agent={agent} />
         <LivenessBadge agent={agent} />
         {agent.playground_eligible && <span className="badge info">playground</span>}
       </div>
@@ -303,6 +306,9 @@ function CreateAgentForm() {
           <option value="chatbot">Chatbot</option>
           <option value="reasoning">Reasoning</option>
           <option value="router">Router</option>
+          <option value="classification">Classification</option>
+          <option value="qa">Q&amp;A</option>
+          <option value="generation">Generation</option>
         </select>
       </div>
       {kind === 'router' && (
@@ -373,7 +379,8 @@ export default function AgentsPage() {
         <div className="grow">
           <h1>Agents</h1>
           <p className="muted">
-            Agents run outside this platform and stream their interactions in over the agent SDK; a
+            External agents run outside this platform and stream their interactions in over the
+            agent SDK; hosted agents run on the platform from a declarative spec. Either way, a
             different model evaluates each turn than the one that produced it.
           </p>
         </div>
@@ -418,8 +425,9 @@ export default function AgentsPage() {
         )}
       </section>
 
-      <div className="mt-md">
+      <div className="mt-md stack">
         <CreateAgentForm />
+        <HostedAgentForm />
       </div>
     </>
   );

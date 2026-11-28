@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eval-platform.local/harness/schema/task-catalog.v1.json",
+  "$defs": {
+    "Band": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "from": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "From",
+          "type": "number"
+        },
+        "to": {
+          "maximum": 1,
+          "minimum": 0,
+          "title": "To",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "from",
+        "to"
+      ],
+      "title": "Band",
+      "type": "object"
+    },
+    "DefaultAction": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "const": "error",
+          "default": "error",
+          "title": "Action",
+          "type": "string"
+        }
+      },
+      "title": "DefaultAction",
+      "type": "object"
+    },
+    "Difficulty": {
+      "additionalProperties": false,
+      "properties": {
+        "bands": {
+          "items": {
+            "$ref": "#/$defs/Band"
+          },
+          "minItems": 1,
+          "title": "Bands",
+          "type": "array"
+        },
+        "estimate": {
+          "description": "Difficulty estimation methods, tried in order.",
+          "items": {
+            "enum": [
+              "classifier",
+              "llm",
+              "heuristic"
+            ],
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Estimate",
+          "type": "array"
+        },
+        "llm_min_confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An LLM difficulty estimate must state at least this confidence to be used.",
+          "title": "Llm Min Confidence"
+        }
+      },
+      "required": [
+        "bands"
+      ],
+      "title": "Difficulty",
+      "type": "object"
+    },
+    "Guard": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+          "title": "Id",
+          "type": "string"
+        },
+        "description": {
+          "description": "What the guard catches (shown to a chat-model classifier).",
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "action": {
+          "const": "short_circuit",
+          "default": "short_circuit",
+          "title": "Action",
+          "type": "string"
+        },
+        "response": {
+          "description": "The turn's answer when the guard triggers.",
+          "minLength": 1,
+          "title": "Response",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "description",
+        "response"
+      ],
+      "title": "Guard",
+      "type": "object"
+    },
+    "Intent": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "examples": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Examples",
+          "type": "array"
+        },
+        "target_kind": {
+          "description": "The kind of agent this intent is handed to.",
+          "minLength": 1,
+          "title": "Target Kind",
+          "type": "string"
+        },
+        "domains": {
+          "default": [],
+          "description": "This intent's subject vocabulary (optional).",
+          "items": {
+            "type": "string"
+          },
+          "title": "Domains",
+          "type": "array"
+        }
+      },
+      "required": [
+        "description",
+        "target_kind"
+      ],
+      "title": "Intent",
+      "type": "object"
+    },
+    "Override": {
+      "additionalProperties": false,
+      "properties": {
+        "intent": {
+          "title": "Intent",
+          "type": "string"
+        },
+        "band": {
+          "title": "Band",
+          "type": "string"
+        },
+        "target_kind": {
+          "minLength": 1,
+          "title": "Target Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "intent",
+        "band",
+        "target_kind"
+      ],
+      "title": "Override",
+      "type": "object"
+    },
+    "SignalMap": {
+      "additionalProperties": false,
+      "description": "One custom-kind classifier head translated into exactly one of: a guard (triggered by the `when` label), an\nintent (label -> intent id) or a domain (label -> domain id).",
+      "properties": {
+        "head": {
+          "minLength": 1,
+          "title": "Head",
+          "type": "string"
+        },
+        "guard": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Guard"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "When"
+        },
+        "intent": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Intent"
+        },
+        "domain": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Domain"
+        },
+        "difficulty": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "type": "number"
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "label -> difficulty score in [0, 1]",
+          "title": "Difficulty"
+        },
+        "min_confidence": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Min Confidence"
+        }
+      },
+      "required": [
+        "head"
+      ],
+      "title": "SignalMap",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "harness/v1",
+      "description": "Always `harness/v1`."
+    },
+    "kind": {
+      "const": "TaskCatalog",
+      "title": "Kind",
+      "type": "string"
+    },
+    "name": {
+      "pattern": "^[a-z][a-z0-9_-]{0,63}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "description": {
+      "default": "",
+      "title": "Description",
+      "type": "string"
+    },
+    "guards": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Guard"
+      },
+      "title": "Guards",
+      "type": "array"
+    },
+    "intents": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Intent"
+      },
+      "minProperties": 1,
+      "title": "Intents",
+      "type": "object"
+    },
+    "default": {
+      "$ref": "#/$defs/DefaultAction",
+      "default": {
+        "action": "error"
+      }
+    },
+    "difficulty": {
+      "$ref": "#/$defs/Difficulty"
+    },
+    "overrides": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/Override"
+      },
+      "title": "Overrides",
+      "type": "array"
+    },
+    "signals": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SignalMap"
+      },
+      "title": "Signals",
+      "type": "array"
+    }
+  },
+  "required": [
+    "apiVersion",
+    "kind",
+    "name",
+    "intents",
+    "difficulty"
+  ],
+  "title": "TaskCatalog",
+  "type": "object"
+}

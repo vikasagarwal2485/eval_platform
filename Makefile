@@ -1,4 +1,4 @@
-.PHONY: setup agents-setup dev run test lint format build
+.PHONY: setup agents-setup dev run test lint format build harness-schema harness-seed
 
 setup:            ## create the backend venv and install both stacks
 	cd backend && python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
@@ -27,3 +27,9 @@ format:
 
 build:
 	cd frontend && npm run build
+
+harness-schema:   ## regenerate harness/schema/agent-spec.v1.json from the harness/v1 models
+	cd backend && .venv/bin/python -m app.harness.schema_gen
+
+harness-seed:     ## register the reference connectors and hosted reference agents (idempotent)
+	cd backend && .venv/bin/python -m app.harness.seed

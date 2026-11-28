@@ -46,6 +46,10 @@ class Settings:
     # operator, is the one assembling that command line now. Defaults to the same address this repo's
     # own docs use for a locally-run dev server.
     platform_self_url: str = "http://127.0.0.1:8000"
+    # add-config-first-agent-harness: the global cap on concurrently running hosted turns, across every hosted agent
+    # (design.md Open Questions - an environment setting; each agent also has its own per-agent cap from its spec).
+    # Hand-off children run inside their parent's slot and are not counted against it.
+    harness_max_concurrency: int = 8
 
     @property
     def db_url(self) -> str:
@@ -77,4 +81,5 @@ def load_settings(env: dict | None = None) -> Settings:
         tempo_base_url=env.get("EVAL_TEMPO_BASE_URL", defaults.tempo_base_url) or None,
         playground_secret_key=env.get("EVAL_SECRET_KEY", defaults.playground_secret_key) or None,
         platform_self_url=env.get("EVAL_PLATFORM_SELF_URL", defaults.platform_self_url),
+        harness_max_concurrency=int(env.get("EVAL_HARNESS_MAX_CONCURRENCY", defaults.harness_max_concurrency)),
     )

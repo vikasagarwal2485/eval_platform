@@ -9,9 +9,17 @@ const WINDOWS = [
   { value: '7d', label: 'Last 7 days' },
 ];
 
-export default function AgentQualityPanel({ agentId }: { agentId: number }) {
+export default function AgentQualityPanel({
+  agentId,
+  hosted = false,
+}: {
+  agentId: number;
+  hosted?: boolean;
+}) {
   const [window, setWindow] = useState('24h');
-  const { data: summary, isLoading, error } = useAgentSummary(agentId, window);
+  // add-tiered-model-routing: a hosted agent's figures can be narrowed to turns that used one model tier.
+  const [tier, setTier] = useState('');
+  const { data: summary, isLoading, error } = useAgentSummary(agentId, window, tier || undefined);
   const { data: attention } = useAgentAttention(agentId, window);
 
   return (
@@ -27,6 +35,17 @@ export default function AgentQualityPanel({ agentId }: { agentId: number }) {
             ))}
           </select>
         </div>
+        {hosted && (
+          <div className="field m-0">
+            <label htmlFor="quality-tier">Model tier</label>
+            <select id="quality-tier" value={tier} onChange={(e) => setTier(e.target.value)}>
+              <option value="">All tiers</option>
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+            </select>
+          </div>
+        )}
       </div>
 
       {isLoading && <Spinner label="Loading quality figures" />}

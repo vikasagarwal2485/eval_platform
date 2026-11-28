@@ -467,10 +467,12 @@ export const useAgentTurn = (agentId: number, turnId: number | null) =>
     enabled: turnId !== null,
   });
 
-export const useAgentSummary = (id: number, window = '24h') =>
+export const useAgentSummary = (id: number, window = '24h', tier?: string) =>
   useQuery({
-    queryKey: keys.agentSummary(id, window),
-    queryFn: () => api.get<AgentSummary>(`/agents/${id}/summary?window=${window}`),
+    // add-tiered-model-routing: `tier` narrows a hosted agent's figures to turns that used that model tier.
+    queryKey: tier ? [...keys.agentSummary(id, window), tier] : keys.agentSummary(id, window),
+    queryFn: () =>
+      api.get<AgentSummary>(`/agents/${id}/summary?window=${window}${tier ? `&tier=${tier}` : ''}`),
     refetchInterval: 15_000,
   });
 
