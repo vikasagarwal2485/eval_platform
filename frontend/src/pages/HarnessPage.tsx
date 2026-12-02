@@ -385,6 +385,7 @@ function AuditSection() {
         <select id="audit-type" value={targetType} onChange={(e) => setTargetType(e.target.value)}>
           <option value="">All</option>
           <option value="agent">Agents and revisions</option>
+          <option value="action:agent.governance">Agent governance</option>
           <option value="connector">Connectors</option>
           <option value="catalog">Task catalog</option>
           <option value="org_policy">Org baseline</option>

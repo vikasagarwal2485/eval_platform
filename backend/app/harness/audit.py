@@ -59,6 +59,7 @@ def list_events(
     *,
     target_type: str | None = None,
     target_id: str | None = None,
+    action: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
     limit: int = 200,
@@ -69,6 +70,8 @@ def list_events(
         q = q.where(HarnessAuditEvent.target_type == target_type)
     if target_id:
         q = q.where(HarnessAuditEvent.target_id == str(target_id))
+    if action:  # an action or an action prefix, e.g. `agent.governance` (add-shared-control-plane)
+        q = q.where((HarnessAuditEvent.action == action) | HarnessAuditEvent.action.startswith(f"{action}."))
     if since:
         q = q.where(HarnessAuditEvent.ts >= since)
     if until:

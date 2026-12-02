@@ -358,7 +358,9 @@ async def list_tools(target: ConnectorTarget) -> list[dict]:
     async def _list(session):
         result = await session.list_tools()
         return [
-            {"name": t.name, "description": t.description or "", "allowed": t.name in target.tools}
+            {"name": t.name, "description": t.description or "", "allowed": t.name in target.tools,
+             "input_schema": getattr(t, "input_schema", None) or getattr(t, "inputSchema", None)
+             or {"type": "object", "properties": {}}}
             for t in result.tools
         ]
 

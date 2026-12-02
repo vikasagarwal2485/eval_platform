@@ -40,6 +40,8 @@ def _agent(session, *, name="bot", kind="chatbot", declared_models=None, flavor=
         playground_eligible=True,
         flavor=flavor or kind,
         playground_ingest_token_enc=encrypt("ingest-tok", secret_key=SECRET_KEY),
+        # add-shared-control-plane: a chatbot answers through the gateway too, so it has a gateway key
+        **({"playground_gateway_key_enc": encrypt("sk-chat-key", secret_key=SECRET_KEY)} if kind == "chatbot" else {}),
         **over,
     )
     session.add(a)
@@ -69,17 +71,19 @@ def _fake_flavor_root(monkeypatch, tmp_path, flavor_id: str):
 
 
 # ------------------------------------------------------------------ build_argv: chatbot flavor
-def test_build_argv_chatbot_uses_model_and_ollama_url_not_the_gateway(session, monkeypatch, tmp_path):
+def test_build_command_chatbot_answers_through_the_gateway(session, monkeypatch, tmp_path):
+    """add-shared-control-plane: the chatbot is gateway-routed like every flavor, and its credentials are in the
+    spawned process's environment, never its arguments."""
     _fake_flavor_root(monkeypatch, tmp_path, "chatbot")
     agent = _agent(session, declared_models={"default": "qwen3:8b"})
     flavor = agent_catalog.get_flavor("chatbot")
-    argv = playground_spawn.build_argv(
+    argv, env = playground_spawn.build_command(
         session, agent, flavor, _settings(), system_prompt=None, skills=[], task="hi"
     )
-    assert "--model" in argv and argv[argv.index("--model") + 1] == "qwen3:8b"
-    assert "--ollama-url" in argv and argv[argv.index("--ollama-url") + 1] == "http://ollama.local"
-    assert "--gateway-url" not in argv
-    assert "--token" in argv and argv[argv.index("--token") + 1] == "ingest-tok"
+    assert "--model" not in argv and "--ollama-url" not in argv
+    assert argv[argv.index("--gateway-url") + 1] == "http://gateway.local"
+    assert "--token" not in argv and "--gateway-key" not in argv
+    assert env == {"EVAL_AGENT_TOKEN": "ingest-tok", "EVAL_GATEWAY_KEY": "sk-chat-key"}
     assert "--task" in argv and argv[-1] == "hi"
 
 
@@ -105,7 +109,10 @@ def test_build_argv_reasoning_uses_gateway_and_omits_model(session, monkeypatch,
         session, agent, flavor, _settings(), system_prompt=None, skills=[], task="2+2?"
     )
     assert "--gateway-url" in argv and argv[argv.index("--gateway-url") + 1] == "http://gateway.local"
-    assert "--gateway-key" in argv and argv[argv.index("--gateway-key") + 1] == "sk-gw-key"
+    assert "--gateway-key" not in argv and "sk-gw-key" not in argv  # in the environment instead
+    env = playground_spawn.build_command(session, agent, flavor, _settings(), system_prompt=None, skills=[],
+                                         task="2+2?")[1]
+    assert env["EVAL_GATEWAY_KEY"] == "sk-gw-key"
     assert "--model" not in argv  # self-discovery, not an explicit override
 
 
@@ -167,13 +174,12 @@ def test_build_argv_router_includes_handoff_credentials(session, monkeypatch, tm
         key="sk-router-key",
     )
     flavor = agent_catalog.get_flavor("router")
-    argv = playground_spawn.build_argv(
+    argv, env = playground_spawn.build_command(
         session, router, flavor, _settings(), system_prompt=None, skills=[], task="route this"
     )
-    assert "--reasoning-agent-token" in argv
-    assert argv[argv.index("--reasoning-agent-token") + 1] == "target-ingest-tok"
-    assert "--reasoning-agent-gateway-key" in argv
-    assert argv[argv.index("--reasoning-agent-gateway-key") + 1] == "sk-target-key"
+    assert not [a for a in argv if "tok" in a or a.startswith("sk-")]  # no credential on the command line
+    assert env["EVAL_REASONING_AGENT_TOKEN"] == "target-ingest-tok"
+    assert env["EVAL_REASONING_AGENT_GATEWAY_KEY"] == "sk-target-key"
 
 
 def test_build_argv_router_rejects_two_handoff_agents_of_the_same_kind(session, monkeypatch, tmp_path):
@@ -207,8 +213,8 @@ def test_build_argv_router_rejects_two_handoff_agents_of_the_same_kind(session, 
 
 def test_build_argv_router_wires_both_a_reasoning_and_a_chatbot_handoff_target(session, monkeypatch, tmp_path):
     """add-chatbot-handoff: a router may configure one hand-off agent of each kind the flavor's
-    script knows about - both get their own credential flags, with the chatbot target getting no
-    gateway-key flag at all (chatbot.py never talks to the gateway)."""
+    script knows about - both get their own credentials, through the environment; the chatbot target now has a
+    gateway key too (add-shared-control-plane)."""
     _fake_flavor_root(monkeypatch, tmp_path, "router")
     reasoner = _with_gateway_key(
         _agent(session, name="reasoner", kind="reasoning", declared_models={"reasoning": "qwen3:8b"}),
@@ -226,13 +232,13 @@ def test_build_argv_router_wires_both_a_reasoning_and_a_chatbot_handoff_target(s
         key="sk-router-key",
     )
     flavor = agent_catalog.get_flavor("router")
-    argv = playground_spawn.build_argv(
+    argv, env = playground_spawn.build_command(
         session, router, flavor, _settings(), system_prompt=None, skills=[], task="route this"
     )
-    assert argv[argv.index("--reasoning-agent-token") + 1] == "reasoner-tok"
-    assert argv[argv.index("--reasoning-agent-gateway-key") + 1] == "sk-reasoner"
-    assert argv[argv.index("--chatbot-agent-token") + 1] == "chatbot-tok"
-    assert "--chatbot-agent-gateway-key" not in argv
+    assert env["EVAL_REASONING_AGENT_TOKEN"] == "reasoner-tok"
+    assert env["EVAL_REASONING_AGENT_GATEWAY_KEY"] == "sk-reasoner"
+    assert env["EVAL_CHATBOT_AGENT_TOKEN"] == "chatbot-tok" and env["EVAL_CHATBOT_AGENT_GATEWAY_KEY"] == "sk-chat-key"
+    assert not [a for a in argv if "tok" in a or a.startswith("sk-")]
 
 
 def test_build_argv_router_skips_a_handoff_target_of_a_kind_the_flavor_cannot_use(session, monkeypatch, tmp_path):
@@ -254,11 +260,11 @@ def test_build_argv_router_skips_a_handoff_target_of_a_kind_the_flavor_cannot_us
         key="sk-router-key",
     )
     flavor = agent_catalog.get_flavor("router")
-    argv = playground_spawn.build_argv(
+    env = playground_spawn.build_command(
         session, router, flavor, _settings(), system_prompt=None, skills=[], task="route this"
-    )
-    assert argv[argv.index("--reasoning-agent-token") + 1] == "reasoner-tok"
-    assert "--chatbot-agent-token" not in argv
+    )[1]
+    assert env["EVAL_REASONING_AGENT_TOKEN"] == "reasoner-tok"
+    assert "EVAL_CHATBOT_AGENT_TOKEN" not in env
 
 
 def test_build_argv_router_requires_handoff_agent_names(session, monkeypatch, tmp_path):

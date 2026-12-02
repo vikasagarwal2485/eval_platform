@@ -217,7 +217,10 @@ class PatternGuardPolicy(_PolicyBase):
     )
 
 
-PiiType = Literal["email", "phone", "card", "ip", "national_id"]
+# add-pii-entity-detection: `person` and `address` are found by an in-process entity model and are opt-in - the default
+# `types` stay the five pattern-based ones, so no existing policy changes behaviour.
+PiiType = Literal["email", "phone", "card", "ip", "national_id", "person", "address"]
+ENTITY_PII_TYPES = ("person", "address")
 
 
 class PiiConfig(_Strict):

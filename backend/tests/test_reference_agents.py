@@ -61,6 +61,28 @@ class _FakeLiteLLMResponse:
         )
 
 
+def _gateway(replies, seen: list | None = None):
+    """add-shared-control-plane: the chatbot answers through the gateway's governed client - a fake gateway returning
+    `replies` in order (a str is an answer, an int an HTTP error status)."""
+    queue = list(replies)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append((json.loads(request.content), dict(request.headers)))
+        reply = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(reply, int):
+            return httpx.Response(reply, json={"error": {"code": "provider_not_allowed",
+                                                         "message": "Azure is not allowed for confidential"}})
+        return httpx.Response(200, json={"model": "ollama_chat/qwen3:8b", "usage": {"prompt_tokens": 10,
+                                                                                  "completion_tokens": 5},
+                                         "choices": [{"message": {"content": reply}}]})
+
+    from eval_agent_sdk.control import GovernedModels
+
+    return GovernedModels("http://gateway.local", "sk-ext", groups={"default": "bot__default"},
+                          transport=httpx.MockTransport(handler))
+
+
 def _platform_handler(received: list):
     def handler(request: httpx.Request) -> httpx.Response:
         received.extend(json.loads(request.content))
@@ -70,13 +92,8 @@ def _platform_handler(received: list):
 
 
 def test_chatbot_one_exchange_produces_one_turn_one_span(monkeypatch):
-    calls = {"n": 0}
-
-    def fake_post(url, json=None, timeout=None):
-        calls["n"] += 1
-        return _FakeOllamaResponse("Hello there!")
-
-    monkeypatch.setattr(chatbot.httpx, "post", fake_post)
+    seen: list = []
+    models = _gateway(["Hello there!"], seen)
 
     received: list = []
     client = AgentClient(
@@ -85,8 +102,11 @@ def test_chatbot_one_exchange_produces_one_turn_one_span(monkeypatch):
         transport=httpx.MockTransport(_platform_handler(received)),
         flush_interval_s=0.02,
     )
-    chatbot.answer(client, "s1", "qwen3:8b", "http://ollama.local", chatbot.DEFAULT_SYSTEM_PROMPT, [], "hi")
+    chatbot.answer(client, models, "s1", chatbot.DEFAULT_SYSTEM_PROMPT, [], "hi")
     client.close(timeout_s=2.0)
+    body, headers = seen[0]
+    assert body["model"] == "bot__default" and headers["authorization"] == "Bearer sk-ext"
+    assert headers["x-eval-session-id"] == "s1"  # the gateway's control guard sees the turn
 
     # add-otel-tracing: no more "span" event type - the call's detail is now a real OTel span
     # (test_reference_agents_tracing.py), and its summary reaches turn.end directly.
@@ -95,18 +115,17 @@ def test_chatbot_one_exchange_produces_one_turn_one_span(monkeypatch):
     assert types.count("turn.end") == 1
     end = next(e for e in received if e["type"] == "turn.end")
     assert end["output"] == "Hello there!"
-    assert end["models"] == ["qwen3:8b"]
+    assert end["models"] == ["ollama_chat/qwen3:8b"] and end["llm_calls"] == 1
     assert end["prompt_tokens"] == 10 and end["completion_tokens"] == 5
 
 
 def test_chatbot_turn_start_carries_the_system_prompt_in_effect(monkeypatch):
-    monkeypatch.setattr(chatbot.httpx, "post", lambda url, json=None, timeout=None: _FakeOllamaResponse("hi"))
     received: list = []
     client = AgentClient(
         "http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
         flush_interval_s=0.02,
     )
-    chatbot.answer(client, "s1", "qwen3:8b", "http://ollama.local", "be terse", [], "hi")
+    chatbot.answer(client, _gateway(["hi"]), "s1", "be terse", [], "hi")
     client.close(timeout_s=2.0)
 
     start = next(e for e in received if e["type"] == "turn.start")
@@ -114,13 +133,12 @@ def test_chatbot_turn_start_carries_the_system_prompt_in_effect(monkeypatch):
 
 
 def test_chatbot_turn_start_omits_system_prompt_when_empty(monkeypatch):
-    monkeypatch.setattr(chatbot.httpx, "post", lambda url, json=None, timeout=None: _FakeOllamaResponse("hi"))
     received: list = []
     client = AgentClient(
         "http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
         flush_interval_s=0.02,
     )
-    chatbot.answer(client, "s1", "qwen3:8b", "http://ollama.local", "", [], "hi")
+    chatbot.answer(client, _gateway(["hi"]), "s1", "", [], "hi")
     client.close(timeout_s=2.0)
 
     start = next(e for e in received if e["type"] == "turn.start")
@@ -266,9 +284,9 @@ def test_cli_overrides_thread_through_run_once(monkeypatch):
     assert calls[2]["model"] == "openai/demo__generation"
 
 
-def test_reasoning_agent_explicit_model_skips_the_gateway_for_all_four_calls(monkeypatch):
-    """`--model` overrides all four calls to one literal model string with no gateway involved - local testing
-    without the gateway running at all."""
+def test_reasoning_agent_explicit_model_is_one_gateway_group_for_all_four_calls(monkeypatch):
+    """add-shared-control-plane: there is no direct path any more - an explicit `model` is one gateway group for all
+    four calls, each still through the gateway with the agent's key and the control headers."""
     calls: list[dict] = []
 
     def fake_completion(**kwargs):
@@ -287,9 +305,27 @@ def test_reasoning_agent_explicit_model_skips_the_gateway_for_all_four_calls(mon
     reasoning_agent.solve_one(client, "s1", "ollama_chat/qwen3:8b", "http://gateway.local", "vkey-123", "2+3?")
     client.close(timeout_s=2.0)
 
-    assert [c["model"] for c in calls] == ["ollama_chat/qwen3:8b"] * 4
-    assert all("api_base" not in c for c in calls)
-    assert all("api_key" not in c for c in calls)
+    assert [c["model"] for c in calls] == ["openai/ollama_chat/qwen3:8b"] * 4
+    assert all(c["api_base"] == "http://gateway.local" and c["api_key"] == "vkey-123" for c in calls)
+    assert all(c["extra_headers"]["x-eval-session-id"] == "s1" for c in calls)
+
+
+def test_reasoning_agent_passes_a_handed_off_classification_to_every_call(monkeypatch):
+    calls: list[dict] = []
+    monkeypatch.setattr(reasoning_agent.litellm, "completion",
+                        lambda **kw: calls.append(kw) or _FakeLiteLLMResponse("..."))
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler([])),
+                         flush_interval_s=0.02)
+    reasoning_agent.solve_one(client, "s1", None, "http://gateway.local", "k", "2+3?",
+                              data_classification="confidential", route_id="9")
+    client.close(timeout_s=2.0)
+    assert {c["extra_headers"]["x-eval-data-classification"] for c in calls} == {"confidential"}
+    assert {c["extra_headers"]["x-eval-route-id"] for c in calls} == {"9"}
+
+
+def test_call_llm_never_calls_a_model_directly():
+    with pytest.raises(ValueError, match="only through the shared gateway"):
+        reasoning_agent.call_llm(None, None, "qwen3:8b", "hi")
 
 
 def test_reasoning_agent_records_the_concrete_model_not_the_group_alias(monkeypatch):
@@ -338,7 +374,7 @@ def test_call_llm_sends_a_system_message_when_given(monkeypatch):
         return _FakeLiteLLMResponse("ok")
 
     monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
-    reasoning_agent.call_llm(None, None, "qwen3:8b", "solve this", system_prompt="be terse")
+    reasoning_agent.call_llm("http://gateway.local", None, "qwen3:8b", "solve this", system_prompt="be terse")
     assert captured["messages"][0] == {"role": "system", "content": "be terse"}
     assert captured["messages"][1] == {"role": "user", "content": "solve this"}
 
@@ -351,7 +387,7 @@ def test_call_llm_omits_system_message_by_default(monkeypatch):
         return _FakeLiteLLMResponse("ok")
 
     monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
-    reasoning_agent.call_llm(None, None, "qwen3:8b", "solve this")
+    reasoning_agent.call_llm("http://gateway.local", None, "qwen3:8b", "solve this")
     assert captured["messages"] == [{"role": "user", "content": "solve this"}]
 
 
@@ -504,15 +540,11 @@ def test_solve_one_forwards_thinking_to_plan_solve_verify_but_not_classify(monke
     assert captured_thinking["verify"] == "thinking about it"
 
 
-def test_chatbot_repl_survives_a_failed_call_and_keeps_taking_input(monkeypatch, capsys):
-    """A single failed Ollama call (wrong --model, Ollama down mid-chat, ...) must not crash the whole agent."""
-    calls = {"n": 0}
-
-    def fake_post(url, json=None, timeout=None):
-        calls["n"] += 1
-        return _FailingOllamaResponse() if calls["n"] == 1 else _FakeOllamaResponse("Hello there!")
-
-    monkeypatch.setattr(chatbot.httpx, "post", fake_post)
+def test_chatbot_repl_survives_a_refused_call_and_keeps_taking_input(monkeypatch, capsys):
+    """A call the control plane refuses must not crash the agent: the turn fails visibly with the reason, and the
+    REPL keeps going (add-shared-control-plane, spec `reference-agents`)."""
+    seen: list = []
+    models = _gateway([403, "Hello there!"], seen)
     inputs = iter(["first message", "second message", "quit"])
     monkeypatch.setattr("builtins.input", lambda _: next(inputs))
 
@@ -523,16 +555,18 @@ def test_chatbot_repl_survives_a_failed_call_and_keeps_taking_input(monkeypatch,
         transport=httpx.MockTransport(_platform_handler(received)),
         flush_interval_s=0.02,
     )
-    chatbot.run_repl(client, "qwen3:8b", "http://ollama.local", chatbot.DEFAULT_SYSTEM_PROMPT)  # must not raise
+    chatbot.run_repl(client, models, chatbot.DEFAULT_SYSTEM_PROMPT)  # must not raise
     client.close(timeout_s=2.0)
 
-    assert calls["n"] == 2  # the REPL kept going and made the second call
+    assert len(seen) == 2  # the REPL kept going and made the second call - nothing went around the gateway
     ends = [e for e in received if e["type"] == "turn.end"]
     assert len(ends) == 2
     assert {e["status"] for e in ends} == {"error", "ok"}
     ok_end = next(e for e in ends if e["status"] == "ok")
     assert ok_end["output"] == "Hello there!"
-    assert "error calling" in capsys.readouterr().out
+    err_end = next(e for e in ends if e["status"] == "error")
+    assert "provider_not_allowed" in err_end["error"] and err_end["llm_calls"] == 0
+    assert "refused by the control plane (provider_not_allowed)" in capsys.readouterr().out
 
 
 def test_compose_system_prompt_prepends_skills_in_order():
@@ -568,17 +602,32 @@ def test_fetch_skill_unknown_name_raises_system_exit(monkeypatch):
 
 
 def test_run_task_answers_once_and_returns_output(monkeypatch):
-    monkeypatch.setattr(chatbot.httpx, "post", lambda url, json=None, timeout=None: _FakeOllamaResponse("hi there"))
     received: list = []
     client = AgentClient(
         "http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
         flush_interval_s=0.02,
     )
-    out = chatbot.run_task(client, "qwen3:8b", "http://ollama.local", chatbot.DEFAULT_SYSTEM_PROMPT, "hello?")
+    seen: list = []
+    out = chatbot.run_task(client, _gateway(["hi there"], seen), chatbot.DEFAULT_SYSTEM_PROMPT, "hello?",
+                           data_classification="confidential", route_id="42")
     client.close(timeout_s=2.0)
     assert out == "hi there"
     ends = [e for e in received if e["type"] == "turn.end"]
     assert len(ends) == 1 and ends[0]["output"] == "hi there"
+    # a hand-off's classification and route reach the control plane with the call
+    assert seen[0][1]["x-eval-data-classification"] == "confidential" and seen[0][1]["x-eval-route-id"] == "42"
+
+
+def test_the_chatbot_has_no_direct_model_server_option():
+    flags = {a for action in chatbot.build_arg_parser()._actions for a in action.option_strings}
+    assert "--ollama-url" not in flags and "--model" not in flags
+    assert {"--gateway-url", "--gateway-key", "--data-classification", "--route-id"} <= flags
+
+
+def test_the_chatbot_requires_a_gateway_key(monkeypatch):
+    monkeypatch.delenv("EVAL_GATEWAY_KEY", raising=False)
+    with pytest.raises(SystemExit):
+        chatbot.main(["--platform-url", "http://x", "--token", "t", "--task", "hi"])
 
 
 def test_cli_exposes_skill_and_task_flags():
@@ -720,20 +769,6 @@ def test_call_llm_passes_fallbacks_only_when_a_fallback_group_is_given(monkeypat
         fallback_group="my-reasoner__reasoning__fallback",
     )
     assert calls[1]["fallbacks"] == ["openai/my-reasoner__reasoning__fallback"]
-
-
-def test_call_llm_ignores_fallback_group_outside_the_gateway(monkeypatch):
-    """No gateway, no fallback mechanism to speak of - `--model` direct calls never pass `fallbacks`."""
-    calls: list[dict] = []
-
-    def fake_completion(**kwargs):
-        calls.append(kwargs)
-        return _FakeLiteLLMResponse("...")
-
-    monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
-
-    reasoning_agent.call_llm(None, None, "ollama_chat/qwen3:8b", "hi", fallback_group="some__fallback")
-    assert "fallbacks" not in calls[0]
 
 
 def test_solve_one_passes_reasoning_generation_and_classification_fallback_groups_to_the_matching_calls(
@@ -945,31 +980,9 @@ def test_failed_discovery_falls_back_to_hardcoded_defaults_with_a_visible_warnin
     assert "warning" in capsys.readouterr().err.lower()
 
 
-def test_main_skips_discovery_entirely_when_model_is_explicit(monkeypatch):
-    def fake_whoami(platform_url, token):
-        raise AssertionError("whoami() must not be called when --model is set")
-
-    monkeypatch.setattr(reasoning_agent, "whoami", fake_whoami)
-
-    calls: list[dict] = []
-
-    def fake_completion(**kwargs):
-        calls.append(kwargs)
-        return _FakeLiteLLMResponse("...")
-
-    monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
-    monkeypatch.setattr(
-        reasoning_agent, "AgentClient",
-        lambda *a, **k: AgentClient(
-            "http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler([])),
-            flush_interval_s=0.02,
-        ),
-    )
-    reasoning_agent.main([
-        "--platform-url", "http://platform.local", "--token", "tok",
-        "--model", "ollama_chat/qwen3:8b", "--problem", "2+3?",
-    ])
-    assert calls  # the call still happened - just never through discovery
+def test_the_reasoning_agent_has_no_direct_model_option():
+    flags = {a for action in reasoning_agent.build_arg_parser()._actions for a in action.option_strings}
+    assert "--model" not in flags and {"--data-classification", "--route-id"} <= flags
 
 
 def test_main_wires_a_fixed_workflow_name_into_the_agent_client(monkeypatch):
@@ -986,9 +999,9 @@ def test_main_wires_a_fixed_workflow_name_into_the_agent_client(monkeypatch):
 
     monkeypatch.setattr(reasoning_agent, "AgentClient", fake_agent_client)
     monkeypatch.setattr(reasoning_agent.litellm, "completion", lambda **kw: _FakeLiteLLMResponse("..."))
+    monkeypatch.setattr(reasoning_agent, "whoami", lambda *a, **k: {"name": "r", "gateway_model_groups": {}})
     reasoning_agent.main([
-        "--platform-url", "http://platform.local", "--token", "tok",
-        "--model", "ollama_chat/qwen3:8b", "--problem", "2+3?",
+        "--platform-url", "http://platform.local", "--token", "tok", "--gateway-key", "k", "--problem", "2+3?",
     ])
     assert captured["workflow_name"] == "reasoning-pipeline"
 

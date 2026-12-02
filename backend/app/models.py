@@ -319,6 +319,17 @@ class Agent(Base):
     # key"), so no new credential column exists.
     runtime: Mapped[str] = mapped_column(String(10), default="external", server_default="external")
     active_revision_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # add-shared-control-plane (design.md D5, D9): an external agent's governance - its own data classification, how
+    # control-plane decisions apply to it (`enforce` | `monitor`), per declared key the model to use when the key's
+    # provider is not allowed for a request, and the registered connectors it may call. A hosted agent's come from
+    # its active spec revision, so these stay unset for it.
+    data_classification: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    enforcement_mode: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    policy_fallbacks: Mapped[dict] = mapped_column(JSON, default=dict)
+    connector_allowlist: Mapped[list] = mapped_column(JSON, default=list)
+    # D8: an external router's platform-held control key (encrypted), used only by `/api/control/v1/route` to run the
+    # catalog routing calls on its behalf - never handed to the agent or a spawned process.
+    control_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
 
     sessions: Mapped[list[AgentSession]] = relationship(back_populates="agent", cascade="all, delete-orphan")
     turns: Mapped[list[AgentTurn]] = relationship(back_populates="agent", cascade="all, delete-orphan")
@@ -376,6 +387,9 @@ class AgentTurn(Base):
     cost: Mapped[float | None] = mapped_column(Float, nullable=True)
     trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
     thinking: Mapped[str | None] = mapped_column(Text, nullable=True)  # the turn's own reasoning trace
+    # add-shared-control-plane (design.md D7): none | governed | partial | ungoverned, set when the turn ends
+    governance: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    governance_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     agent: Mapped[Agent] = relationship(back_populates="turns")
@@ -658,3 +672,65 @@ class HarnessAuditEvent(Base):
     target_type: Mapped[str] = mapped_column(String(30))
     target_id: Mapped[str] = mapped_column(String(200))
     details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+# ------------------------------------------------------------------ add-shared-control-plane (design.md D9)
+class ControlDecision(Base):
+    """One control-plane decision - a model call, tool call or route - of a hosted or an external agent. High
+    volume, so it lives here rather than in the audit log; it never holds message content."""
+
+    __tablename__ = "control_decision"
+    __table_args__ = (
+        Index("ix_control_decision_agent_ts", "agent_id", "ts"),
+        Index("ix_control_decision_turn", "agent_id", "turn_external_id"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int | None] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), nullable=True)
+    runtime: Mapped[str] = mapped_column(String(10))  # external | hosted | unknown
+    kind: Mapped[str] = mapped_column(String(10))  # model | tool | route
+    turn_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    session_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    group: Mapped[str | None] = mapped_column(String(300), nullable=True)  # gateway group / connector.tool / catalog
+    model: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    provider: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    decision: Mapped[str] = mapped_column(String(20))  # allow | substitute | redact | deny
+    would_decision: Mapped[str | None] = mapped_column(String(20), nullable=True)  # monitor mode
+    mode: Mapped[str] = mapped_column(String(10))  # enforce | monitor | harness
+    code: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    classification: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    reasons: Mapped[dict] = mapped_column(JSON, default=dict)  # {level, reasons, ignored, declared?}
+    policies: Mapped[list] = mapped_column(JSON, default=list)  # the engine-shaped non-allow records
+    baseline_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PlatformCredential(Base):
+    """A gateway key the platform holds for its own model calls (route-live-evaluation-through-gateway D3), encrypted
+    with EVAL_SECRET_KEY and never returned by any API."""
+
+    __tablename__ = "platform_credential"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    key_enc: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ControlTurnUsage(Base):
+    """An external turn's running usage, for the org's per-turn caps (design.md D4 step 5)."""
+
+    __tablename__ = "control_turn_usage"
+    __table_args__ = (UniqueConstraint("agent_id", "turn_external_id", name="uq_control_turn_usage"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"))
+    turn_external_id: Mapped[str] = mapped_column(String(200))
+    llm_calls: Mapped[int] = mapped_column(Integer, default=0)
+    tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost: Mapped[float] = mapped_column(Float, default=0.0)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

@@ -421,7 +421,7 @@ def _patched_agent(
     monkeypatch.setattr(router_agent, "classify", lambda url, problem, **kw: classification)
     monkeypatch.setattr(router_agent, "call_resolve_route", lambda c: tool_result)
 
-    def fake_make_routing_llm(gateway_url, gateway_key, model, *, fallback_group=None, timeout=60.0):
+    def fake_make_routing_llm(gateway_url, gateway_key, model, *, fallback_group=None, timeout=60.0, headers=None):
         response = _FakeAIResponse([{"name": "resolve_route", "args": {"classification": classification}, "id": "1"}])
         return _FakeLLM(response)
 
@@ -609,12 +609,12 @@ def test_chatbot_handoff_turn_spawns_chatbot_not_reasoning_agent(monkeypatch):
     assert end["models"] == ["ollama_chat/qwen3:8b"]  # only the routing call is an llm call
 
 
-def test_chatbot_handoff_discovers_the_targets_declared_model_and_passes_it_through(monkeypatch):
+def test_chatbot_handoff_passes_the_chatbots_gateway_key(monkeypatch):
+    """add-shared-control-plane: the chatbot answers through the gateway, so its hand-off carries its gateway key."""
     _patched_agent(
         monkeypatch,
         classification={"ag_news": {"label": "Sports"}},
         tool_result={"action": "handoff", "target_kind": "chatbot", "target_agent": "chatbot-agent"},
-        discovered_chatbot_model="qwen3:8b",
     )
     captured = {}
 
@@ -635,11 +635,95 @@ def test_chatbot_handoff_discovers_the_targets_declared_model_and_passes_it_thro
         classifier_url="http://classifier.local",
         platform_url="http://platform.local",
         chatbot_agent_token="chatbot-tok",
+        chatbot_agent_gateway_key="chatbot-gw",
     )
     assert final == "answer"
-    assert captured["chatbot_agent_token"] == "chatbot-tok"
-    assert captured["model"] == "qwen3:8b"
+    assert captured["chatbot_agent_token"] == "chatbot-tok" and captured["chatbot_agent_gateway_key"] == "chatbot-gw"
+    assert captured["gateway_url"] == "http://gateway.local"
 
+
+# ------------------------------------------------------------------ add-shared-control-plane task 6.3
+def _catalog_platform(received: list, route: dict, tool_calls: list | None = None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else {}
+        if request.url.path == "/api/control/v1/route":
+            received.append(("route", body))
+            return httpx.Response(200, json=route)
+        if request.url.path.startswith("/api/control/v1/connectors/"):
+            if tool_calls is not None:
+                tool_calls.append((request.url.path, body))
+            return httpx.Response(200, json={"result": json.dumps({"action": "short_circuit", "response": "spam!"})})
+        received.extend(body if isinstance(body, list) else [body])
+        return httpx.Response(202, json={"accepted": 1, "duplicates": 0, "rejected": []})
+
+    return handler
+
+
+def test_catalog_routing_asks_the_platform_and_passes_the_classification_to_the_child(monkeypatch):
+    route = {"route_id": 42, "action": "handoff", "target_kind": "chatbot", "intent": "qa",
+             "data_classification": "confidential", "catalog": {"name": "tasks", "version": 2}}
+    received: list = []
+    captured = {}
+    monkeypatch.setattr(router_agent, "classify", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no")))
+    monkeypatch.setattr(router_agent, "make_routing_llm", lambda *a, **k: (_ for _ in ()).throw(AssertionError("no")))
+    monkeypatch.setattr(router_agent, "whoami", lambda url, token: {"name": "chat-bot"})
+
+    def fake_spawn_chatbot(problem, **kw):
+        captured.update(kw)
+        return "Helsinki"
+
+    monkeypatch.setattr(router_agent, "spawn_chatbot_agent", fake_spawn_chatbot)
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_catalog_platform(received, route)),
+                         flush_interval_s=0.02)
+    final = router_agent.solve_one(client, "s1", "http://gateway.local", None, "Capital of Finland? jane@example.com",
+                                   platform_url="http://platform.local", chatbot_agent_token="ct",
+                                   chatbot_agent_gateway_key="cg", routing="catalog")
+    client.close(timeout_s=2.0)
+    assert final == "Helsinki"
+    assert received[0] == ("route", {"text": "Capital of Finland? jane@example.com", "turn_id": received[0][1]["turn_id"],
+                                     "session_id": "s1"})
+    assert captured["data_classification"] == "confidential" and captured["route_id"] == 42
+    end = next(e for e in received if isinstance(e, dict) and e.get("type") == "turn.end")
+    assert end["llm_calls"] == 0  # the platform made the routing calls, under the control plane
+
+
+def test_rules_routing_resolves_through_the_platforms_routing_connector(monkeypatch):
+    calls: list = []
+    monkeypatch.setattr(router_agent, "classify", lambda url, problem, **kw: {"spam": {"label": "spam"}})
+
+    def fake_llm(*a, headers=None, **k):
+        calls.append(headers)
+        return _FakeLLM(_FakeAIResponse([{"name": "resolve_route", "args": {"classification": {}}, "id": "1"}]))
+
+    monkeypatch.setattr(router_agent, "make_routing_llm", fake_llm)
+    tool_calls: list = []
+    client = AgentClient("http://platform.local", "tok",
+                         transport=httpx.MockTransport(_catalog_platform([], {}, tool_calls)), flush_interval_s=0.02)
+    final = router_agent.solve_one(client, "s1", "http://gateway.local", "gw", "WIN A PRIZE",
+                                   platform_url="http://platform.local", classifier_url="http://c", routing="rules")
+    client.close(timeout_s=2.0)
+    assert final == "spam!"
+    assert tool_calls[0][0] == "/api/control/v1/connectors/routing-rules/tools/resolve_route"
+    assert calls[0]["x-eval-session-id"] == "s1"  # the routing call carries the control headers
+
+
+def test_hand_off_credentials_go_through_the_environment_not_the_command_line(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        return type("R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+    monkeypatch.setattr(router_agent.subprocess, "run", fake_run)
+    router_agent.spawn_chatbot_agent("q", platform_url="http://p", chatbot_agent_token="SECRET-TOKEN",
+                                     chatbot_agent_gateway_key="SECRET-KEY", data_classification="confidential",
+                                     route_id=7)
+    assert not any("SECRET" in part for part in seen["cmd"])
+    assert seen["env"]["EVAL_AGENT_TOKEN"] == "SECRET-TOKEN" and seen["env"]["EVAL_GATEWAY_KEY"] == "SECRET-KEY"
+    assert seen["cmd"][-4:] == ["--data-classification", "confidential", "--route-id", "7"]
+    router_agent.spawn_reasoning_agent("q", platform_url="http://p", reasoning_agent_token="SECRET-T2",
+                                       gateway_url="http://g", reasoning_agent_gateway_key="SECRET-K2")
+    assert not any("SECRET" in part for part in seen["cmd"]) and seen["env"]["EVAL_GATEWAY_KEY"] == "SECRET-K2"
 
 def test_a_failed_chatbot_handoff_records_the_tool_span_as_an_error_and_fails_the_turn(monkeypatch):
     with pytest.raises(RuntimeError, match="chatbot exited"):
@@ -819,6 +903,6 @@ def test_main_wires_a_fixed_workflow_name_into_the_agent_client(monkeypatch):
         "--platform-url", "http://platform.local", "--token", "tok", "--gateway-key", "gw-key",
         "--routing-model-group", "explicit__routing", "--classifier-url", "http://classifier.local",
         "--reasoning-agent-token", "ra-token", "--reasoning-agent-gateway-key", "ra-gw-key",
-        "--problem", "Apple stock surged today.",
+        "--routing", "rules", "--problem", "Apple stock surged today.",
     ])
     assert captured["workflow_name"] == "classifier-router-graph"

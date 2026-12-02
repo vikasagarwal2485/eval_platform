@@ -103,6 +103,7 @@ class OrgPolicyBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     policy: dict[str, Any] | str
+    accept_impact: bool = False  # add-shared-control-plane D5: raise the external floor despite would-denies
 
 
 # ------------------------------------------------------------------ shapes
@@ -462,6 +463,31 @@ def put_org_policy(body: OrgPolicyBody, request: Request, actor: str = Depends(g
             doc = yaml.safe_load(doc) or {}
         except yaml.YAMLError as exc:
             return _err(422, "invalid_policy", f"not valid YAML or JSON: {exc}")
+    # add-shared-control-plane (design.md D5): raising the external-agent floor to `enforce` shows what it would
+    # start refusing first - every monitored agent's would-deny decisions this week - unless the impact is accepted
+    from app.control.governance import floor_impact
+    from app.harness.org_policy import OrgBaseline
+
+    try:
+        new_floor = OrgBaseline.model_validate(doc).min_external_enforcement if isinstance(doc, dict) else None
+    except ValidationError:
+        new_floor = None
+    if new_floor is not None:
+        impact = floor_impact(session, new_floor, org_policy.current_baseline(session).min_external_enforcement)
+        if impact and not body.accept_impact:
+            return _err(409, "enforcement_impact",
+                        "raising the external-agent floor to 'enforce' would start refusing calls monitored agents "
+                        "made this week; review them, or pass accept_impact", impact=impact)
+    # add-pii-entity-detection: a `pii` policy naming `person` / `address` is refused when they cannot be detected
+    from app.harness.policies.entities import unavailable_policies
+
+    try:
+        unavailable = unavailable_policies(OrgBaseline.model_validate(doc).policies) if isinstance(doc, dict) else []
+    except ValidationError:
+        unavailable = []  # reported by update() below, with every error
+    if unavailable:
+        return _err(422, "pii_detector_unavailable", unavailable[0][1],
+                    errors=[{"path": f"policies.{i}.config.types", "message": m} for i, m in unavailable])
     try:
         row = org_policy.update(session, doc, actor=actor)
     except ValidationError as exc:
@@ -480,9 +506,10 @@ def get_compliance(request: Request, session: Session = Depends(get_session)):
 # ------------------------------------------------------------------ audit (read-only: no update or delete route exists)
 @router.get("/audit")
 def list_audit(response: Response, target_type: str | None = None, target_id: str | None = None,
-               since: str | None = None, until: str | None = None, limit: int = 200, offset: int = 0,
-               session: Session = Depends(get_session)):
-    events = audit.list_events(session, target_type=target_type, target_id=target_id, since=_parse_dt(since),
+               action: str | None = None, since: str | None = None, until: str | None = None, limit: int = 200,
+               offset: int = 0, session: Session = Depends(get_session)):
+    events = audit.list_events(session, target_type=target_type, target_id=target_id, action=action,
+                               since=_parse_dt(since),
                                until=_parse_dt(until), limit=limit, offset=offset)
     response.headers["X-Total-Count"] = str(len(events))
     return [audit.event_out(e) for e in events]

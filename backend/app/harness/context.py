@@ -108,6 +108,9 @@ class RunContext:
     provider_tags: dict[str, set] | None = None
     baseline_version: int | None = None
     _restricted_fallbacks: set = field(default_factory=set)
+    # add-shared-control-plane (design.md D2, D9): one entry per decided call, written to the control ledger at the
+    # end of the run, so hosted and external decisions sit in one ledger.
+    control_log: list[dict] = field(default_factory=list)
 
     # ---------------------------------------------------------------- models
     # ---------------------------------------------------------------- provider allowance (design.md D2, D3)
@@ -133,32 +136,40 @@ class RunContext:
         return None
 
     def _provider_decision(self, decision: str, reason: str, **meta) -> Decision:
-        d = Decision("pre_model", "org_allowed_providers", "org", decision, reason,
-                     meta={"classification": self.data_classification, "baseline_version": self.baseline_version,
-                           **{k: v for k, v in meta.items() if v is not None}})
+        from app.control.decide import provider_record
+
+        d = provider_record(decision, reason, classification=self.data_classification,
+                            baseline_version=self.baseline_version, **meta)
         self.engine.record(d)
         return d
+
+    def _decide(self, slot: str, messages: list[dict], *, log: bool = False, **kw):
+        """The shared control-plane decision for one call of `slot` (add-shared-control-plane D2): the same rules an
+        external agent's call goes through at the gateway."""
+        from app.control.decide import decide
+
+        d = decide(slot, messages, classification=self.data_classification, allowed=self.slot_allowed,
+                   fallback_key=self.spec.policy_fallback_key, model_of=self._model_of, engine=self.engine,
+                   baseline_version=self.baseline_version, **kw)
+        if log:
+            self._log(d, slot)
+        return d
+
+    def _log(self, d, slot: str) -> None:
+        """One ledger entry per call actually decided (a model or classifier call, not a slot check)."""
+        self.control_log.append({
+            "group": d.key or slot, "model": self._model_of(d.key) if d.key else self._model_of(slot),
+            "decision": d.decision, "code": d.code, "reason": d.reason,
+            "records": [r.as_dict() for r in d.records]})
 
     def resolve_slot(self, slot: str) -> tuple[str, str | None]:
         """The slot to call for `slot` under this request's classification, and the model it replaced (if any): the
         slot itself when its provider (or, for a tiered slot, any tier's) is allowed; else its policy fallback when
         that is allowed (recorded `substitute`); else the call is refused (recorded `deny`) - nothing is sent."""
-        if self.slot_allowed(slot):
-            return slot, None
-        original = self._model_of(slot)
-        target = self.spec.policy_fallback_key(slot)
-        if target is not None and self.slot_allowed(target):
-            self._provider_decision(
-                "substitute",
-                f"'{original or slot}' is not allowed for {self.data_classification} data; using its policy fallback "
-                f"'{self._model_of(target) or target}'",
-                from_slot=slot, from_model=original, to_slot=target, to_model=self._model_of(target))
-            return target, original or slot
-        d = self._provider_decision(
-            "deny", f"no model of slot '{slot}' is allowed for {self.data_classification} data by the org baseline"
-            + (" (its policy fallback is not allowed either)" if target else " and it has no policy fallback"),
-            from_slot=slot, from_model=original, to_slot=target)
-        raise PolicyDenied(d)
+        d = self._decide(slot, [], hooks=())
+        if not d.allowed:
+            raise PolicyDenied(d.denial)
+        return d.key, d.substituted_from
 
     async def chat(
         self,
@@ -168,11 +179,12 @@ class RunContext:
         tools: list[dict] | None = None,
         tool_choice: Any = None,
     ) -> ChatResult:
-        slot, substituted_from = self.resolve_slot(slot)
+        d = self._decide(slot, messages, between=self.meter.before_llm_call, log=True)
+        if not d.allowed:
+            raise PolicyDenied(d.denial)
+        slot, substituted_from, outgoing = d.key, d.substituted_from, d.messages
         entry = self.spec.models.get(slot)  # None for an implicit key (an inline policy fallback, a shadow)
         choice: TierChoice | None = None
-        self.meter.before_llm_call()
-        outgoing = self.engine.check_messages("pre_model", messages)
         if isinstance(entry, TieredSlot):
             choice = self._choose_tier(slot, entry, outgoing)
             key = tier_key(slot, choice.used)
@@ -287,7 +299,10 @@ class RunContext:
     async def classify(self, slot: str, text: str, *, timeout_s: float = 30.0) -> tuple[dict, str]:
         """POSTs `{"text": ...}` to the custom-kind classifier's `/classify` (exactly the script's call) and returns
         `(results, endpoint)`. Exempt from the gateway: a custom-kind model has no gateway group (design.md D8)."""
-        slot, _ = self.resolve_slot(slot)
+        d = self._decide(slot, [], hooks=(), log=True)
+        if not d.allowed:
+            raise PolicyDenied(d.denial)
+        slot = d.key
         endpoint = self.classifier_endpoints.get(slot)
         if not endpoint or not endpoint.get("base_url"):
             raise DriverError(f"model slot '{slot}' does not resolve to a custom-kind classifier endpoint")

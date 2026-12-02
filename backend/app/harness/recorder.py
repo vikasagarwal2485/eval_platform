@@ -71,6 +71,7 @@ class TurnRecorder:
         self.turn_id = turn_id
         self._emit = emit or (lambda _event: None)
         self._models: list[str] = []
+        self._llm_calls = 0  # add-shared-control-plane D7: the SDK's `turn.end` count, kept identical
         self._prompt_tokens: int | None = None
         self._completion_tokens: int | None = None
         self._cost: float | None = None
@@ -146,6 +147,8 @@ class TurnRecorder:
 
         if model and model not in self._models:
             self._models.append(model)
+        if error is None:
+            self._llm_calls += 1
         if prompt_tokens is not None:
             self._prompt_tokens = (self._prompt_tokens or 0) + prompt_tokens
         if completion_tokens is not None:
@@ -284,6 +287,7 @@ class TurnRecorder:
             "output": output,
             "error": error,
             "models": self._models,
+            "llm_calls": self._llm_calls,
             "prompt_tokens": self._prompt_tokens,
             "completion_tokens": self._completion_tokens,
             "cost": self._cost,

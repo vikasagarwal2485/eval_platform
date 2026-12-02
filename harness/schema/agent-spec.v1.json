@@ -816,7 +816,9 @@
               "phone",
               "card",
               "ip",
-              "national_id"
+              "national_id",
+              "person",
+              "address"
             ],
             "type": "string"
           },

@@ -4,6 +4,7 @@ import { useAgent } from '../api/hooks';
 import type { DeclaredModels } from '../api/types';
 import AgentQualityPanel from '../components/agents/AgentQualityPanel';
 import AgentSettingsPanel from '../components/agents/AgentSettingsPanel';
+import GovernancePanel from '../components/agents/GovernancePanel';
 import AgentTurnsPanel from '../components/agents/AgentTurnsPanel';
 import PlaygroundPanel from '../components/agents/PlaygroundPanel';
 import Breadcrumb from '../components/Breadcrumb';
@@ -20,7 +21,14 @@ function declaredModelRef(entry: DeclaredModels[string]): string {
   return typeof entry === 'string' ? entry : entry.model;
 }
 
-const EXTERNAL_TABS = ['live', 'conversations', 'quality', 'playground', 'settings'] as const;
+const EXTERNAL_TABS = [
+  'live',
+  'conversations',
+  'quality',
+  'playground',
+  'governance',
+  'settings',
+] as const;
 // add-config-first-agent-harness: a hosted agent has no script to spawn, so no Playground - it has the harness
 // views instead (its spec and revisions, a test console, and its run ledger).
 const HOSTED_TABS = [
@@ -43,6 +51,7 @@ const TAB_LABEL: Record<Tab, string> = {
   console: 'Test console',
   runs: 'Runs',
   tiering: 'Tiering',
+  governance: 'Governance',
   settings: 'Settings',
 };
 
@@ -116,6 +125,7 @@ export default function AgentPage() {
               {t === 'console' && <TestConsole agentId={agent.id} />}
               {t === 'runs' && <RunLedger agentId={agent.id} />}
               {t === 'tiering' && <TieringPanel agentId={agent.id} />}
+              {t === 'governance' && <GovernancePanel agent={agent} />}
               {t === 'settings' && <AgentSettingsPanel agent={agent} />}
             </div>
           ),

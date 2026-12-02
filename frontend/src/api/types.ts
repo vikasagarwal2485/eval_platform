@@ -522,6 +522,67 @@ export interface Agent {
   /** absent only in fixtures predating the harness; treat missing as `external` */
   runtime?: AgentRuntime;
   active_revision_id?: number | null;
+  /** add-shared-control-plane: an external agent's governance settings (null for a hosted agent) */
+  governance?: AgentGovernance | null;
+  governance_status?: GovernanceStatus | null;
+}
+
+export type DataClassification = 'public' | 'internal' | 'confidential' | 'restricted';
+export const DATA_CLASSIFICATIONS: DataClassification[] = [
+  'public',
+  'internal',
+  'confidential',
+  'restricted',
+];
+export type EnforcementMode = 'enforce' | 'monitor';
+
+/** add-shared-control-plane: how the control plane governs an external agent. */
+export interface AgentGovernance {
+  data_classification: DataClassification;
+  enforcement_mode: EnforcementMode;
+  /** declared key -> the model used when that key's provider is not allowed for a request */
+  policy_fallbacks: Record<string, string>;
+  connector_allowlist: string[];
+}
+
+/** Over the last 7 days: whether every model call the agent's turns reported was decided by the control plane. */
+export interface GovernanceStatus {
+  status: 'governed' | 'monitored' | 'ungoverned' | 'unknown';
+  enforced_by?: 'harness';
+  turns?: number;
+  by_governance?: Record<string, number>;
+  would_deny?: number;
+  last_ungoverned_turn?: {
+    id: number;
+    turn_id: string;
+    governance: string;
+    reason?: string | null;
+  };
+}
+
+/** One control-plane decision (a model call, tool call or route) of an agent. */
+export interface ControlDecisionRow {
+  id: number;
+  agent_id: number | null;
+  runtime: string;
+  kind: 'model' | 'tool' | 'route';
+  turn_id: string | null;
+  session_id: string | null;
+  group: string | null;
+  model: string | null;
+  provider: string | null;
+  decision: 'allow' | 'substitute' | 'redact' | 'deny';
+  would_decision: string | null;
+  mode: 'enforce' | 'monitor' | 'harness';
+  code: string | null;
+  reason: string;
+  classification: DataClassification | null;
+  reasons: { level?: string; reasons?: { source: string; level: string; policy?: string }[] };
+  policies: unknown[];
+  baseline_version: number | null;
+  tokens: number | null;
+  cost: number | null;
+  ts: string | null;
 }
 export interface AgentCreate {
   name: string;
@@ -531,6 +592,10 @@ export interface AgentCreate {
   rubric?: RubricCriterion[] | null;
   provider_acks?: string[];
   handoff_agent_names?: string[];
+  data_classification?: DataClassification;
+  enforcement_mode?: EnforcementMode;
+  policy_fallbacks?: Record<string, string>;
+  connector_allowlist?: string[];
 }
 export interface AgentSettingsUpdate {
   // `undefined`/omitted leaves kind unchanged - validated server-side (playground-flavor and
@@ -545,6 +610,11 @@ export interface AgentSettingsUpdate {
   // `clear_*` escape hatch, unlike the single-name field this replaced: the empty list already
   // says exactly that, unambiguously.
   handoff_agent_names?: string[];
+  // add-shared-control-plane: an external agent's governance; omitted leaves each unchanged
+  data_classification?: DataClassification;
+  enforcement_mode?: EnforcementMode;
+  policy_fallbacks?: Record<string, string>;
+  connector_allowlist?: string[];
 }
 
 /** `add-agent-playground`: one entry from the static agent-flavor catalog (`GET /agents/catalog`) - a

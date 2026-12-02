@@ -6,16 +6,20 @@ via the agent SDK. With `--suite`, replays a suite file's reasoning cases and se
 as the turn's reference, so the platform's deterministic reference-based correctness check runs alongside the
 evaluator's score.
 
-By default (no `--model`), classify/plan/verify calls route through the shared LLM gateway
+Classify/plan/verify calls route through the shared LLM gateway
 (`openspec/changes/add-litellm-gateway-infra`) to this agent's own `<reasoning>` model group (classify
 specifically to its own `<classification>` group - `add-classification-task-routing`) and the solve call to its
 `<generation>` group - each task's call uses whatever model that group is configured for, which can differ per
 call within one turn. The classification call's result is recorded as its own span but not otherwise used - it
 does not change plan/solve/verify's prompts; it exists to prove the task-routing/discovery/fallback conventions
 generalize past two task types, and it reuses the same `call_llm()` helper every other call already uses - there
-is no separate, direct calling path to a "classification LLM". Passing `--model` overrides all four calls to
-one literal model string and skips the gateway, for simple local testing (matching the agent's
-pre-task-routing behavior).
+is no separate, direct calling path to a "classification LLM". 
+
+add-shared-control-plane: every call goes through the gateway - there is no direct path to a model server any
+more (the old `--model` local-testing mode is removed) - and carries the control headers (this turn, and any data
+classification and route a router handed it off with), so the platform's control plane decides each call. A call
+it refuses fails the turn visibly with the reason. Credentials default to `$EVAL_AGENT_TOKEN` / `$EVAL_GATEWAY_KEY`,
+so a spawning process never puts them on a command line.
 
 **The agent discovers its own gateway group names at startup** (`add-agent-self-discovery`): it calls the
 platform's `GET /api/ingest/v1/whoami` with its own `--token` and uses the `gateway_model_groups` it computed
@@ -41,8 +45,6 @@ Usage:
         --gateway-key <this-agent's-virtual-key> \
         --problem "A train travels 60 miles in 40 minutes. What is its speed in mph?"
     python -m agents.reasoning_agent --platform-url ... --token ... --gateway-key ... --suite path/to/suite.yaml
-    # local testing without the gateway:
-    python -m agents.reasoning_agent --platform-url ... --token ... --model ollama_chat/qwen3:8b --problem "..."
     # override discovery, e.g. to point this run at a different agent's groups:
     python -m agents.reasoning_agent --platform-url ... --token ... --gateway-key ... \
         --reasoning-model-group my-reasoner__reasoning --generation-model-group my-reasoner__generation \
@@ -92,7 +94,7 @@ logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 warnings.filterwarnings("ignore", message=r"coroutine .* was never awaited", category=RuntimeWarning)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from eval_agent_sdk import AgentClient, whoami  # noqa: E402
+from eval_agent_sdk import AgentClient, control_headers, whoami  # noqa: E402
 
 CLASSIFY_PROMPT = (
     "In a few words, classify the following problem by domain and difficulty (for example: "
@@ -136,6 +138,7 @@ def call_llm(
     timeout: float = 120.0,
     fallback_group: str | None = None,
     system_prompt: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[str, dict]:
     """One completion call, through the gateway when `gateway_url` is set (the normal, task-routed path) or
     directly otherwise (local testing). Returns `(content, usage)`; `usage["model"]` carries the concrete model
@@ -155,6 +158,9 @@ def call_llm(
 
     `system_prompt` (`add-agent-playground`) is sent as a leading `system`-role message when given - unset by
     default, matching this agent's behavior before this parameter existed."""
+    if not gateway_url:
+        # add-shared-control-plane: never a direct call - the control plane decides every model call at the gateway
+        raise ValueError("the reasoning agent calls models only through the shared gateway (--gateway-url)")
     started = time.monotonic()
     call_model = model
     messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
@@ -172,6 +178,8 @@ def call_llm(
             kwargs["api_key"] = gateway_key
         if fallback_group:
             kwargs["fallbacks"] = [f"openai/{fallback_group}"]
+        if headers:
+            kwargs["extra_headers"] = dict(headers)  # the control plane's turn / classification / route headers
     resp = litellm.completion(**kwargs)
     usage = resp.usage
     message = resp.choices[0].message
@@ -192,7 +200,7 @@ def call_llm(
 def _span(t, requested_model: str, output: str, usage: dict, *, kind: str, thinking: str | None = None) -> None:
     """`kind` (add-otel-tracing) names this call's role (classify/plan/solve/verify) - every call shares
     the same span name ("gen_ai.chat"), so without it there is no way to tell which of the turn's four
-    calls a given span was for, especially when `--model` makes all four use the same literal model.
+    calls a given span was for, especially when one model group serves all four.
 
     `thinking` (`add-agent-playground`) is the call's own separate reasoning text, when the caller
     chooses to forward it - never read implicitly from `usage` here, so each call site stays
@@ -221,6 +229,8 @@ def solve_one(
     generation_fallback_group: str | None = None,
     classification_fallback_group: str | None = None,
     system_prompt: str | None = None,
+    data_classification: str | None = None,
+    route_id: str | None = None,
 ) -> str:
     """Classify -> plan -> solve -> verify, each its own LLM span under one turn (`add-classification-task-
     routing` adds the classify step ahead of plan - a `call_llm()` call like the other three, nothing new about
@@ -240,38 +250,41 @@ def solve_one(
     `system_prompt` (`add-agent-playground`) is sent on the plan, solve and verify calls only - the
     classification call uses no free-form prompt, so there is nothing for a system prompt to influence
     there (spec `reference-agents`: "the classification call... is unaffected")."""
+    # add-shared-control-plane: an explicit `model` is one gateway group for all four calls - never a direct path
     reasoning_model = model or reasoning_group
     generation_model = model or generation_group
     classification_model = model or classification_group
-    effective_gateway_url = None if model else gateway_url
+    effective_gateway_url = gateway_url
     reasoning_fallback = None if model else reasoning_fallback_group
     generation_fallback = None if model else generation_fallback_group
     classification_fallback = None if model else classification_fallback_group
 
     with client.turn(session_id, input=problem, reference=reference, system_prompt=system_prompt) as t:
+        t.data_classification, t.route_id = data_classification, route_id
+        headers = control_headers(t)
         _classification, classify_usage = call_llm(
             effective_gateway_url, gateway_key, classification_model, CLASSIFY_PROMPT.format(problem=problem),
-            fallback_group=classification_fallback,
+            fallback_group=classification_fallback, headers=headers,
         )
         _span(t, classification_model, _classification, classify_usage, kind="classify")
 
         plan, plan_usage = call_llm(
             effective_gateway_url, gateway_key, reasoning_model, PLAN_PROMPT.format(problem=problem),
-            fallback_group=reasoning_fallback, system_prompt=system_prompt,
+            fallback_group=reasoning_fallback, system_prompt=system_prompt, headers=headers,
         )
         _span(t, reasoning_model, plan, plan_usage, kind="plan", thinking=plan_usage.get("thinking"))
 
         solution, solve_usage = call_llm(
             effective_gateway_url, gateway_key, generation_model,
             SOLVE_PROMPT.format(problem=problem, plan=plan),
-            fallback_group=generation_fallback, system_prompt=system_prompt,
+            fallback_group=generation_fallback, system_prompt=system_prompt, headers=headers,
         )
         _span(t, generation_model, solution, solve_usage, kind="solve", thinking=solve_usage.get("thinking"))
 
         final, verify_usage = call_llm(
             effective_gateway_url, gateway_key, reasoning_model,
             VERIFY_PROMPT.format(problem=problem, solution=solution),
-            fallback_group=reasoning_fallback, system_prompt=system_prompt,
+            fallback_group=reasoning_fallback, system_prompt=system_prompt, headers=headers,
         )
         _span(t, reasoning_model, final, verify_usage, kind="verify", thinking=verify_usage.get("thinking"))
 
@@ -308,6 +321,8 @@ def run_once(
     generation_fallback_group: str | None = None,
     classification_fallback_group: str | None = None,
     system_prompt: str | None = None,
+    data_classification: str | None = None,
+    route_id: str | None = None,
 ) -> None:
     session_id = uuid.uuid4().hex
     try:
@@ -317,6 +332,7 @@ def run_once(
             classification_group=classification_group,
             reasoning_fallback_group=reasoning_fallback_group, generation_fallback_group=generation_fallback_group,
             classification_fallback_group=classification_fallback_group, system_prompt=system_prompt,
+            data_classification=data_classification, route_id=route_id,
         )
     except openai.OpenAIError as exc:
         # Covers every exception litellm raises (connection, auth, rate-limit, bad-request, ...) - all of
@@ -367,58 +383,55 @@ def run_suite(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Reference multi-step reasoning agent for the eval platform")
     p.add_argument(
-        "--model", default=None,
-        help="Override all four calls (classify/plan/solve/verify) to this one literal model string and skip "
-        "the gateway (local testing). Omit to use the gateway's task-scoped model groups (the normal mode).",
+        "--gateway-url", default=os.environ.get("EVAL_GATEWAY_URL", "http://localhost:4000"),
+        help="Base URL of the shared LLM gateway (default: $EVAL_GATEWAY_URL or http://localhost:4000). Every "
+        "call goes through it (add-shared-control-plane).",
     )
     p.add_argument(
-        "--gateway-url", default="http://localhost:4000",
-        help="Base URL of the shared LLM gateway (see openspec/changes/add-litellm-gateway-infra). Ignored when "
-        "--model is set.",
+        "--gateway-key", default=os.environ.get("EVAL_GATEWAY_KEY"),
+        help="This agent's gateway virtual key (default: $EVAL_GATEWAY_KEY; see gateway/README.md - 'Virtual keys').",
     )
-    p.add_argument(
-        "--gateway-key", default=None,
-        help="This agent's gateway virtual key (see gateway/README.md - 'Virtual keys'). Ignored when --model "
-        "is set.",
-    )
+    p.add_argument("--data-classification", default=None,
+                   choices=["public", "internal", "confidential", "restricted"],
+                   help="The classification a router handed this problem off with (it can only raise the level)")
+    p.add_argument("--route-id", default=None, help="The control-plane route decision behind a hand-off")
     p.add_argument(
         "--reasoning-model-group", default=None,
         help="Gateway model group for plan/verify calls. Omit (the default) to discover this agent's own "
         f"group from the platform at startup (`add-agent-self-discovery`), falling back to {REASONING_MODEL_GROUP!r} "
         "if discovery fails. Pass this to override discovery entirely for this task (e.g. to use a different "
-        "agent's group). Ignored when --model is set.",
+        "agent's group).",
     )
     p.add_argument(
         "--generation-model-group", default=None,
         help="Gateway model group for the solve call. Omit (the default) to discover this agent's own group, "
-        f"falling back to {GENERATION_MODEL_GROUP!r} if discovery fails (see --reasoning-model-group). Ignored "
-        "when --model is set.",
+        f"falling back to {GENERATION_MODEL_GROUP!r} if discovery fails (see --reasoning-model-group).",
     )
     p.add_argument(
         "--classification-model-group", default=None,
         help="Gateway model group for the classify call (add-classification-task-routing). Omit (the default) "
         "to discover this agent's own group, falling back to "
-        f"{CLASSIFICATION_MODEL_GROUP!r} if discovery fails (see --reasoning-model-group). Ignored when --model "
-        "is set.",
+        f"{CLASSIFICATION_MODEL_GROUP!r} if discovery fails (see --reasoning-model-group).",
     )
     p.add_argument(
         "--reasoning-fallback-group", default=None,
         help="Gateway model group to fall back to (add-declared-model-fallback) if the plan/verify calls' "
         "primary group is unreachable - passed as that request's own 'fallbacks' field, the only mechanism "
-        "verified to work (see gateway/README.md). Unset by default (no fallback). Ignored when --model is set.",
+        "verified to work (see gateway/README.md). Unset by default (no fallback).",
     )
     p.add_argument(
         "--generation-fallback-group", default=None,
         help="Gateway model group to fall back to if the solve call's primary group is unreachable (see "
-        "--reasoning-fallback-group). Unset by default. Ignored when --model is set.",
+        "--reasoning-fallback-group). Unset by default.",
     )
     p.add_argument(
         "--classification-fallback-group", default=None,
         help="Gateway model group to fall back to if the classify call's primary group is unreachable (see "
-        "--reasoning-fallback-group). Unset by default. Ignored when --model is set.",
+        "--reasoning-fallback-group). Unset by default.",
     )
     p.add_argument("--platform-url", required=True)
-    p.add_argument("--token", required=True)
+    p.add_argument("--token", default=os.environ.get("EVAL_AGENT_TOKEN"),
+                   help="This agent's ingest token (default: $EVAL_AGENT_TOKEN)")
     # add-otel-tracing: unset (the default, or EVAL_OTEL_ENDPOINT also unset) is a graceful no-op -
     # this agent's turns are still fully evaluated, just with no span tree to view. Point it at the
     # observability stack's Collector (e.g. http://localhost:4317) to see all four calls under one
@@ -503,8 +516,7 @@ def _discover_agent_name(platform_url: str, token: str) -> str | None:
     """This agent's own registered name (add-otel-tracing: used for `gen_ai.agent.name` on each turn's
     root span) - a separate, best-effort `whoami()` call (never blocks startup on failure), kept apart
     from `_resolve_model_groups()`'s own discovery call above so that function's tested return shape
-    (exactly the three group names) stays unchanged. Not called at all in `--model` mode - that mode's
-    whole point is zero platform discovery calls (see `main()`), which this must respect too."""
+    (exactly the three group names) stays unchanged."""
     try:
         return whoami(platform_url, token).get("name")
     except httpx.HTTPError:
@@ -539,22 +551,17 @@ def compose_system_prompt(base_prompt: str | None, skill_instructions: list[str]
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not args.token:
+        parser.error("an ingest token (--token or $EVAL_AGENT_TOKEN) is required")
     skill_instructions = [_fetch_skill(args.platform_url, args.token, name) for name in args.skills]
     system_prompt = compose_system_prompt(args.system_prompt, skill_instructions)
-    if args.model:
-        # No gateway call of any kind happens in this mode (solve_one's `model or ...` always picks `model`
-        # for all four calls) - discovery would be a pointless network round-trip, so it's skipped entirely.
-        reasoning_group, generation_group, classification_group = (
-            REASONING_MODEL_GROUP, GENERATION_MODEL_GROUP, CLASSIFICATION_MODEL_GROUP,
-        )
-        agent_name = None
-    else:
-        reasoning_group, generation_group, classification_group = _resolve_model_groups(
-            args.platform_url, args.token, args.reasoning_model_group, args.generation_model_group,
-            args.classification_model_group,
-        )
-        agent_name = _discover_agent_name(args.platform_url, args.token)
+    reasoning_group, generation_group, classification_group = _resolve_model_groups(
+        args.platform_url, args.token, args.reasoning_model_group, args.generation_model_group,
+        args.classification_model_group,
+    )
+    agent_name = _discover_agent_name(args.platform_url, args.token)
     client = AgentClient(
         args.platform_url,
         args.token,
@@ -568,7 +575,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         if args.suite:
             run_suite(
-                client, args.model, args.gateway_url, args.gateway_key, args.suite,
+                client, None, args.gateway_url, args.gateway_key, args.suite,
                 reasoning_group=reasoning_group, generation_group=generation_group,
                 classification_group=classification_group,
                 reasoning_fallback_group=args.reasoning_fallback_group,
@@ -577,13 +584,13 @@ def main(argv: list[str] | None = None) -> None:
             )
         else:
             run_once(
-                client, args.model, args.gateway_url, args.gateway_key, args.problem,
+                client, None, args.gateway_url, args.gateway_key, args.problem,
                 reasoning_group=reasoning_group, generation_group=generation_group,
                 classification_group=classification_group,
                 reasoning_fallback_group=args.reasoning_fallback_group,
                 generation_fallback_group=args.generation_fallback_group,
                 classification_fallback_group=args.classification_fallback_group,
-                system_prompt=system_prompt,
+                system_prompt=system_prompt, data_classification=args.data_classification, route_id=args.route_id,
             )
     finally:
         client.close()

@@ -44,12 +44,13 @@ class _StubRouter:
         return None
 
 
-def test_demo_setup_produces_an_evaluated_turn_with_no_self_judging(session_factory):
+def test_demo_setup_produces_an_evaluated_turn_with_no_self_judging(session_factory, settings, eval_gateway):
     """Mirrors the documented demo (agents/README.md): register a reference agent declaring one model, configure
     an evaluator that is a *different* model, run the agent (here: the exact events chatbot.py's `answer()` sends,
     per test_reference_agents.py), then let the evaluation worker score it."""
     fake = FakeOllama([make_tag("author:1"), make_tag("judge:1")], _responder)
-    worker = EvaluationWorker(session_factory, _StubRouter(fake), ModelDiscovery(fake))
+    worker = EvaluationWorker(session_factory, _StubRouter(fake), ModelDiscovery(fake),
+                              **eval_gateway.worker_kwargs(settings))
 
     with session_factory() as session:
         agent, _token = repo.create_agent(

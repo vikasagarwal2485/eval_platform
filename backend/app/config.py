@@ -50,6 +50,11 @@ class Settings:
     # (design.md Open Questions - an environment setting; each agent also has its own per-agent cap from its spec).
     # Hand-off children run inside their parent's slot and are not counted against it.
     harness_max_concurrency: int = 8
+    # add-shared-control-plane (design.md D1, D3): the shared secret the gateway's control guard presents to
+    # `/api/control/v1/decide` and `/usage` (unset = those endpoints refuse every call), and what happens to a call
+    # made with a gateway key that identifies no agent: `deny` (the default) or `monitor` (allowed and recorded).
+    control_token: str | None = None
+    control_unmanaged_keys: str = "deny"
 
     @property
     def db_url(self) -> str:
@@ -82,4 +87,6 @@ def load_settings(env: dict | None = None) -> Settings:
         playground_secret_key=env.get("EVAL_SECRET_KEY", defaults.playground_secret_key) or None,
         platform_self_url=env.get("EVAL_PLATFORM_SELF_URL", defaults.platform_self_url),
         harness_max_concurrency=int(env.get("EVAL_HARNESS_MAX_CONCURRENCY", defaults.harness_max_concurrency)),
+        control_token=env.get("EVAL_CONTROL_TOKEN", defaults.control_token) or None,
+        control_unmanaged_keys=env.get("EVAL_CONTROL_UNMANAGED_KEYS", defaults.control_unmanaged_keys),
     )

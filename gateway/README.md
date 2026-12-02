@@ -185,8 +185,12 @@ own model groups, minted with the master key:
 ```bash
 curl -s http://localhost:4000/key/generate \
   -H "Authorization: Bearer $LITELLM_MASTER_KEY" -H "Content-Type: application/json" \
-  -d '{"models": ["reasoning-agent__reasoning", "reasoning-agent__generation"], "key_alias": "reasoning-agent"}'
+  -d '{"models": ["reasoning-agent__reasoning", "reasoning-agent__generation"], "key_alias": "reasoning-agent",
+       "metadata": {"agent_id": 3, "agent_slug": "reasoning-agent", "runtime": "external"}}'
 ```
+**The `metadata` is required** (add-shared-control-plane): the control guard identifies the agent from it, and
+refuses a key that names no agent (`unmanaged_key`). Use the agent's id from the platform. Keys the platform mints
+carry it already; `POST /api/control/v1/admin/key-metadata` on the backend adds it to every existing key.
 The response's `"key"` field is the agent's credential; it never appears in any gateway log (grep
 your own deployment's logs to confirm, as this repo's own verification did - see tasks.md 4.1).
 A key scoped to one agent's groups is rejected if presented against a group it wasn't minted for.
@@ -249,6 +253,64 @@ A virtual key scoped only to an agent's primary groups will be rejected if the a
 ever names a fallback group that key wasn't minted for - remember to add the fallback group name to
 the key's `"models"` allow-list (see "Virtual keys" above) alongside the primary when one is
 configured.
+
+## Control guard (add-shared-control-plane)
+
+`control_guard.py` is a LiteLLM callback (`config.yaml`: `litellm_settings.callbacks:
+control_guard.proxy_handler_instance`). Before every request made with an **external** agent's virtual key, it
+asks the platform for a control-plane decision (`POST $EVAL_CONTROL_URL/api/control/v1/decide`) and applies it:
+
+| Decision | What the gateway does |
+|---|---|
+| `allow` | routes the request unchanged |
+| `substitute` | routes it to the agent's policy fallback group (`<agent>__<key>__policy`), dropping any request-named `fallbacks` |
+| `redact` | routes it with the redacted messages |
+| `deny` | rejects it with HTTP 403 and `{code, message, decision_id, classification}`; no provider receives it |
+
+After the call, the success and failure hooks report the tokens and cost (`/api/control/v1/usage`) for the turn's
+budget. Keys whose metadata says `runtime: hosted` (the hosted runtime's, decided in-process) or `runtime: control`
+(catalog routing on a router's behalf) are not checked twice.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `EVAL_CONTROL_URL` | `http://127.0.0.1:8000` | The platform backend |
+| `EVAL_CONTROL_TOKEN` | - (required) | Shared secret; the backend's `EVAL_CONTROL_TOKEN` must match |
+| `EVAL_CONTROL_TIMEOUT_S` | `2` | Wait for a decision before failing |
+| `EVAL_CONTROL_FAIL_MODE` | `closed` | `closed`: an enforced agent's call is refused with 503 `control_plane_unavailable` when no decision arrives (a monitored agent's goes through); `open` lets every call through - local development only |
+
+An agent sends these headers so the platform can classify and budget its calls (the SDK's governed client and the
+reference agents do it for you): `x-eval-turn-id`, `x-eval-session-id`, `x-eval-data-classification` (can only raise
+the agent's level) and `x-eval-route-id`.
+
+The response carries the decision back to the agent, so its own trace can show it (the SDK records these on the
+call's span): `x-eval-decision`, `x-eval-decision-id`, `x-eval-control-mode`, `x-eval-would-decision` (monitor
+mode), `x-eval-data-classification`, `x-eval-data-classification-reasons` (e.g. `agent,policy:pii-confidential`),
+`x-eval-data-classification-caller`, `x-eval-data-classification-caller-ignored`,
+`x-eval-data-classification-pii-types` (for example `email,person`: type names only, never values) and
+`x-eval-substituted-from`.
+
+**Added latency.** Measured by `scripts/measure_guard_latency.py`; see the figure recorded under *Latency* below.
+
+**The platform evaluator.** Live evaluation judges through this gateway with the platform-held `platform-evaluator`
+key (metadata `runtime: evaluation`), scoped to the `eval__*` groups the backend creates for each evaluator model.
+The guard does not decide its calls again, because the backend only chose evaluators the turn's classification
+allows. The key is rotated with the backend's `POST /api/control/v1/admin/rotate-evaluator-key`.
+
+### Latency
+
+(Recorded by add-shared-control-plane task 3.3.)
+
+### Deployment
+
+The guard governs every call that reaches the gateway. To make the gateway the *only* way to a model:
+
+- keep provider credentials only in the gateway's environment, never on agent hosts;
+- bind Ollama and the custom classifier to an interface only the gateway and the platform reach (or firewall
+  them), and block agent hosts' egress to cloud model endpoints;
+- give agent hosts the gateway URL and their own virtual key, nothing else.
+
+Where the network is not locked down, the platform still notices: a turn that reports model calls the control plane
+never decided is marked `ungoverned`, and so is its agent on the Agents list.
 
 ## What's still out of scope
 

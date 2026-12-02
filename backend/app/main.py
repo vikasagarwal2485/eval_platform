@@ -13,6 +13,7 @@ import app.models  # noqa: F401  (register tables)
 from app import repo
 from app.api import (
     agents,
+    control,
     export,
     harness,
     harness_catalog,
@@ -51,6 +52,7 @@ def create_app(
     tempo_transport=None,
     harness_gateway_transport=None,
     harness_classifier_transport=None,
+    eval_gateway_transport=None,
 ) -> FastAPI:
     settings = settings or load_settings()
     setup_tracing(settings)  # add-otel-tracing: a graceful no-op when settings.otel_endpoint is unset
@@ -58,6 +60,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.harness.bind_loop(asyncio.get_running_loop())
+        # add-pii-entity-detection (design.md D5): the name/address model is loaded before serving, so no request's
+        # classification waits for it (loaded once per process; unavailable is reported, never fatal)
+        from app.harness.policies import entities
+
+        await asyncio.to_thread(entities.warm)
         await app.state.runner.start()
         await app.state.eval_worker.start()
         yield
@@ -102,6 +109,10 @@ def create_app(
         app.state.discovery,
         is_measuring=app.state.runner.is_measuring,
         on_event=_publish_eval_event,
+        # route-live-evaluation-through-gateway: judge calls go through the gateway only (a test seam, like the
+        # hosted runtime's `harness_gateway_transport`)
+        settings=settings,
+        gateway_transport=eval_gateway_transport,
     )
 
     # add-config-first-agent-harness: the hosted runtime (design.md D1) - in-process, behind `invoke()`. The two
@@ -141,6 +152,7 @@ def create_app(
     app.include_router(harness_tiering.router)
     app.include_router(harness_catalog.router)
     app.include_router(traces.router)
+    control.install(app)  # add-shared-control-plane
     _mount_frontend(app, settings)
     return app
 

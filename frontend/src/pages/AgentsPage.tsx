@@ -2,9 +2,18 @@ import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ApiError } from '../api/client';
 import { useAgents, useAgentsPage, useCreateAgent, useModels } from '../api/hooks';
-import type { Agent, AgentKind, DeclaredModels, GatewaySyncResult, ModelInfo } from '../api/types';
+import type {
+  Agent,
+  AgentGovernance,
+  AgentKind,
+  DeclaredModels,
+  GatewaySyncResult,
+  ModelInfo,
+} from '../api/types';
 import DeclaredModelPicker from '../components/agents/DeclaredModelPicker';
 import HostedAgentForm from '../components/harness/HostedAgentForm';
+import GovernanceBadge from '../components/agents/GovernanceBadge';
+import GovernanceFields, { DEFAULT_GOVERNANCE } from '../components/agents/GovernanceFields';
 import RuntimeBadge from '../components/harness/RuntimeBadge';
 import Pagination, { usePagination } from '../components/Pagination';
 import { Banner, Empty, ErrorBox, Spinner } from '../components/ui';
@@ -29,6 +38,7 @@ function AgentCard({ agent }: { agent: Agent }) {
         <span className="badge">{agent.kind}</span>
         <RuntimeBadge agent={agent} />
         <LivenessBadge agent={agent} />
+        <GovernanceBadge status={agent.governance_status} />
         {agent.playground_eligible && <span className="badge info">playground</span>}
       </div>
       <div className="small muted">
@@ -209,6 +219,7 @@ function CreateAgentForm() {
   const [token, setToken] = useState<string | null>(null);
   const [gatewaySync, setGatewaySync] = useState<GatewaySyncResult | undefined>(undefined);
   const [pendingAcks, setPendingAcks] = useState<string[]>([]);
+  const [governance, setGovernance] = useState<AgentGovernance>(DEFAULT_GOVERNANCE);
   const create = useCreateAgent();
   const { data: models, isLoading: modelsLoading } = useModels();
   const { data: allAgents } = useAgents();
@@ -230,6 +241,7 @@ function CreateAgentForm() {
         // Point 1: mandatory for a router-kind registration - a router with none configured could
         // never hand anything off. Meaningless (and left empty) for any other kind.
         handoff_agent_names: kind === 'router' ? handoffAgentNames : [],
+        ...governance, // add-shared-control-plane
       },
       {
         onSuccess: (a) => {
@@ -258,6 +270,7 @@ function CreateAgentForm() {
             setKind('chatbot');
             setDeclaredModels(EMPTY_DECLARED_MODEL_ROWS);
             setHandoffAgentNames([]);
+            setGovernance(DEFAULT_GOVERNANCE);
           }}
         >
           Done
@@ -353,6 +366,11 @@ function CreateAgentForm() {
         models={models}
         loading={modelsLoading}
         acknowledgedProviders={pendingAcks}
+      />
+      <GovernanceFields
+        value={governance}
+        onChange={setGovernance}
+        declaredKeys={declaredModels.map((r) => r.key)}
       />
       <div className="row">
         <button

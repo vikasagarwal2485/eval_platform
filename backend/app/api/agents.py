@@ -13,11 +13,13 @@ from sqlalchemy.orm import Session
 
 from app import repo
 from app.api.deps import get_actor, get_session
+from app.control import governance as control_governance
+from app.control.keys import ensure_control_key, needs_control_key
 from app.core import agent_catalog
 from app.core.agent_export import export_rows, to_csv
 from app.core.agent_summary import build_agent_summary, list_needs_attention
 from app.core.events import agent_channel
-from app.core.gateway_sync import mint_virtual_key, sync_agent_model_groups
+from app.core.gateway_sync import effective_declared_models, mint_virtual_key, sync_agent_model_groups
 from app.core.playground_spawn import AgentBusy, SpawnError, spawn_agent
 from app.core.secrets import encrypt
 from app.harness import audit as harness_audit
@@ -88,7 +90,20 @@ def _agent_out(agent: Agent) -> dict:
         # the platform from its active spec revision).
         "runtime": agent.runtime or "external",
         "active_revision_id": agent.active_revision_id,
+        # add-shared-control-plane: an external agent's governance settings (None for a hosted agent), and its
+        # governance status over the last 7 days (design.md D7)
+        "governance": control_governance.out(agent),
+        "governance_status": _governance_status(agent),
     }
+
+
+def _governance_status(agent: Agent) -> dict | None:
+    from sqlalchemy.orm import object_session
+
+    from app.control.reconcile import agent_status
+
+    session = object_session(agent)
+    return agent_status(session, agent) if session is not None and agent.id is not None else None
 
 
 def _span_out(s: AgentSpan) -> dict:
@@ -138,6 +153,8 @@ def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dic
         "session_id": turn.session.external_id if turn.session else None,
         "seq": turn.seq,
         "status": turn.status,
+        "governance": turn.governance,  # add-shared-control-plane D7
+        "governance_detail": turn.governance_detail,
         "input": turn.input,
         "output": turn.output,
         "thinking": turn.thinking,
@@ -184,7 +201,18 @@ def _parse_dt(value: str | None) -> datetime | None:
 
 # ------------------------------------------------------------------ registry (spec agent-registry)
 @router.post("", status_code=201)
-def create_agent(body: AgentCreate, request: Request, session: Session = Depends(get_session)):
+def create_agent(body: AgentCreate, request: Request, actor: str = Depends(get_actor),
+                 session: Session = Depends(get_session)):
+    governance = {f: getattr(body, f) for f in control_governance.FIELDS}
+    try:
+        # validated before anything is written, so a refusal leaves no half-registered agent behind
+        control_governance.validate(session, governance, declared_models=body.declared_models)
+        repo.check_provider_acks(session, control_governance.fallback_refs(governance),
+                                 repo.merge_acks({}, body.provider_acks))
+    except control_governance.GovernanceInvalid as exc:
+        return _err(422, exc.code, str(exc))
+    except repo.AckRequired as exc:
+        return _err(422, "ack_required", str(exc), provider=exc.provider)
     try:
         agent, token = repo.create_agent(
             session,
@@ -202,11 +230,14 @@ def create_agent(body: AgentCreate, request: Request, session: Session = Depends
         return _err(422, "ack_required", str(exc), provider=exc.provider)
     except ValueError as exc:
         return _err(422, "invalid_settings", str(exc))
+    control_governance.apply(session, agent, governance, actor=actor, created=True)
     out = _agent_out(agent)
     out["token"] = token  # shown once
     # Keeps the gateway's per-agent model groups matching the registry (add-gateway-model-sync) - never raises,
     # never blocks the agent from being created even when the gateway is unreachable or unconfigured.
     out["gateway_sync"] = sync_agent_model_groups(session, agent, request.app.state.settings)
+    if needs_control_key(agent):  # add-shared-control-plane D8: catalog routing on the router's behalf
+        out["control_key_mint"] = ensure_control_key(session, agent, request.app.state.settings)
     return out
 
 
@@ -239,8 +270,23 @@ def get_agent(agent_id: int, session: Session = Depends(get_session)):
 
 
 @router.patch("/{agent_id}")
-def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, session: Session = Depends(get_session)):
+def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, actor: str = Depends(get_actor),
+                 session: Session = Depends(get_session)):
     current = repo.get_agent(session, agent_id)
+    governance = {f: getattr(body, f) for f in control_governance.FIELDS if getattr(body, f) is not None}
+    if governance and (current.runtime or "external") == "hosted":
+        return _err(422, "managed_by_spec", f"{', '.join(governance)} of a hosted agent come from its active spec "
+                    "revision (governance and models); create, stage and promote a new revision instead")
+    if governance:
+        declared_for_check = body.declared_models if body.declared_models is not None else current.declared_models
+        try:
+            control_governance.validate(session, governance, declared_models=declared_for_check)
+            repo.check_provider_acks(session, control_governance.fallback_refs(governance),
+                                     repo.merge_acks(current.provider_acks or {}, body.provider_acks))
+        except control_governance.GovernanceInvalid as exc:
+            return _err(422, exc.code, str(exc))
+        except repo.AckRequired as exc:
+            return _err(422, "ack_required", str(exc), provider=exc.provider)
     if (current.runtime or "external") == "hosted":
         # add-config-first-agent-harness (design.md D5): a hosted agent's declared models, hand-off targets and kind
         # come from its active spec revision; they change only by promoting or rolling back a revision.
@@ -262,16 +308,18 @@ def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, ses
                 f"{', '.join(managed)} of a hosted agent come from its active spec revision; create, stage and "
                 "promote a new revision instead",
             )
-    previous_declared_models = dict(current.declared_models or {})
+    previous_declared_models = effective_declared_models(current)  # incl. external policy fallbacks
     try:
         agent = repo.update_agent_settings(session, agent_id, body)
     except repo.AckRequired as exc:
         return _err(422, "ack_required", str(exc), provider=exc.provider)
     except ValueError as exc:
         return _err(422, "invalid_settings", str(exc))
+    if governance:
+        control_governance.apply(session, agent, governance, actor=actor)
     out = _agent_out(agent)
-    if body.declared_models is not None:
-        # Only re-sync when this update actually touched declared_models - every other settings field (sample
+    if body.declared_models is not None or "policy_fallbacks" in governance:
+        # Only re-sync when this update actually touched declared_models (or the policy fallbacks) - every other settings field (sample
         # rate, rubric, ...) has nothing for the gateway to know about.
         settings = request.app.state.settings
         out["gateway_sync"] = sync_agent_model_groups(
@@ -288,6 +336,8 @@ def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, ses
                     session, agent_id, gateway_key_enc=encrypt(mint_result.key, secret_key=settings.playground_secret_key)
                 )
             out["gateway_key_mint"] = mint_result.as_dict()
+        if needs_control_key(agent):  # its groups changed, so the control key's scope must follow
+            out["control_key_mint"] = ensure_control_key(session, agent, settings)
     return out
 
 

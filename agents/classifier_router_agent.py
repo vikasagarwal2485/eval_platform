@@ -53,6 +53,20 @@ routing decision that *does* want that kind without the matching flag ends the t
 This orchestrator's own turn records the hand-off and its result as a `tool` span, never the sub-agent's own
 LLM spans.
 
+**add-shared-control-plane.** By default (`--routing catalog`) the router does not classify or route by itself: it
+asks the platform for a route from the **shared task catalog** (`client.route()`, `POST /api/control/v1/route`) -
+the same catalog, guards, intents and kind binding hosted catalog routers use - and the platform makes the
+classification and routing calls on its behalf, under the control plane. The decision names the hand-off kind and
+the request's data classification, which the router passes to the child together with the route id, so the child is
+classified at least as strictly. `--routing rules` keeps the original classify -> route -> `routes.yaml` path for
+the parity suite; it resolves the mapping through the platform's registered `routing-rules` connector
+(`client.tool(...)`) rather than a locally started MCP server, and its routing call carries the control headers.
+Hand-off targets receive their credentials through the environment (`EVAL_AGENT_TOKEN`, `EVAL_GATEWAY_KEY`), never
+as command-line arguments; the router's own and its targets' credentials can come from the environment too
+(`EVAL_AGENT_TOKEN`, `EVAL_GATEWAY_KEY`, `EVAL_REASONING_AGENT_TOKEN`, `EVAL_REASONING_AGENT_GATEWAY_KEY`,
+`EVAL_CHATBOT_AGENT_TOKEN`, `EVAL_CHATBOT_AGENT_GATEWAY_KEY`). The chatbot target now answers through the gateway, so
+it needs its own gateway key (`--chatbot-agent-gateway-key`).
+
 Usage:
     # the normal case - routing group and classifier address are discovered from this agent's own registration:
     python -m classifier_router_agent --platform-url http://localhost:8000 --token <ingest-token> \
@@ -74,7 +88,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import asyncio
+import contextvars
 import json
 import os
 import re
@@ -88,11 +102,9 @@ import openai
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from eval_agent_sdk import AgentClient, whoami  # noqa: E402
+from eval_agent_sdk import AgentClient, control_headers, whoami  # noqa: E402
 
 AGENTS_DIR = Path(__file__).resolve().parent
 
@@ -143,31 +155,22 @@ def classify(classifier_url: str, problem: str, *, timeout: float = 30.0) -> dic
     return resp.json()["results"]
 
 
-# ------------------------------------------------------------------ resolve_route (MCP tool call)
-def _mcp_server_params() -> StdioServerParameters:
-    """The routing-mapping MCP server, spawned as a subprocess over stdio (design.md Decision 6) - this
-    agent is the MCP client and owns that subprocess's lifecycle for exactly as long as resolving one turn's
-    routing decision takes. The server lives in the repository's `harness/connectors/routing_mcp`, so it is run
-    from the repository root."""
-    return StdioServerParameters(
-        command=sys.executable, args=["-m", "harness.connectors.routing_mcp.server"], cwd=str(AGENTS_DIR.parent)
-    )
-
-
-async def _call_resolve_route(classification: dict) -> dict:
-    async with stdio_client(_mcp_server_params()) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            result = await session.call_tool(RESOLVE_ROUTE_TOOL, {"classification": classification})
-            text = "".join(c.text for c in result.content if hasattr(c, "text"))
-            return json.loads(text)
+# ------------------------------------------------------------------ resolve_route (the platform's connector)
+ROUTING_CONNECTOR = "routing-rules"
+# The turn's AgentClient, so `call_resolve_route(classification)` keeps its one-argument shape (tests replace it).
+_CLIENT: contextvars.ContextVar[AgentClient | None] = contextvars.ContextVar("router_client", default=None)
 
 
 def call_resolve_route(classification: dict) -> dict:
-    return asyncio.run(_call_resolve_route(classification))
+    """`--routing rules`: resolves a classification through the platform's registered `routing-rules` connector
+    (add-shared-control-plane D10) - the same `routes.yaml` server, called and recorded by the control plane, never
+    a tool server this process starts itself."""
+    client = _CLIENT.get()
+    if client is None:
+        raise RuntimeError("no AgentClient for this turn: resolve_route goes through the platform's connector")
+    return json.loads(client.tool(ROUTING_CONNECTOR, RESOLVE_ROUTE_TOOL, {"classification": classification}))
 
 
-# ------------------------------------------------------------------ routing decision (one LLM call, one tool call)
 def _concrete_model(resp, requested_model: str) -> str:
     """The real deployment that answered a gateway-routed call, not the group alias - mirrors
     reasoning_agent.py's `_concrete_model`, but reads `ChatOpenAI`'s own `x-litellm-model-name` response
@@ -185,9 +188,11 @@ def _usage(resp) -> dict:
 
 
 def make_routing_llm(
-    gateway_url: str, gateway_key: str, model: str, *, fallback_group: str | None = None, timeout: float = 60.0
+    gateway_url: str, gateway_key: str, model: str, *, fallback_group: str | None = None, timeout: float = 60.0,
+    headers: dict[str, str] | None = None,
 ) -> ChatOpenAI:
-    """A `ChatOpenAI` pointed at the shared gateway - no `openai/` prefix needed (design.md Decision 3)."""
+    """A `ChatOpenAI` pointed at the shared gateway - no `openai/` prefix needed (design.md Decision 3). `headers`
+    are the control plane's turn / classification headers (add-shared-control-plane)."""
     kwargs: dict[str, Any] = {
         "model": model,
         "base_url": gateway_url,
@@ -195,6 +200,8 @@ def make_routing_llm(
         "timeout": timeout,
         "include_response_headers": True,
     }
+    if headers:
+        kwargs["default_headers"] = dict(headers)
     if fallback_group:
         # The gateway's `fallbacks` field is litellm-proxy-specific, not standard OpenAI chat-completions -
         # `extra_body` passes it through verbatim (design.md Decision 4, verified live against the gateway).
@@ -381,6 +388,24 @@ def _add_usage(total: dict, usage: dict) -> None:
 
 
 # ------------------------------------------------------------------ handoff (reasoning branch)
+def _handoff_flags(data_classification: str | None, route_id) -> list[str]:
+    flags: list[str] = []
+    if data_classification:
+        flags += ["--data-classification", data_classification]
+    if route_id is not None:
+        flags += ["--route-id", str(route_id)]
+    return flags
+
+
+def _child_env(token: str, gateway_key: str | None) -> dict[str, str]:
+    """A hand-off child's credentials, through its environment - never on its command line (add-shared-control-
+    plane, spec `reference-agents`)."""
+    env = {**os.environ, "EVAL_AGENT_TOKEN": token}
+    if gateway_key:
+        env["EVAL_GATEWAY_KEY"] = gateway_key
+    return env
+
+
 def spawn_reasoning_agent(
     problem: str,
     *,
@@ -389,54 +414,24 @@ def spawn_reasoning_agent(
     gateway_url: str,
     reasoning_agent_gateway_key: str,
     otel_endpoint: str | None = None,
+    data_classification: str | None = None,
+    route_id=None,
     timeout: float = 600.0,
 ) -> str:
-    """Spawns `reasoning_agent.py` as its own subprocess (design.md Decision 8), with its own
-    platform/gateway credentials - it registers its own, separate turn under its own agent identity, fully
-    gateway-routed exactly as already proven; this orchestrator's own turn never attributes its spans or
-    trace (add-otel-tracing: a separate process means a genuinely separate `AgentClient`/trace too, not
-    merely a separate platform turn - there is no shared trace context to pass across a subprocess
-    boundary, nor any need to). Its `--problem` mode prints exactly the final answer to stdout and nothing
-    else on success (its own `run_once()`), so the whole captured, stripped stdout is that answer."""
-    cmd = [
-        sys.executable,
-        "-m",
-        "reasoning_agent",
-        "--platform-url",
-        platform_url,
-        "--token",
-        reasoning_agent_token,
-        "--gateway-url",
-        gateway_url,
-        "--gateway-key",
-        reasoning_agent_gateway_key,
-        "--problem",
-        problem,
-    ]
+    """Spawns `reasoning_agent.py` as its own subprocess (design.md Decision 8), with its own platform/gateway
+    credentials (through its environment) - it registers its own, separate turn under its own agent identity. Its
+    `--problem` mode prints exactly the final answer to stdout, so the whole captured, stripped stdout is that
+    answer. The router's data classification and route id go with it, so its calls are classified at least as
+    strictly."""
+    cmd = [sys.executable, "-m", "reasoning_agent", "--platform-url", platform_url, "--gateway-url", gateway_url,
+           "--problem", problem, *_handoff_flags(data_classification, route_id)]
     if otel_endpoint:
         cmd += ["--otel-endpoint", otel_endpoint]
-    result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout,
+                            env=_child_env(reasoning_agent_token, reasoning_agent_gateway_key))
     if result.returncode != 0:
         raise RuntimeError(f"reasoning_agent exited with {result.returncode}: {result.stderr.strip()}")
     return result.stdout.strip()
-
-
-# ------------------------------------------------------------------ handoff (chatbot branch, add-chatbot-handoff)
-def _discover_chatbot_model(platform_url: str, token: str) -> str | None:
-    """The chatbot hand-off target's own declared model, discovered on its behalf via `whoami()` using
-    *its* token (not this router's own) - `chatbot.py` itself has no self-discovery of its own model
-    (unlike `reasoning_agent.py`'s group-name discovery), so this agent discovers it instead, the same
-    best-effort way `_discover_agent_name()` discovers the target's name. Falls back to `None` (letting
-    `chatbot.py`'s own hardcoded `--model` default apply) when discovery fails or the target declares no
-    `default` model - never blocks the handoff."""
-    try:
-        declared = whoami(platform_url, token).get("declared_models") or {}
-    except httpx.HTTPError:
-        return None
-    entry = declared.get("default")
-    if entry is None:
-        return None
-    return entry.get("model") if isinstance(entry, dict) else entry
 
 
 def spawn_chatbot_agent(
@@ -444,36 +439,22 @@ def spawn_chatbot_agent(
     *,
     platform_url: str,
     chatbot_agent_token: str,
-    ollama_url: str = "http://localhost:11434",
-    model: str | None = None,
+    gateway_url: str = "http://localhost:4000",
+    chatbot_agent_gateway_key: str | None = None,
     otel_endpoint: str | None = None,
+    data_classification: str | None = None,
+    route_id=None,
     timeout: float = 600.0,
 ) -> str:
-    """Spawns `agents/chatbot.py` as its own subprocess, mirroring `spawn_reasoning_agent()`'s design
-    (design.md D8) - its own platform credentials, registering its own, separate turn under its own
-    agent identity. Unlike the reasoning branch, `chatbot.py` never talks to the gateway (it has no
-    `--gateway-key` flag at all), so this is spawned with a plain Ollama URL rather than gateway
-    credentials. `model` is the hand-off target's own discovered declared model
-    (`_discover_chatbot_model()`); when `None`, `chatbot.py`'s own hardcoded default applies instead, so
-    this still starts rather than failing on a discovery miss."""
-    cmd = [
-        sys.executable,
-        "-m",
-        "chatbot",
-        "--platform-url",
-        platform_url,
-        "--token",
-        chatbot_agent_token,
-        "--ollama-url",
-        ollama_url,
-        "--task",
-        problem,
-    ]
-    if model:
-        cmd += ["--model", model]
+    """Spawns `agents/chatbot.py` as its own subprocess, like `spawn_reasoning_agent()`: its own credentials
+    through its environment, its own turn. The chatbot answers through the gateway on its own declared model
+    (add-shared-control-plane), so it needs its own gateway key."""
+    cmd = [sys.executable, "-m", "chatbot", "--platform-url", platform_url, "--gateway-url", gateway_url,
+           "--task", problem, *_handoff_flags(data_classification, route_id)]
     if otel_endpoint:
         cmd += ["--otel-endpoint", otel_endpoint]
-    result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout,
+                            env=_child_env(chatbot_agent_token, chatbot_agent_gateway_key))
     if result.returncode != 0:
         raise RuntimeError(f"chatbot exited with {result.returncode}: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -490,12 +471,25 @@ class RouterState(TypedDict, total=False):
     gateway_url: str
     reasoning_agent_gateway_key: str | None
     chatbot_agent_token: str | None  # add-chatbot-handoff
-    chatbot_agent_ollama_url: str  # add-chatbot-handoff
+    chatbot_agent_gateway_key: str | None  # add-shared-control-plane: the chatbot answers through the gateway
+    client: Any  # the router's AgentClient (catalog routing)
     handoff_otel_endpoint: str | None  # forwarded as-is to whichever hand-off subprocess is spawned
     classification: dict
     decision: dict
     final_answer: str
     system_prompt: str | None
+
+
+def _catalog_route_node(state: RouterState) -> dict:
+    """add-shared-control-plane (D8): the platform resolves the route from the shared task catalog."""
+    t = state["turn"]
+    decision = state["client"].route(state["problem"], turn=t)
+    t.tool_call(name="route", args={"text": state["problem"]}, result=json.dumps(decision),
+                description="The shared task catalog's route for this problem, decided by the platform")
+    if decision.get("action") == "handoff" and not decision.get("target_kind"):
+        decision["action"] = "no_match"
+    return {"decision": decision, "classification": {"catalog": decision.get("catalog"),
+                                                     "intent": decision.get("intent")}}
 
 
 def _classify_node(state: RouterState) -> dict:
@@ -579,6 +573,9 @@ def _handoff_node(state: RouterState) -> dict:
     # on failure; falls back to the tool's own static label rather than leaving it blank.
     target_agent_name = _discover_agent_name(state["platform_url"], token)
     span_args = {**decision, "target_agent": target_agent_name or decision.get("target_agent")}
+    turn = state["turn"]
+    handoff = {"data_classification": getattr(turn, "data_classification", None),
+               "route_id": getattr(turn, "route_id", None)}
     name = f"handoff_to_{target_kind}_agent"
     description = f"Spawns the reference {target_kind} agent as a subprocess and returns its final answer"
     try:
@@ -590,16 +587,17 @@ def _handoff_node(state: RouterState) -> dict:
                 gateway_url=state["gateway_url"],
                 reasoning_agent_gateway_key=gateway_key,
                 otel_endpoint=state.get("handoff_otel_endpoint"),
+                **handoff,
             )
         else:
-            chatbot_model = _discover_chatbot_model(state["platform_url"], token)
             final = spawn_chatbot_agent(
                 state["problem"],
                 platform_url=state["platform_url"],
                 chatbot_agent_token=token,
-                ollama_url=state.get("chatbot_agent_ollama_url") or "http://localhost:11434",
-                model=chatbot_model,
+                gateway_url=state["gateway_url"],
+                chatbot_agent_gateway_key=state.get("chatbot_agent_gateway_key"),
                 otel_endpoint=state.get("handoff_otel_endpoint"),
+                **handoff,
             )
     except Exception as exc:
         state["turn"].tool_call(name=name, args=span_args, error=str(exc), description=description)
@@ -612,15 +610,21 @@ def _no_match_node(state: RouterState) -> dict:
     raise NoRouteMatched(f"no route matched for classification result: {state['classification']!r}")
 
 
-def build_graph():
+def build_graph(routing: str = "rules"):
+    """`rules`: classify -> route (routes.yaml through the platform's connector); `catalog`: the platform's shared
+    task catalog decides the route (add-shared-control-plane)."""
     g = StateGraph(RouterState)
-    g.add_node("classify", _classify_node)
-    g.add_node("route", _route_node)
+    if routing == "catalog":
+        g.add_node("route", _catalog_route_node)
+        g.set_entry_point("route")
+    else:
+        g.add_node("classify", _classify_node)
+        g.add_node("route", _route_node)
+        g.set_entry_point("classify")
+        g.add_edge("classify", "route")
     g.add_node("short_circuit", _short_circuit_node)
     g.add_node("handoff", _handoff_node)
     g.add_node("no_match", _no_match_node)
-    g.set_entry_point("classify")
-    g.add_edge("classify", "route")
     g.add_conditional_edges(
         "route", _after_route, {"short_circuit": "short_circuit", "handoff": "handoff", "no_match": "no_match"}
     )
@@ -645,32 +649,40 @@ def solve_one(
     reasoning_agent_token: str | None = None,
     reasoning_agent_gateway_key: str | None = None,
     chatbot_agent_token: str | None = None,
-    chatbot_agent_ollama_url: str = "http://localhost:11434",
+    chatbot_agent_gateway_key: str | None = None,
     handoff_otel_endpoint: str | None = None,
     reference: str | None = None,
     system_prompt: str | None = None,
+    routing: str = "rules",
 ) -> str:
-    graph = build_graph()
-    llm = make_routing_llm(gateway_url, gateway_key, routing_group, fallback_group=routing_fallback_group)
-    with client.turn(session_id, input=problem, reference=reference, system_prompt=system_prompt) as t:
-        result = graph.invoke(
-            {
-                "turn": t,
-                "problem": problem,
-                "classifier_url": classifier_url,
-                "llm": llm,
-                "platform_url": platform_url,
-                "reasoning_agent_token": reasoning_agent_token,
-                "gateway_url": gateway_url,
-                "reasoning_agent_gateway_key": reasoning_agent_gateway_key,
-                "chatbot_agent_token": chatbot_agent_token,
-                "chatbot_agent_ollama_url": chatbot_agent_ollama_url,
-                "handoff_otel_endpoint": handoff_otel_endpoint,
-                "system_prompt": system_prompt,
-            }
-        )
-        final = result["final_answer"]
-        t.finish(final)
+    graph = build_graph(routing)
+    token = _CLIENT.set(client)
+    try:
+        with client.turn(session_id, input=problem, reference=reference, system_prompt=system_prompt) as t:
+            llm = None if routing == "catalog" else make_routing_llm(
+                gateway_url, gateway_key, routing_group, fallback_group=routing_fallback_group,
+                headers=control_headers(t))
+            result = graph.invoke(
+                {
+                    "turn": t,
+                    "problem": problem,
+                    "classifier_url": classifier_url,
+                    "llm": llm,
+                    "client": client,
+                    "platform_url": platform_url,
+                    "reasoning_agent_token": reasoning_agent_token,
+                    "gateway_url": gateway_url,
+                    "reasoning_agent_gateway_key": reasoning_agent_gateway_key,
+                    "chatbot_agent_token": chatbot_agent_token,
+                    "chatbot_agent_gateway_key": chatbot_agent_gateway_key,
+                    "handoff_otel_endpoint": handoff_otel_endpoint,
+                    "system_prompt": system_prompt,
+                }
+            )
+            final = result["final_answer"]
+            t.finish(final)
+    finally:
+        _CLIENT.reset(token)
     return final
 
 
@@ -708,10 +720,17 @@ def _resolve_routing_group_and_classifier_url(
 # ------------------------------------------------------------------ CLI
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Reference classifier-routed multi-agent orchestrator")
+    env = os.environ.get
     p.add_argument("--platform-url", required=True)
-    p.add_argument("--token", required=True)
-    p.add_argument("--gateway-url", default="http://localhost:4000")
-    p.add_argument("--gateway-key", required=True, help="This agent's own gateway virtual key.")
+    p.add_argument("--token", default=env("EVAL_AGENT_TOKEN"), help="This agent's ingest token "
+                   "(default: $EVAL_AGENT_TOKEN)")
+    p.add_argument("--gateway-url", default=env("EVAL_GATEWAY_URL", "http://localhost:4000"))
+    p.add_argument("--gateway-key", default=env("EVAL_GATEWAY_KEY"),
+                   help="This agent's own gateway virtual key (default: $EVAL_GATEWAY_KEY). Needed only with "
+                   "--routing rules: with the catalog, the platform makes the routing calls.")
+    p.add_argument("--routing", choices=["catalog", "rules"], default="catalog",
+                   help="catalog (the default): the platform's shared task catalog decides the route. rules: the "
+                   "original classify -> routing call -> routes.yaml path (through the routing-rules connector).")
     p.add_argument(
         "--routing-model-group",
         default=None,
@@ -734,29 +753,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--reasoning-agent-token",
-        default=None,
+        default=env("EVAL_REASONING_AGENT_TOKEN"),
         help="The reasoning hand-off target's own ingest token. Required only if a routing decision can "
         "actually resolve to target_kind 'reasoning' (the default when a routing rule omits target_kind) - "
         "omitting it ends such a turn in a visible error rather than silently failing the handoff.",
     )
     p.add_argument(
         "--reasoning-agent-gateway-key",
-        default=None,
+        default=env("EVAL_REASONING_AGENT_GATEWAY_KEY"),
         help="The reasoning hand-off target's own gateway virtual key. See --reasoning-agent-token.",
     )
     p.add_argument(
         "--chatbot-agent-token",
-        default=None,
+        default=env("EVAL_CHATBOT_AGENT_TOKEN"),
         help="The chatbot hand-off target's own ingest token (add-chatbot-handoff). Required only if a "
         "routing decision can resolve to target_kind 'chatbot' - omitting it ends such a turn in a "
-        "visible error rather than silently failing the handoff. chatbot.py never talks to the gateway, "
-        "so it has no corresponding gateway-key flag.",
+        "visible error rather than silently failing the handoff.",
     )
     p.add_argument(
-        "--chatbot-agent-ollama-url",
-        default="http://localhost:11434",
-        help="Ollama base URL the chatbot hand-off target is spawned against (add-chatbot-handoff). "
-        "Matches chatbot.py's own --ollama-url default.",
+        "--chatbot-agent-gateway-key",
+        default=env("EVAL_CHATBOT_AGENT_GATEWAY_KEY"),
+        help="The chatbot hand-off target's own gateway virtual key: it answers through the gateway "
+        "(add-shared-control-plane).",
     )
     # add-otel-tracing: unset (the default, or EVAL_OTEL_ENDPOINT also unset) is a graceful no-op.
     # Also forwarded to the spawned reasoning-agent subprocess on a handoff, so both agents' spans
@@ -809,9 +827,10 @@ def run_once(
     reasoning_agent_token: str | None = None,
     reasoning_agent_gateway_key: str | None = None,
     chatbot_agent_token: str | None = None,
-    chatbot_agent_ollama_url: str = "http://localhost:11434",
+    chatbot_agent_gateway_key: str | None = None,
     handoff_otel_endpoint: str | None = None,
     system_prompt: str | None = None,
+    routing: str = "catalog",
 ) -> None:
     import uuid
 
@@ -830,9 +849,10 @@ def run_once(
             reasoning_agent_token=reasoning_agent_token,
             reasoning_agent_gateway_key=reasoning_agent_gateway_key,
             chatbot_agent_token=chatbot_agent_token,
-            chatbot_agent_ollama_url=chatbot_agent_ollama_url,
+            chatbot_agent_gateway_key=chatbot_agent_gateway_key,
             handoff_otel_endpoint=handoff_otel_endpoint,
             system_prompt=system_prompt,
+            routing=routing,
         )
     except (openai.OpenAIError, httpx.HTTPError, RoutingToolNotCalled, NoRouteMatched, RuntimeError) as exc:
         # Covers: a gateway/LLM failure (never silently retried direct against a provider, bypassing the
@@ -882,7 +902,12 @@ def compose_system_prompt(base_prompt: str | None, skill_instructions: list[str]
 
 
 def main(argv: list[str] | None = None) -> None:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not args.token:
+        parser.error("an ingest token (--token or $EVAL_AGENT_TOKEN) is required")
+    if args.routing == "rules" and not args.gateway_key:
+        parser.error("--routing rules makes its own routing call, so it needs --gateway-key or $EVAL_GATEWAY_KEY")
     skill_instructions = [_fetch_skill(args.platform_url, args.token, name) for name in args.skills]
     system_prompt = compose_system_prompt(args.system_prompt, skill_instructions)
     routing_group, classifier_url = _resolve_routing_group_and_classifier_url(
@@ -911,9 +936,10 @@ def main(argv: list[str] | None = None) -> None:
             reasoning_agent_token=args.reasoning_agent_token,
             reasoning_agent_gateway_key=args.reasoning_agent_gateway_key,
             chatbot_agent_token=args.chatbot_agent_token,
-            chatbot_agent_ollama_url=args.chatbot_agent_ollama_url,
+            chatbot_agent_gateway_key=args.chatbot_agent_gateway_key,
             handoff_otel_endpoint=args.otel_endpoint,
             system_prompt=system_prompt,
+            routing=args.routing,
         )
     finally:
         client.close()

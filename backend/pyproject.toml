@@ -28,6 +28,10 @@ dependencies = [
   # add-config-first-agent-harness: the `output_schema` policy's JSON Schema check and the offline validation of
   # reference specs against the published `harness/v1` schema.
   "jsonschema>=4.20",
+  # add-pii-entity-detection (design.md D1, D8): the `pii` policy's `person` / `address` detection - an in-process
+  # NER model, never a network call. Pinned exactly; the model wheel must match spaCy's minor version (3.8).
+  "spacy==3.8.18",
+  "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
 ]
 
 [project.optional-dependencies]

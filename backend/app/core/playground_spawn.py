@@ -9,6 +9,7 @@ immediately before it is handed to the subprocess that needs it, and nowhere els
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from app.core import agent_catalog
 from app.core.gateway_sync import agent_slug, fallback_group_name
 from app.core.secrets import decrypt
 from app.models import Agent
-from app.schemas import declared_model_fallback_ref, declared_model_ref
+from app.schemas import declared_model_fallback_ref
 
 DEFAULT_SPAWN_TIMEOUT_S = 300.0
 
@@ -93,19 +94,19 @@ def _fallback_flags(agent: Agent, flavor: agent_catalog.AgentFlavor, slug: str) 
     return flags
 
 
-# For each hand-off target kind a router flavor's script can use (`AgentFlavor.handoff_kinds`), the CLI
-# flag that hands it the target's own decrypted ingest token, and (when not `None`) the flag for its own
-# decrypted gateway virtual key - `chatbot.py` never talks to the gateway, so a `chatbot`-kind target has
-# no corresponding gateway-key flag at all, unlike a `reasoning`-kind one (`add-chatbot-handoff`).
-_HANDOFF_FLAGS_BY_KIND: dict[str, tuple[str, str | None]] = {
-    "reasoning": ("--reasoning-agent-token", "--reasoning-agent-gateway-key"),
-    "chatbot": ("--chatbot-agent-token", None),
+# For each hand-off target kind a router flavor's script can use (`AgentFlavor.handoff_kinds`), the environment
+# variables that hand it the target's own decrypted ingest token and gateway virtual key. add-shared-control-plane:
+# every credential goes through the spawned process's environment, never its command line, and the chatbot now
+# answers through the gateway, so it needs a gateway key like the reasoning agent.
+_HANDOFF_ENV_BY_KIND: dict[str, tuple[str, str]] = {
+    "reasoning": ("EVAL_REASONING_AGENT_TOKEN", "EVAL_REASONING_AGENT_GATEWAY_KEY"),
+    "chatbot": ("EVAL_CHATBOT_AGENT_TOKEN", "EVAL_CHATBOT_AGENT_GATEWAY_KEY"),
 }
 
 
-def _router_handoff_flags(
+def _router_handoff_env(
     session: Session, agent: Agent, flavor: agent_catalog.AgentFlavor, settings: Settings
-) -> list[str]:
+) -> dict[str, str]:
     """Resolves `agent`'s own configured `handoff_agent_names` against `flavor.handoff_kinds` - at
     most one target of each kind the flavor's script actually knows how to use, flagged with that
     kind's own credential flags (`_HANDOFF_FLAGS_BY_KIND`). A target whose kind isn't in
@@ -139,19 +140,23 @@ def _router_handoff_flags(
             f"script can use ({', '.join(flavor.handoff_kinds) or 'none'})"
         )
 
-    argv: list[str] = []
+    env: dict[str, str] = {}
     for kind, target in targets_by_kind.items():
-        token_flag, gateway_key_flag = _HANDOFF_FLAGS_BY_KIND[kind]
+        token_var, gateway_key_var = _HANDOFF_ENV_BY_KIND[kind]
         target_token, target_key = _decrypt_credentials(target, settings)
-        argv += [token_flag, target_token]
-        if gateway_key_flag is not None:
-            if not target_key:
-                raise SpawnError(f"hand-off target '{target.name}' has no stored gateway virtual key")
-            argv += [gateway_key_flag, target_key]
-    return argv
+        if not target_key:
+            raise SpawnError(f"hand-off target '{target.name}' has no stored gateway virtual key")
+        env[token_var], env[gateway_key_var] = target_token, target_key
+    return env
 
 
-def build_argv(
+def build_argv(session: Session, agent: Agent, flavor: agent_catalog.AgentFlavor, settings: Settings,
+               **kw) -> list[str]:
+    """The spawn's command line alone (it never holds a credential - see `build_command`)."""
+    return build_command(session, agent, flavor, settings, **kw)[0]
+
+
+def build_command(
     session: Session,
     agent: Agent,
     flavor: agent_catalog.AgentFlavor,
@@ -160,33 +165,35 @@ def build_argv(
     system_prompt: str | None,
     skills: list[str],
     task: str,
-) -> list[str]:
+) -> tuple[list[str], dict[str, str]]:
     """The exact argv a terminal operator would type for `agent`'s cataloged script, assembled from
     its own registration (declared models' fallback groups, decrypted spawn credentials) and this
     request's prompt/skills/task (design.md D5). Every flavor is driven through self-discovery
     (`--token` alone resolves its gateway group names / custom-provider endpoints) - this never
     passes an explicit model-group override, mirroring how a terminal operator would normally run
-    these scripts unless pointing at a different agent's groups on purpose."""
+    these scripts unless pointing at a different agent's groups on purpose.
+
+    add-shared-control-plane: returns `(argv, env)` - every credential (the agent's own ingest token and gateway key,
+    and each hand-off target's) is in `env`, the spawned process's environment, never in `argv`; and every flavor,
+    the chatbot included, answers through the gateway under the control plane."""
     ingest_token, gateway_key = _decrypt_credentials(agent, settings)
     interpreter = _resolve_interpreter(agent_catalog.flavor_root(flavor))
     argv = [interpreter, *flavor.entrypoint[1:]]
-    argv += ["--platform-url", settings.platform_self_url, "--token", ingest_token]
+    argv += ["--platform-url", settings.platform_self_url]
+    env = {"EVAL_AGENT_TOKEN": ingest_token}
 
-    if flavor.kind == "chatbot":
-        default_ref = (agent.declared_models or {}).get("default")
-        if default_ref is None:
-            raise SpawnError(f"agent '{agent.name}' has no 'default' declared model to spawn with")
-        argv += ["--model", declared_model_ref(default_ref), "--ollama-url", settings.ollama_base_url]
-    else:
-        if not settings.gateway_url:
-            raise SpawnError("no gateway configured (EVAL_GATEWAY_URL unset); cannot spawn a gateway-routed agent")
-        if not gateway_key:
-            raise SpawnError(f"agent '{agent.name}' has no stored gateway virtual key to spawn with")
-        argv += ["--gateway-url", settings.gateway_url, "--gateway-key", gateway_key]
-        argv += _fallback_flags(agent, flavor, agent_slug(agent.name))
+    if flavor.kind == "chatbot" and not (agent.declared_models or {}).get("default"):
+        raise SpawnError(f"agent '{agent.name}' has no 'default' declared model to spawn with")
+    if not settings.gateway_url:
+        raise SpawnError("no gateway configured (EVAL_GATEWAY_URL unset); cannot spawn a gateway-routed agent")
+    if not gateway_key:
+        raise SpawnError(f"agent '{agent.name}' has no stored gateway virtual key to spawn with")
+    argv += ["--gateway-url", settings.gateway_url]
+    env["EVAL_GATEWAY_KEY"] = gateway_key
+    argv += _fallback_flags(agent, flavor, agent_slug(agent.name))
 
     if flavor.kind == "router":
-        argv += _router_handoff_flags(session, agent, flavor, settings)
+        env.update(_router_handoff_env(session, agent, flavor, settings))
 
     if settings.otel_endpoint:
         argv += ["--otel-endpoint", settings.otel_endpoint]
@@ -195,7 +202,7 @@ def build_argv(
     for skill in skills:
         argv += ["--skill", skill]
     argv += ["--task", task]
-    return argv
+    return argv, env
 
 
 async def spawn_agent(
@@ -219,13 +226,14 @@ async def spawn_agent(
     if flavor is None:
         raise SpawnError(f"agent '{agent.name}' has no valid catalog flavor configured")
 
-    argv = build_argv(session, agent, flavor, settings, system_prompt=system_prompt, skills=skills, task=task)
+    argv, env = build_command(session, agent, flavor, settings, system_prompt=system_prompt, skills=skills, task=task)
     cwd = agent_catalog.flavor_root(flavor)
 
     _in_flight.add(agent.id)
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=str(cwd), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            *argv, cwd=str(cwd), env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)

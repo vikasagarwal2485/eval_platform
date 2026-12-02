@@ -10,7 +10,7 @@ agent, and the compliance report lists every active revision the new baseline wo
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
@@ -55,6 +55,12 @@ class OrgBaseline(BaseModel):
     }
     require_gate_on_promote: bool = False
     require_gate_on_rollback: bool = False
+    # add-shared-control-plane (design.md D5, D8). The lowest enforcement mode an external agent may have: shipped as
+    # `enforce`. And whether every router-kind agent, of either runtime, must route through the shared task catalog.
+    # Both are omitted from the stored form at their defaults, so existing baseline versions keep their hash.
+    min_external_enforcement: Literal["monitor", "enforce"] = Field(
+        default="enforce", exclude_if=lambda v: v == "enforce")
+    require_catalog_routing: bool = Field(default=False, exclude_if=lambda v: not v)
 
     def connector_allowed(self, name: str) -> bool:
         return "*" in self.allowed_connectors or name in self.allowed_connectors

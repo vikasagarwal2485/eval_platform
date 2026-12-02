@@ -39,10 +39,9 @@ def _platform_handler(received: list):
 
 
 def test_chatbots_call_produces_a_real_span_in_one_trace_matching_turn_end(monkeypatch):
-    def fake_post(url, json=None, timeout=None):
-        return _FakeOllamaResponse("Hello there!")
+    from tests.test_reference_agents import _gateway
 
-    monkeypatch.setattr(chatbot.httpx, "post", fake_post)
+    models = _gateway(["Hello there!"])
 
     exp = InMemorySpanExporter()
     provider = TracerProvider()
@@ -56,12 +55,12 @@ def test_chatbots_call_produces_a_real_span_in_one_trace_matching_turn_end(monke
         tracer_provider=provider,
         flush_interval_s=0.02,
     )
-    chatbot.answer(client, "s1", "qwen3:8b", "http://ollama.local", chatbot.DEFAULT_SYSTEM_PROMPT, [], "hi")
+    chatbot.answer(client, models, "s1", chatbot.DEFAULT_SYSTEM_PROMPT, [], "hi")
     client.close(timeout_s=2.0)
     provider.shutdown()
 
     (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
-    assert call_span.attributes["gen_ai.request.model"] == "qwen3:8b"
+    assert call_span.attributes["gen_ai.request.model"] == "ollama_chat/qwen3:8b"
     assert call_span.attributes["gen_ai.usage.input_tokens"] == 10
     assert call_span.attributes["gen_ai.usage.output_tokens"] == 5
 

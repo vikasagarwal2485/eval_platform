@@ -1,7 +1,9 @@
 """The built-in policy types (spec `agent-harness-policies`, "Built-in policy types").
 
 Every type is deterministic and pure: `evaluate(policy, hook, text, ctx)` returns an `Outcome` and never calls a
-model or the network, so policy latency is negligible and results are reproducible (design.md D7). An outcome's
+model service or the network, so policy latency is negligible and results are reproducible (design.md D7). The `pii`
+types `person` and `address` use an in-process entity model (`entities.py`, add-pii-entity-detection); when it cannot
+run, the policy fails safe (`pii_detection_failed`). An outcome's
 `meta` describes what was found (types, counts) and never contains the matched text itself.
 """
 
@@ -14,7 +16,14 @@ from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 
-from app.harness.spec import InputLengthPolicy, OutputSchemaPolicy, PatternGuardPolicy, PiiPolicy, Policy
+from app.harness.spec import (
+    ENTITY_PII_TYPES,
+    InputLengthPolicy,
+    OutputSchemaPolicy,
+    PatternGuardPolicy,
+    PiiPolicy,
+    Policy,
+)
 
 Kind = Literal["allow", "deny", "redact", "retry"]
 
@@ -92,7 +101,10 @@ PLACEHOLDERS = {
     "national_id": "[REDACTED_NATIONAL_ID]",
     "ip": "[REDACTED_IP]",
     "phone": "[REDACTED_PHONE]",
+    "person": "[REDACTED_PERSON]",
+    "address": "[REDACTED_ADDRESS]",
 }
+_PLACEHOLDER = re.compile(r"\[REDACTED_[A-Z_]+\]")
 
 
 def luhn_ok(digits: str) -> bool:
@@ -127,7 +139,10 @@ def _card_match(m: re.Match) -> bool:
 
 def find_pii(text: str, types: list[str]) -> tuple[str, dict[str, int]]:
     """Returns (redacted text, {type: count}). Order matters: emails first (they can contain digits), then the
-    digit-heavy types from most to least specific, so a card number is never mistaken for a phone number."""
+    digit-heavy types from most to least specific, so a card number is never mistaken for a phone number. Names and
+    addresses come last, found on the already-redacted text, so a value another type found ("alberto@x.com") is
+    reported once. Raises `entities.DetectionFailed` when `person` / `address` were asked for and could not be
+    detected - callers fail safe."""
     counts: dict[str, int] = {}
     out = text
     wanted = set(types)
@@ -145,13 +160,31 @@ def find_pii(text: str, types: list[str]) -> tuple[str, dict[str, int]]:
         out, n = _sub_counting(rx, out, PLACEHOLDERS[kind], accept)
         if n:
             counts[kind] = counts.get(kind, 0) + n
+    if wanted & set(ENTITY_PII_TYPES):
+        from app.harness.policies import entities
+
+        taken = [m.span() for m in _PLACEHOLDER.finditer(out)]
+        spans = [sp for sp in entities.find(out, [k for k in ENTITY_PII_TYPES if k in wanted])
+                 if not any(s < sp.end and sp.start < e for s, e in taken)]
+        for sp in reversed(spans):
+            out = out[:sp.start] + PLACEHOLDERS[sp.kind] + out[sp.end:]
+            counts[sp.kind] = counts.get(sp.kind, 0) + 1
     return out, counts
 
 
 def _pii(policy: PiiPolicy, text: str) -> Outcome:
     if policy.action == "classify":
         return Outcome("allow", text)  # detection feeds the data classification only (classification.py)
-    redacted, counts = find_pii(text, list(policy.config.types))
+    from app.harness.policies.entities import DetectionFailed
+
+    try:
+        redacted, counts = find_pii(text, list(policy.config.types))
+    except DetectionFailed as exc:
+        # fail safe (add-pii-entity-detection D5): text that could not be checked is never passed on unchecked -
+        # deny and redact both deny
+        kinds = [k for k in policy.config.types if k in ENTITY_PII_TYPES]
+        return Outcome("deny", text, f"pii_detection_failed: could not check for {', '.join(kinds)} ({exc})",
+                       {"types": kinds, "detection": "failed", "code": "pii_detection_failed"})
     if not counts:
         return Outcome("allow", text)
     meta = {"types": sorted(counts), "counts": counts}

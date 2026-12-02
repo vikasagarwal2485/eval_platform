@@ -848,6 +848,7 @@ def test_spawn_launches_the_subprocess_with_the_expected_argv(settings, file_ses
 
     async def fake_exec(*args, **kwargs):
         captured["argv"] = args
+        captured["env"] = kwargs.get("env") or {}
 
         class _Proc:
             returncode = 0
@@ -871,7 +872,8 @@ def test_spawn_launches_the_subprocess_with_the_expected_argv(settings, file_ses
         argv = list(captured["argv"])
         assert str(venv_python) in argv
         assert "--platform-url" in argv
-        assert "--model" in argv and argv[argv.index("--model") + 1] == "author:1"
+        assert "--model" not in argv and "--gateway-url" in argv  # add-shared-control-plane: gateway-routed
+        assert "--token" not in argv and captured["env"]["EVAL_AGENT_TOKEN"]  # credentials via the environment
         assert "--system-prompt" in argv and argv[argv.index("--system-prompt") + 1] == "be terse"
         assert "--skill" in argv and argv[argv.index("--skill") + 1] == "step-by-step"
         assert argv[-2:] == ["--task", "2+2?"]

@@ -250,3 +250,50 @@ def test_0025_repoints_the_routing_connector_and_downgrades(tmp_path):
                          "kb-search": other}
     command.downgrade(cfg, "0024")
     assert configs() == {"routing-rules": old, "kb-search": other}
+
+
+def test_0026_enforces_existing_external_agents_and_downgrades(tmp_path):
+    """add-shared-control-plane: existing external agents become `internal` and `enforce`; hosted ones are left to
+    their spec. Downgrade removes every new table and column."""
+    from alembic import command
+    from app.migrate import alembic_config
+
+    url = f"sqlite:///{tmp_path / 'cp.db'}"
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "0025")
+    eng = create_engine(url)
+    with eng.begin() as conn:
+        for i, runtime in ((1, "external"), (2, "hosted")):
+            conn.execute(text(
+                "INSERT INTO agent (id, name, kind, declared_models, status, token_hash, token_prefix, eval_config, "
+                "provider_acks, created_at, playground_eligible, handoff_agent_names, runtime) VALUES (:i, :n, "
+                "'chatbot', '{}', 'active', 'h', 'p', '{}', '{}', '2026-01-01', 0, '[]', :r)"),
+                {"i": i, "n": f"a{i}", "r": runtime})
+    command.upgrade(cfg, "0026")
+    with eng.connect() as conn:
+        rows = conn.execute(text(
+            "SELECT id, data_classification, enforcement_mode, policy_fallbacks, connector_allowlist FROM agent "
+            "ORDER BY id")).all()
+    assert [tuple(r) for r in rows] == [(1, "internal", "enforce", "{}", "[]"), (2, None, None, "{}", "[]")]
+    tables = set(inspect(eng).get_table_names())
+    assert {"control_decision", "control_turn_usage"} <= tables
+    assert "governance" in {c["name"] for c in inspect(eng).get_columns("agent_turn")}
+    command.downgrade(cfg, "0025")
+    eng2 = create_engine(url)
+    assert not {"control_decision", "control_turn_usage"} & set(inspect(eng2).get_table_names())
+    assert "enforcement_mode" not in {c["name"] for c in inspect(eng2).get_columns("agent")}
+    assert "governance" not in {c["name"] for c in inspect(eng2).get_columns("agent_turn")}
+
+
+def test_0027_adds_platform_credentials_and_downgrades(tmp_path):
+    """route-live-evaluation-through-gateway: the encrypted platform-credential table."""
+    from alembic import command
+    from app.migrate import alembic_config
+
+    url = f"sqlite:///{tmp_path / 'pc.db'}"
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "0027")
+    cols = {c["name"] for c in inspect(create_engine(url)).get_columns("platform_credential")}
+    assert cols == {"id", "name", "key_enc", "created_at", "rotated_at"}
+    command.downgrade(cfg, "0026")
+    assert "platform_credential" not in inspect(create_engine(url)).get_table_names()

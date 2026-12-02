@@ -6,6 +6,7 @@ import type {
   AttentionItem,
   AvailableModel,
   Agent,
+  ControlDecisionRow,
   AgentCatalogFlavor,
   AgentCreate,
   AgentSettingsUpdate,
@@ -447,6 +448,27 @@ export const useAgentsPage = ({ limit, offset }: { limit: number; offset: number
 
 export const useAgent = (id: number) =>
   useQuery({ queryKey: keys.agent(id), queryFn: () => api.get<Agent>(`/agents/${id}`) });
+
+/** add-shared-control-plane: an agent's control-plane decisions, newest first. */
+export const useAgentDecisions = (
+  id: number,
+  filters: { decision?: string; classification?: string } = {},
+) =>
+  useQuery({
+    queryKey: [
+      'agent-decisions',
+      id,
+      filters.decision ?? '',
+      filters.classification ?? '',
+    ] as const,
+    queryFn: () => {
+      const p = new URLSearchParams({ limit: '100' });
+      if (filters.decision) p.set('decision', filters.decision);
+      if (filters.classification) p.set('classification', filters.classification);
+      return api.get<ControlDecisionRow[]>(`/agents/${id}/control/decisions?${p.toString()}`);
+    },
+    refetchInterval: 15_000,
+  });
 
 export const useAgentTurns = (id: number, sessionId?: string | null, status?: string | null) =>
   useQuery({

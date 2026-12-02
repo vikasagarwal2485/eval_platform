@@ -111,11 +111,48 @@ the policy, and it is never evaluated.
 |---|---|---|
 | `input_length` | `input` | Denies input over `config.max_chars` |
 | `pattern_guard` | any | Denies or redacts text matching `config.patterns` |
-| `pii` | any | Detects email addresses, phone numbers, Luhn-valid card numbers, IP addresses and national-ID-shaped numbers; redacts each with a typed placeholder (`[REDACTED_EMAIL]`), or denies |
+| `pii` | any | Detects email addresses, phone numbers, Luhn-valid card numbers, IP addresses and national-ID-shaped numbers, plus personal names and postal addresses when listed (`person`, `address`, see below); redacts each with a typed placeholder (`[REDACTED_EMAIL]`, `[REDACTED_PERSON]`), denies, or only classifies |
 | `output_schema` | `post_model`, `output` | Requires one of the declared labels (trimmed, case-insensitive, normalised to the declared spelling) or JSON matching a schema; `on_fail: deny`, or `retry_once`, which makes one corrective call before denying |
 
 Every deny, redaction and budget stop is recorded on the run with its hook, policy, source and reason. The
 original text is never stored.
+
+**Names and addresses (`person`, `address`).** A `pii` policy finds personal names and postal addresses only when its
+`config.types` list them; the default types are the five pattern-based ones, so existing policies are unchanged.
+
+```yaml
+- id: pii-confidential
+  type: pii
+  hooks: [input]
+  action: classify
+  classify_as: confidential
+  config: {types: [email, phone, card, ip, national_id, person, address]}
+```
+
+- **How.** An English named-entity model (spaCy `en_core_web_sm`) runs inside the backend, with no network call,
+  plus rules. A **name** is the model's person entity minus product, organisation and ID names ("Acme Cloud
+  Console", "ORD-40011"), plus self-introductions the model misses in lower-case chat ("i'm alberto", "my name is
+  ...", "Mr ...", a sign-off). An **address** is a street address (house number, street name and suffix, then any
+  unit, locality and postcode), or a postcode: UK and Canadian forms on their own, and a US ZIP or Indian PIN only
+  next to a place name or a word like "zip" or "pin code". A city or country on its own is never an address, and an
+  invoice number like `ABC-202611` is neither.
+- **Safe failure.** The model loads when the backend starts. A spec or baseline that lists `person` or `address` is
+  refused (`pii_detector_unavailable`) when the model is not installed. When detection fails on a text (an error, or
+  a text over `EVAL_PII_NER_MAX_CHARS`), the policy treats the text as personal data: `classify` raises the level,
+  and `deny` and `redact` both deny (`pii_detection_failed`).
+- **Quality and speed.** The labeled corpus `backend/tests/harness/fixtures/pii_entities.yaml` has 158 cases, 63 of
+  which must not match. On the 30 held-out cases: names precision 1.00 and recall 0.92; addresses precision 1.00 and
+  recall 1.00; no must-not-match case matched. The bars are recall and precision of at least 0.90 for names, and
+  recall 0.90 and precision 0.95 for addresses. Latency on a 1 000-character message is p50 10.9 ms and p95 11.3 ms
+  (development machine, CPU).
+- **Limits.** English only. Uncommon names written without a cue can be missed, which is why the agent's own level
+  stays the floor. Tool results are scanned too, so a knowledge-base passage that names a person raises its turn.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `EVAL_PII_NER_MODEL` | `en_core_web_sm` | The spaCy pipeline used; `off` disables detection, so `person` and `address` fail validation |
+| `EVAL_PII_NER_MAX_CHARS` | `100000` | Longer texts are not scanned and count as personal data |
+| `EVAL_PII_PERSON_IGNORE` | - | More comma-separated words that mark an entity as a product, not a person |
 
 **Budgets** are `max_llm_calls`, `max_tool_calls`, `max_total_tokens`, `max_cost_usd`, `timeout_s`,
 `max_handoff_depth` and `max_concurrent_turns` (per agent). Each is checked *before* the call that would exceed
@@ -456,27 +493,51 @@ none of its tiers is allowed. Only a router's classifier may fall back to a cust
   - `harness.data_classification.reasons`: what set it, for example `agent,caller` or `agent,policy:pii-confidential`;
   - `harness.data_classification.caller`: the caller's `data_classification`, only when one was sent, whatever its
     effect;
-  - `harness.data_classification.caller_ignored`: `true` when the caller's label was looser than the agent's own.
+  - `harness.data_classification.caller_ignored`: `true` when the caller's label was looser than the agent's own;
+  - `harness.data_classification.pii_types`: the personal-data types a `pii` policy found, for example `email,person`
+    (type names only, never the values).
 
   A substituted call carries `harness.model.substituted_from`. In Tempo, for example:
   `{ span.harness.data_classification.caller = "restricted" }`.
 
+## One control plane for hosted and external agents
+
+The classification, allowed-providers, policy-fallback, org-policy and budget rules above are the **shared control
+plane** (`backend/app/control/`, add-shared-control-plane). The hosted runtime calls it in-process for every call;
+the gateway's control guard calls it for every model call of an **external** agent (`/api/control/v1/decide`), so
+an external agent and a hosted one with the same level, input, model and baseline get the same decision. Both
+runtimes' decisions go to one ledger, shown on each agent's Governance tab.
+
+- **The task catalog** is shared too: an external router asks `POST /api/control/v1/route` for a route from the
+  same catalog version hosted catalog routers use. `require_catalog_routing: true` in the org baseline rejects a
+  hosted router that does not route by the catalog, and marks an external router's turns `ungoverned`
+  (`catalog_bypass`) when they hand off without a catalog route.
+- **Connectors** registered here are callable by external agents through
+  `POST /api/control/v1/connectors/{name}/tools/{tool}`, limited by each agent's connector allowlist and the
+  org's `allowed_connectors`; the platform injects the credentials.
+- **The org floor for external agents** is `min_external_enforcement` (`enforce`, or `monitor` to let an agent be
+  observed before it is enforced).
+
+```yaml
+# org baseline additions (both omitted from the stored form at these defaults)
+min_external_enforcement: enforce
+require_catalog_routing: false
+```
+
 ## Parity with the script agents
 
 `reference/chatbot.yaml`, `reasoning.yaml` and `router.yaml` reproduce `agents/chatbot.py`,
-`reasoning_agent.py` and `classifier_router_agent.py`. Nothing under `agents/` is modified. The golden parity suite
-(`backend/tests/harness/parity/`) runs each script and its spec against the same scripted responses. It compares
-their `turn.start` and `turn.end` events, their ordered spans (name, kind, model, tool, arguments, result) and
-every outgoing message. The intended differences are asserted explicitly:
+`reasoning_agent.py` and `classifier_router_agent.py` (the router in its `--routing rules` mode). The golden parity
+suite (`backend/tests/harness/parity/`) runs each script and its spec against the same scripted responses. It
+compares their `turn.start` and `turn.end` events, their ordered spans (name, kind, model, tool, arguments, result)
+and every outgoing message. The intended differences are asserted explicitly:
 
-1. **The chatbot goes through the gateway.** The script calls Ollama directly and records `qwen3:8b`. The hosted
-   chatbot records the gateway-reported concrete model, `ollama_chat/qwen3:8b`. Evaluator eligibility is identical,
-   because `same_model()` ignores LiteLLM's local-provider prefix.
+1. **Both chatbots go through the gateway** (add-shared-control-plane) and record the gateway-reported concrete
+   model, `ollama_chat/qwen3:8b` - the script no longer calls Ollama directly, so the former model-name deviation
+   is gone.
 2. **Hand-offs run in process** instead of as subprocesses. The router's own turn is identical, and the target
    still records its own turn under its own identity.
-3. **No direct-model mode.** `reasoning_agent.py --model` has no hosted equivalent. For local testing, use a gateway
-   group pointing at Ollama.
-4. **Suite replay** (`--suite`) becomes one `invoke` per case with a `reference`.
+3. **Suite replay** (`--suite`) becomes one `invoke` per case with a `reference`.
 
 The routing-rules lookup is recorded inside the single `routing` span, whose output is the decision, exactly as the
 script records it.

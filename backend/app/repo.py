@@ -664,6 +664,15 @@ def _merge_acks(existing: dict, new_provider_names: list[str]) -> dict:
     return out
 
 
+def check_provider_acks(session: Session, refs: list[str], acks: dict) -> None:
+    """Public alias (add-shared-control-plane: policy fallbacks need acknowledgments like declared models)."""
+    _check_provider_acks(session, refs, acks)
+
+
+def merge_acks(existing: dict, new_provider_names: list[str]) -> dict:
+    return _merge_acks(existing, new_provider_names)
+
+
 def _check_provider_acks(session: Session, refs: list[str], acks: dict) -> None:
     """Rejects a hosted-model reference (evaluator, declared model, or declared-model fallback - all three send
     this agent's live conversations to that provider) whose provider hasn't been acknowledged for this agent
@@ -1028,6 +1037,11 @@ def apply_turn_end(session: Session, turn: AgentTurn, event, *, was_truncated: b
         turn.cost = event.cost
         turn.trace_id = event.trace_id
         turn.thinking = event.thinking
+        session.flush()
+        # add-shared-control-plane (design.md D7): were the turn's model calls all decided by the control plane?
+        from app.control.reconcile import reconcile_turn
+
+        reconcile_turn(session, turn.agent, turn, llm_calls=getattr(event, "llm_calls", None))
     session.flush()
     return duplicate
 

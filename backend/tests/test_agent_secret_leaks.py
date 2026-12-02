@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app import repo
 from app.main import create_app
-from tests.fake_providers import FakeOpenAI, Step
+from tests.fake_providers import FakeOpenAI
 from tests.fakes import FakeOllama, make_tag
 from tests.helpers import make_responder
 
@@ -98,7 +98,8 @@ def _ingest(client, token, ext) -> None:
     assert r.status_code == 200, r.text
 
 
-def test_no_key_reaches_agent_api_export_db_or_stored_errors(settings, file_session_factory, monkeypatch, caplog):
+def test_no_key_reaches_agent_api_export_db_or_stored_errors(settings, file_session_factory, monkeypatch, caplog,
+                                                              eval_gateway):
     caplog.set_level(logging.DEBUG)
     monkeypatch.setenv("SENTINEL_KEY", SENTINEL)
     oa = FakeOpenAI()
@@ -113,7 +114,10 @@ def test_no_key_reaches_agent_api_export_db_or_stored_errors(settings, file_sess
             s.commit()
 
         fake = FakeOllama([make_tag("author:1")], make_responder())
-        app = create_app(settings, ollama=fake, session_factory=file_session_factory)
+        # route-live-evaluation-through-gateway: the judge call goes through the (fake) gateway, whose refusal
+        # echoes both the provider's key and the platform evaluator key back
+        app = create_app(eval_gateway.settings(settings), ollama=fake, session_factory=file_session_factory,
+                         eval_gateway_transport=eval_gateway.transport)
         with TestClient(app) as client:
             r = client.post(
                 "/api/agents",
@@ -128,10 +132,21 @@ def test_no_key_reaches_agent_api_export_db_or_stored_errors(settings, file_sess
             assert r.status_code == 201, r.text
             agent = r.json()
 
-            # First turn: the evaluator fails and echoes the key back (as a real provider error sometimes does).
-            oa.script.append(
-                Step(kind="status", status=401, body={"error": {"message": f"Incorrect API key: {SENTINEL}"}})
-            )
+            # First turn: the evaluator fails and echoes the keys back (as a real provider error sometimes does).
+            import httpx as _httpx
+
+            replies = {"n": 0}
+            normal = eval_gateway.reply
+
+            def first_fails(chat):
+                replies["n"] += 1
+                if replies["n"] == 1:
+                    own = chat["headers"]["authorization"].removeprefix("Bearer ")
+                    return _httpx.Response(401, json={"error": {
+                        "message": f"Incorrect API key: {SENTINEL} (gateway key {own})"}})
+                return normal(chat)
+
+            eval_gateway.reply = first_fails
             _ingest(client, agent["token"], "t1")
             first = _wait_for_evaluation(
                 client, agent["id"], client.get(f"/api/agents/{agent['id']}/turns").json()[0]["id"]
@@ -157,6 +172,13 @@ def test_no_key_reaches_agent_api_export_db_or_stored_errors(settings, file_sess
         for text in stored_errors(file_session_factory):
             leaks = find_leaks(text)
             assert not leaks, f"{leaks} leaked in a stored error: {text[:500]}"
+
+        # route-live-evaluation-through-gateway: nor does the platform evaluator's own gateway key
+        [evaluator_key] = {c["headers"]["authorization"].removeprefix("Bearer ") for c in eval_gateway.chats}
+        everything = [*pages.values(), db_bytes(file_session_factory).decode("utf-8", "replace"),
+                      *stored_errors(file_session_factory)]
+        assert not [t[:200] for t in everything if evaluator_key in t]
+        assert any("[REDACTED]" in t for t in stored_errors(file_session_factory))  # the echoed key was scrubbed
 
         for record in caplog.records:
             leaks = find_leaks(record.getMessage())

@@ -1,9 +1,9 @@
 """Chatbot parity (`add-config-first-agent-harness` tasks 10.4, 10.5): `agents/chatbot.py` vs
 `harness/reference/chatbot.yaml`.
 
-Documented deviation D12.1, asserted explicitly: the script calls Ollama directly and records the bare declared model
-(`qwen3:8b`); the hosted chatbot calls its own gateway group and records the gateway-reported concrete model
-(`ollama_chat/qwen3:8b`). Both are the same model to `same_model()`, so evaluator eligibility is identical."""
+The former deviation D12.1 (the script called Ollama directly and recorded the bare `qwen3:8b`) is gone with
+add-shared-control-plane: both now answer through the gateway and record the concrete model it reports
+(`ollama_chat/qwen3:8b`), asserted explicitly."""
 
 from __future__ import annotations
 
@@ -21,11 +21,11 @@ CONCRETE = "ollama_chat/qwen3:8b"
 def _assert_model_deviation(script, hosted) -> dict:
     s_models = script.events[-1]["models"]
     h_models = hosted.events[-1]["models"]
-    assert s_models == ["qwen3:8b"] and h_models == [CONCRETE]  # the documented deviation, explicitly
+    assert s_models == h_models == [CONCRETE]  # no deviation any more: both went through the gateway
     assert same_model(s_models[0], h_models[0])
     evaluators = ["qwen3:8b", "gemma4:e4b"]
     assert plan_turn_evaluators(evaluators, s_models) == plan_turn_evaluators(evaluators, h_models)
-    return {CONCRETE: "qwen3:8b"}
+    return {}
 
 
 async def test_trivial_single_turn(monkeypatch, session, session_factory):

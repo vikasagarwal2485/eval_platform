@@ -87,6 +87,8 @@ class TurnEndEvent(_Event):
     # the turn's reasoning trace (assembled by the SDK from its own calls' thinking output) - fed to
     # judge calls alongside `output`, same role the retired `span` events' `thinking` fields played
     thinking: str | None = None
+    # add-shared-control-plane (design.md D7): the number of model calls the turn made; absent from older SDKs
+    llm_calls: int | None = Field(default=None, ge=0)
 
     def truncated(self) -> tuple[TurnEndEvent, bool]:
         out, cut1 = _truncate(self.output)

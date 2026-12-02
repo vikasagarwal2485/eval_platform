@@ -321,6 +321,11 @@ def structural_issues(spec: AgentSpec) -> list[Issue]:
                         "unsupported_hook",
                     )
                 )
+    from app.harness.policies.entities import unavailable_policies
+
+    for i, message in unavailable_policies(spec.policies):
+        issues.append(Issue(f"policies[{i}].config.types", message, "pii_detector_unavailable"))
+    for i, policy in enumerate(spec.policies):
         if isinstance(policy, PatternGuardPolicy):
             for j, pattern in enumerate(policy.config.patterns):
                 try:
@@ -518,6 +523,11 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
         if _custom(session, fallback) is not None:
             issues.append(Issue(f"models.{slot}.policy_fallback", f"'{fallback}' is a custom-kind classifier, which only "
                                 "a router's classifier slot can fall back to", "policy_fallback"))
+
+    # add-shared-control-plane (design.md D8): the org can require every router to route by the shared task catalog
+    if org.require_catalog_routing and isinstance(d, RouterDriver) and not d.uses_catalog():
+        issues.append(Issue("driver.rules", "the org baseline requires routers to route through the shared task "
+                            "catalog (rules: {catalog: tasks})", "catalog_routing_required"))
 
     caps = org.budget_caps
     for field in _BUDGET_FIELDS:

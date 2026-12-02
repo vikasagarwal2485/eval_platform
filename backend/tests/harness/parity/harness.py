@@ -5,7 +5,7 @@ Each case drives a script agent from `agents/` (imported, never modified) and it
 same input against the same scripted model, classifier and tool responses:
 
 - **script side**: the script's own entry function (`chatbot.answer`, `reasoning_agent.solve_one`,
-  `classifier_router_agent.solve_one`) with its LLM seams faked (Ollama `httpx.post`, `litellm.completion`, the
+  `classifier_router_agent.solve_one`) with its LLM seams faked (the gateway's chat endpoint, `litellm.completion`, the
   `ChatOpenAI` routing LLM, the classifier call, the routing tool, the hand-off spawns), its events captured through a
   stub `AgentClient` transport and its spans through an in-memory exporter;
 - **hosted side**: the reference spec run by the real runtime against a `FakeGateway` answering with the same
@@ -47,7 +47,7 @@ from harness.connectors.routing_mcp.server import load_routes, resolve  # noqa: 
 VOLATILE_EVENT_FIELDS = {"event_id", "ts", "session_id", "turn_id", "trace_id"}
 HARNESS_ATTRS = {"harness.run_id", "harness.revision", "harness.spec_hash", "harness.traffic", "harness.data_classification",
                  "harness.data_classification.reasons", "harness.data_classification.caller",
-                 "harness.data_classification.caller_ignored"}
+                 "harness.data_classification.caller_ignored", "harness.data_classification.pii_types"}
 
 
 # ------------------------------------------------------------------ shared scripted replies
@@ -106,35 +106,30 @@ def _close(client: AgentClient, received: list) -> None:
 def run_chatbot_script(monkeypatch, calls: list[Call], exchanges: list[str], *, system_prompt: str,
                        agent_name: str) -> list[Capture]:
     """One Capture per exchange; history is kept exactly like the REPL (successful exchanges only)."""
+    from eval_agent_sdk.control import GovernedModels
+
     queue = list(calls)
-
-    class _Resp:
-        def __init__(self, call: Call):
-            self.call = call
-
-        def raise_for_status(self):
-            if self.call.fail:
-                raise httpx.HTTPStatusError(self.call.fail, request=httpx.Request("POST", "http://x"),
-                                            response=httpx.Response(500))
-
-        def json(self):
-            return {"message": {"content": self.call.content}, "prompt_eval_count": self.call.prompt_tokens,
-                    "eval_count": self.call.completion_tokens}
-
     out: list[Capture] = []
     history: list[dict] = []
     for text in exchanges:
         cap = Capture()
 
-        def fake_post(url, json=None, timeout=None, _cap=cap):
-            _cap.requests.append({"messages": json["messages"], "fallback": None})
-            return _Resp(queue.pop(0))
+        def handler(request: httpx.Request, _cap=cap) -> httpx.Response:
+            # add-shared-control-plane: the script answers through the gateway, like the hosted runtime
+            _cap.requests.append({"messages": __import__("json").loads(request.content)["messages"], "fallback": None})
+            call = queue.pop(0)
+            if call.fail:
+                return httpx.Response(500, json={"error": {"message": call.fail}})
+            return httpx.Response(200, json={"model": call.model, "choices": [{"message": {"content": call.content}}],
+                                             "usage": {"prompt_tokens": call.prompt_tokens,
+                                                       "completion_tokens": call.completion_tokens}})
 
-        monkeypatch.setattr(chatbot.httpx, "post", fake_post)
+        models = GovernedModels("http://gateway.local", "sk", groups={"default": "x__default"},
+                                transport=httpx.MockTransport(handler))
         provider, exporter = _provider()
         client = _client(cap.events, provider, agent_name=agent_name, workflow_name=None)
         try:
-            cap.output = chatbot.answer(client, "s", "qwen3:8b", "http://ollama.local", system_prompt, history, text)
+            cap.output = chatbot.answer(client, models, "s", system_prompt, history, text)
             history += [{"role": "user", "content": text}, {"role": "assistant", "content": cap.output}]
         except httpx.HTTPError as exc:
             cap.error = str(exc)
@@ -232,7 +227,6 @@ def run_router_script(monkeypatch, calls: list[Call], problem: str, *, agent_nam
     monkeypatch.setattr(router_script, "call_resolve_route", lambda c: resolve(c, routes or load_routes()))
     names = {tok: name for kind, (name, _) in targets.items() for tok in [f"tok-{kind}"]}
     monkeypatch.setattr(router_script, "_discover_agent_name", lambda url, token: names.get(token))
-    monkeypatch.setattr(router_script, "_discover_chatbot_model", lambda url, token: "qwen3:8b")
     paused = paused or set()
 
     def spawn(kind):

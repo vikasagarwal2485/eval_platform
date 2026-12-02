@@ -132,14 +132,17 @@ turn. See `openspec/changes/archive/2026-09-27-add-live-agent-evaluation/` for t
 
 ### Connect an agent
 
-1. On the **Agents** page, register one: give it a name, a kind (`chatbot` or `reasoning`) and the model it
-   declares it uses. You get an **ingest token, shown once** - copy it now; only its hash is ever stored.
+1. On the **Agents** page, register one (**Register an external agent**): give it a name, a kind (`chatbot`,
+   `reasoning` or `router`), the model it declares it uses and its data governance (see *Shared control plane*).
+   You get an **ingest token, shown once** - copy it now; only its hash is ever stored. The agent also needs its
+   gateway virtual key: minted when it is made playground-eligible, or by hand (see `gateway/README.md`).
 2. Configure its **evaluators** on the Settings tab: one or more models (local or, once acknowledged, enterprise)
    that are not the agent's own model - saving an evaluator equal to the declared model is rejected up front.
 3. Run the agent anywhere, pointed at this platform's URL and the token, using the small SDK in `agents/`
    (`make agents-setup` creates its own venv - see `agents/README.md`):
    ```bash
-   agents/.venv/bin/python -m agents.chatbot --model qwen3:8b --platform-url http://localhost:8000 --token <TOKEN>
+   EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> \
+     agents/.venv/bin/python -m agents.chatbot --platform-url http://localhost:8000 --gateway-url http://localhost:4000
    ```
    Two reference agents ship in `agents/` - a REPL **chatbot** (one LLM call per turn) and a multi-step
    **reasoning agent** (plan/solve/verify, three calls per turn, with a `--suite` mode that replays a suite's
@@ -197,6 +200,29 @@ hosted one whose key isn't set) is skipped with its own reason; the rest of the 
 one evaluator judges a turn, the turn's score is the mean of the successful ones, exactly like benchmark-run
 cross-model judging (same rubric mechanics, same "never self-judged" guarantee - see *Cross-model judging* above).
 
+### Judging goes through the gateway
+
+Every live judge call goes through the shared LLM gateway, the same path agents use, and never directly to Ollama
+or a provider (`route-live-evaluation-through-gateway`).
+
+- **Groups and key.** Each evaluator model gets its own gateway group (`eval__<model>-<hash>`, created on first use and
+  routed exactly like an agent's group for the same model). The platform holds one key, `platform-evaluator`: it can
+  reach only those groups, is stored encrypted with `EVAL_SECRET_KEY`, and is never shown. Rotate it with
+  `POST /api/control/v1/admin/rotate-evaluator-key` (audited).
+- **Classification.** The worker sends a turn only to evaluators its data classification allows (see *Shared
+  control plane*), so the gateway's control guard does not decide these calls again. Each call names the turn it
+  judges (`x-eval-turn-id`, `x-eval-session-id`) and is recorded in the decision ledger as `runtime: evaluation`,
+  with the evaluator model and the turn's classification, never its text. These rows don't change the agent's own
+  governance status.
+- **No direct fallback.** Without `EVAL_GATEWAY_URL`, `EVAL_GATEWAY_ADMIN_KEY` and `EVAL_SECRET_KEY`, evaluations are
+  skipped with `gateway_not_configured`. While the gateway is down, they wait and are judged once it answers. A call
+  the gateway refuses becomes that evaluator's error judgement, with the reason.
+- **Metrics.** A judgement's `judge_metrics` hold the latency measured by the platform, the prompt and completion
+  tokens, and the model that answered (`via: gateway`); Ollama's own load and eval timings aren't available
+  through the gateway.
+- **Scope.** Benchmark runs, benchmark judging and the tier sweep still call models directly. Only listing local
+  models and unloading one between evaluators talk to Ollama directly, and they send no turn data.
+
 ### Data sharing and operational notes
 
 - Choosing a registered **enterprise model** as an evaluator sends that agent's live conversations to its
@@ -233,6 +259,30 @@ Hosted agents appear under **Agents** with a `hosted` badge, and their pages gai
 tabs. Connectors, the org baseline policy and the audit log live under **Harness**. See
 [`harness/README.md`](harness/README.md) for the spec reference, policies, connectors, the governance lifecycle and
 the documented parity differences from the script agents.
+
+## Shared control plane
+
+One set of rules governs every agent, hosted or external, whichever team built it. The platform team runs the
+**control plane**; the hosted-agent team and the specialist teams that build external agents all live under it.
+
+| Control | Hosted agents | External agents |
+|---|---|---|
+| Data classification (agent level, caller label, `classify_as` policies) | in the hosted runtime, per request | at the gateway, per model call |
+| Allowed providers per classification, policy fallbacks | same rules, same code (`app/control/`) | same rules, same code, applied by the gateway's control guard |
+| Org `pii` / `pattern_guard` policies, per-turn budgets | yes | yes (on outgoing messages; budgets per turn id) |
+| Shared task catalog routing | `rules: catalog` routers | `POST /api/control/v1/route` (the reference router's default) |
+| Registered connectors | declared in the spec | `POST /api/control/v1/connectors/{name}/tools/{tool}`, per-agent allowlist |
+| Decision ledger, audit | yes | yes - each agent's **Governance** tab |
+
+- **Every external agent's model call goes through the gateway**, whose control guard (`gateway/control_guard.py`)
+  asks the platform for a decision first: allow, substitute the agent's local policy fallback, redact, or refuse.
+  It fails closed when the platform does not answer.
+- **Enforcement mode.** `enforce` (the default, and the org minimum `min_external_enforcement` ships as `enforce`)
+  applies decisions; `monitor` only records what would have happened.
+- **Bypasses show up.** Each turn reports how many model calls it made (`llm_calls`); a turn whose calls the
+  control plane never decided - a direct provider call - is marked `ungoverned`, and so is its agent on the Agents
+  list. Lock provider endpoints down to the gateway as well (see `gateway/README.md`, "Deployment").
+- **Reference agents** call models only through the gateway; their credentials come from the environment.
 
 ## How scoring works
 
@@ -367,7 +417,7 @@ environment on every gateway call.
 |---|---|---|---|
 | `HOST` | `127.0.0.1` | `make run` | Interface uvicorn binds to |
 | `PORT` | `8000` | `make run` | Port serving the API and the built UI |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Benchmarks, Playground chatbot | Where Ollama listens; also passed as `--ollama-url` to a spawned chatbot |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | Benchmarks | Where Ollama listens |
 | `EVAL_DB_PATH` | `data/eval_platform.db` | Always | SQLite file (created and migrated on start) |
 | `EVAL_FRONTEND_DIST` | `frontend/dist` | `make run` | Built SPA directory served by FastAPI |
 | `EVAL_REQUEST_TIMEOUT_S` | `300` | Benchmarks | Per-request timeout (can be overridden per run) |
@@ -377,8 +427,10 @@ environment on every gateway call.
 | `EVAL_PROVIDER_BACKOFF_S` | `1.0` | Enterprise models | Starting provider-retry backoff; doubles each attempt, capped at 30 s (or the provider's `Retry-After`) |
 | `EVAL_SECRET_KEY` | unset (Playground off) | **Playground** | Any non-empty passphrase; encrypts each playground-eligible agent's stored ingest token and gateway key |
 | `EVAL_PLATFORM_SELF_URL` | `http://127.0.0.1:8000` | **Playground** | This backend's address, passed as `--platform-url` to every spawned agent |
-| `EVAL_GATEWAY_URL` | unset (gateway sync off) | **Gateway**, Playground reasoning/router | LiteLLM gateway address (e.g. `http://localhost:4000`); syncs model groups, mints virtual keys, passed as `--gateway-url` |
-| `EVAL_GATEWAY_ADMIN_KEY` | unset (sync skipped) | **Gateway**, Playground reasoning/router | `proxy_admin` gateway key for `/model/new` and `/key/generate` (see `gateway/README.md`); never the master key |
+| `EVAL_GATEWAY_URL` | unset (gateway sync off) | **Gateway**, every Playground spawn | LiteLLM gateway address (e.g. `http://localhost:4000`); syncs model groups, mints virtual keys, passed as `--gateway-url` |
+| `EVAL_GATEWAY_ADMIN_KEY` | unset (sync skipped) | **Gateway**, every Playground spawn | `proxy_admin` gateway key for `/model/new` and `/key/generate` (see `gateway/README.md`); never the master key |
+| `EVAL_CONTROL_TOKEN` | unset (decisions refused) | **Control plane** | Shared secret the gateway's control guard presents to `/api/control/v1/decide`; the same value as the gateway's `EVAL_CONTROL_TOKEN` |
+| `EVAL_CONTROL_UNMANAGED_KEYS` | `deny` | Control plane | What happens to a call made with a gateway key that identifies no agent: `deny`, or `monitor` (allowed and recorded) while migrating keys |
 | `EVAL_GATEWAY_SYNC_TIMEOUT_S` | `5.0` | Gateway | Timeout for each backend-to-gateway admin call |
 | `EVAL_OTEL_ENDPOINT` | unset (tracing off) | **OTel traces** | OTLP gRPC collector (e.g. `http://localhost:4317`) for the backend's spans; also passed as `--otel-endpoint` to spawned agents |
 | `EVAL_TEMPO_BASE_URL` | unset (trace view off) | **OTel traces** | Tempo query API (e.g. `http://localhost:3200`) behind the UI's trace-tree view |
@@ -398,6 +450,10 @@ page itself (not as environment variables).
 | `DATABASE_URL` | `postgresql://postgres:litellm@localhost:5540/litellm` | Postgres for virtual keys, spend tracking and dynamic model groups (required for virtual keys) |
 | `STORE_MODEL_IN_DB` | `True` | Lets the backend create and update model groups at runtime (`/model/new`) |
 | `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `AZURE_OPENAI_API_KEY` / … | provider key | The same provider keys the backend uses; the gateway resolves `os.environ/<VAR>` from **its own** environment |
+| `EVAL_CONTROL_URL` | `http://127.0.0.1:8000` | The platform backend the control guard asks for each external call's decision |
+| `EVAL_CONTROL_TOKEN` | the backend's value | Shared secret for `/api/control/v1/decide` and `/usage` |
+| `EVAL_CONTROL_TIMEOUT_S` | `2` | How long the guard waits for a decision before failing closed |
+| `EVAL_CONTROL_FAIL_MODE` | `closed` | `open` lets calls through when the platform is down - local development only |
 
 ### Observability stack (`observability/`, `docker compose up -d`)
 
@@ -412,8 +468,14 @@ No other variables are needed. The stack exposes the OTLP collector on `:4317` (
 | Variable | Default | Purpose |
 |---|---|---|
 | `EVAL_OTEL_ENDPOINT` | unset (no spans) | Fallback for each reference agent's `--otel-endpoint` flag; a Playground spawn passes the backend's value explicitly |
+| `EVAL_AGENT_TOKEN` | unset | The agent's ingest token (instead of `--token`); a Playground spawn and a router's hand-off set it |
+| `EVAL_GATEWAY_KEY` | unset | The agent's gateway virtual key (instead of `--gateway-key`) |
+| `EVAL_GATEWAY_URL` | `http://localhost:4000` | The gateway (instead of `--gateway-url`) |
+| `EVAL_REASONING_AGENT_TOKEN` / `EVAL_REASONING_AGENT_GATEWAY_KEY` | unset | A router's reasoning hand-off target's credentials |
+| `EVAL_CHATBOT_AGENT_TOKEN` / `EVAL_CHATBOT_AGENT_GATEWAY_KEY` | unset | A router's chatbot hand-off target's credentials |
 
-Agents take everything else as CLI flags (see *Running an agent from the CLI* below). A Playground spawn runs
+Credentials go through the environment so they never appear on a command line. Agents take everything else as CLI
+flags (see *Running an agent from the CLI* below). A Playground spawn runs
 `agents/.venv/bin/python`, so run `make agents-setup` once first.
 
 ### Example: `make run` with Playground, gateway and traces
@@ -427,6 +489,8 @@ cd gateway
 export LITELLM_MASTER_KEY="sk-master-change-me"
 export DATABASE_URL="postgresql://postgres:litellm@localhost:5540/litellm"
 export STORE_MODEL_IN_DB=True
+export EVAL_CONTROL_URL="http://127.0.0.1:8000"     # the control guard asks the platform for each decision
+export EVAL_CONTROL_TOKEN="any-long-random-shared-secret"
 .venv/bin/litellm --config config.yaml --port 4000
 
 # 3. platform backend + UI, in another shell from the repo root
@@ -438,38 +502,47 @@ export EVAL_GATEWAY_ADMIN_KEY="<proxy_admin key minted from LITELLM_MASTER_KEY -
 export EVAL_OTEL_ENDPOINT="http://localhost:4317"
 export EVAL_TEMPO_BASE_URL="http://localhost:3200"
 export OLLAMA_BASE_URL="http://localhost:11434"
+export EVAL_CONTROL_TOKEN="any-long-random-shared-secret" # the same value as the gateway's
 make run                                            # http://127.0.0.1:8000
+
+# 4. once, after upgrading to the shared control plane: give every existing gateway key its agent's identity
+curl -s -X POST http://127.0.0.1:8000/api/control/v1/admin/key-metadata
 ```
 
-Without `EVAL_GATEWAY_URL` and `EVAL_GATEWAY_ADMIN_KEY`, only `chatbot`-flavor agents can be spawned:
-`reasoning` and `router` agents need a minted gateway virtual key. The `router` flavor also calls the external
-context-classifier service at the address registered as the agent's `classification` custom model
-(default `http://127.0.0.1:8765`).
+Without `EVAL_GATEWAY_URL` and `EVAL_GATEWAY_ADMIN_KEY`, no agent can be spawned: every flavor, the chatbot
+included, answers through the gateway with a minted virtual key. With catalog routing (the default) the platform
+makes a router's classification and routing calls; with `--routing rules` the router calls the
+context-classifier service itself, at the address registered as its `classification` custom model (default
+`http://127.0.0.1:8765`).
 
 ## Running an agent from the CLI
 
-The Playground builds exactly these command lines (`backend/app/core/playground_spawn.py`); you can run them
-yourself from `agents/` with `agents/.venv/bin/python -m <module> ...`. Every agent needs `--platform-url` and
-its own `--token` (the ingest token shown once at registration). The `--gateway-key` is that agent's virtual
-key: it is minted automatically when the agent is made playground-eligible, or by hand with `/key/generate`
-(see `gateway/README.md`).
+The Playground builds exactly these command lines (`backend/app/core/playground_spawn.py`), passing the
+credentials through the environment; you can run them yourself from `agents/` with
+`agents/.venv/bin/python -m <module> ...`. Every agent needs `--platform-url`, its own ingest token
+(`$EVAL_AGENT_TOKEN` or `--token`, shown once at registration) and its gateway virtual key (`$EVAL_GATEWAY_KEY` or
+`--gateway-key`): it is minted automatically when the agent is made playground-eligible, or by hand with
+`/key/generate` (see `gateway/README.md`). Every model call goes through the gateway, where the control
+plane decides it.
 
-### `chatbot` (`python -m chatbot`) - talks to Ollama directly, no gateway
+### `chatbot` (`python -m chatbot`) - one governed call per turn, through the gateway
 
 | Flag | Required | Default | Purpose |
 |---|---|---|---|
 | `--platform-url` | yes | - | Eval platform base URL |
-| `--token` | yes | - | This agent's ingest token |
-| `--model` | no | `qwen3:8b` | Ollama model that answers |
-| `--ollama-url` | no | `http://localhost:11434` | Ollama base URL |
+| `--token` | yes (or `$EVAL_AGENT_TOKEN`) | `$EVAL_AGENT_TOKEN` | This agent's ingest token; also discovers its own `default` model group |
+| `--gateway-url` | no | `$EVAL_GATEWAY_URL` or `http://localhost:4000` | Gateway base URL |
+| `--gateway-key` | yes (or `$EVAL_GATEWAY_KEY`) | `$EVAL_GATEWAY_KEY` | This agent's gateway virtual key |
+| `--data-classification` | no | unset | The classification a router handed this request off with (it can only raise the level) |
+| `--route-id` | no | unset | The control-plane route behind a hand-off |
 | `--system-prompt` | no | built-in prompt | Replaces the default system prompt |
 | `--skill NAME` | no | none | Fetches a platform skill and prepends it to the system prompt; repeatable, applied in order |
 | `--task TEXT` | no | interactive REPL | Answers this one message and exits |
 | `--otel-endpoint` | no | `$EVAL_OTEL_ENDPOINT` | OTLP gRPC endpoint for spans |
 
 ```bash
-agents/.venv/bin/python -m chatbot --platform-url http://127.0.0.1:8000 --token <TOKEN> \
-  --model qwen3:8b --task "What is the capital of Finland?"
+EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> agents/.venv/bin/python -m chatbot \
+  --platform-url http://127.0.0.1:8000 --gateway-url http://localhost:4000 --task "What is the capital of Finland?"
 ```
 
 ### `reasoning` (`python -m reasoning_agent`) - classify/plan/solve/verify through the gateway
@@ -477,11 +550,11 @@ agents/.venv/bin/python -m chatbot --platform-url http://127.0.0.1:8000 --token 
 | Flag | Required | Default | Purpose |
 |---|---|---|---|
 | `--platform-url` | yes | - | Eval platform base URL |
-| `--token` | yes | - | This agent's ingest token; also used to discover its own model groups |
+| `--token` | yes (or `$EVAL_AGENT_TOKEN`) | `$EVAL_AGENT_TOKEN` | This agent's ingest token; also used to discover its own model groups |
 | `--problem TEXT` / `--task TEXT` / `--suite FILE` | one of them | - | One problem (`--task` is an alias), or replay a suite's reasoning cases |
-| `--gateway-url` | no | `http://localhost:4000` | Gateway base URL |
-| `--gateway-key` | yes, unless `--model` | - | This agent's gateway virtual key |
-| `--model` | no | unset | Uses this one literal model for all calls and skips the gateway (local testing only) |
+| `--gateway-url` | no | `$EVAL_GATEWAY_URL` or `http://localhost:4000` | Gateway base URL |
+| `--gateway-key` | yes (or `$EVAL_GATEWAY_KEY`) | `$EVAL_GATEWAY_KEY` | This agent's gateway virtual key |
+| `--data-classification` / `--route-id` | no | unset | What a router handed this problem off with |
 | `--reasoning-model-group` | no | discovered | Overrides the plan/verify gateway group |
 | `--generation-model-group` | no | discovered | Overrides the solve gateway group |
 | `--classification-model-group` | no | discovered | Overrides the classify gateway group |
@@ -493,41 +566,45 @@ agents/.venv/bin/python -m chatbot --platform-url http://127.0.0.1:8000 --token 
 | `--otel-endpoint` | no | `$EVAL_OTEL_ENDPOINT` | OTLP gRPC endpoint for spans |
 
 ```bash
-agents/.venv/bin/python -m reasoning_agent --platform-url http://127.0.0.1:8000 --token <TOKEN> \
-  --gateway-url http://localhost:4000 --gateway-key <VIRTUAL_KEY> --task "Evaluate the integral of 3x^2 from 0 to 2"
+EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> agents/.venv/bin/python -m reasoning_agent \
+  --platform-url http://127.0.0.1:8000 --gateway-url http://localhost:4000 \
+  --task "Evaluate the integral of 3x^2 from 0 to 2"
 ```
 
-### `router` (`python -m classifier_router_agent`) - classify, route, then short-circuit or hand off
+### `router` (`python -m classifier_router_agent`) - route by the shared task catalog, then short-circuit or hand off
 
 | Flag | Required | Default | Purpose |
 |---|---|---|---|
 | `--platform-url` | yes | - | Eval platform base URL |
-| `--token` | yes | - | This router's ingest token; also used to discover its routing group and classifier URL |
+| `--token` | yes (or `$EVAL_AGENT_TOKEN`) | `$EVAL_AGENT_TOKEN` | This router's ingest token; also used to discover its routing group and classifier URL |
 | `--problem TEXT` / `--task TEXT` | one of them | - | The problem to route and answer (`--task` is an alias) |
-| `--gateway-url` | no | `http://localhost:4000` | Gateway base URL |
-| `--gateway-key` | yes | - | This router's gateway virtual key |
+| `--routing` | no | `catalog` | `catalog`: the platform's shared task catalog decides the route; `rules`: classify, routing call, `routes.yaml` through the `routing-rules` connector |
+| `--gateway-url` | no | `$EVAL_GATEWAY_URL` or `http://localhost:4000` | Gateway base URL |
+| `--gateway-key` | with `--routing rules` | `$EVAL_GATEWAY_KEY` | This router's gateway virtual key |
 | `--routing-model-group` | no | discovered | Overrides the routing-call gateway group |
 | `--routing-fallback-group` | no | unset | Fallback group for the routing call |
 | `--classifier-url` | no | discovered, else `http://127.0.0.1:8765` | Overrides the context-classifier service address |
-| `--reasoning-agent-token` | for reasoning hand-offs | unset | Ingest token of the reasoning agent it hands off to |
-| `--reasoning-agent-gateway-key` | for reasoning hand-offs | unset | Gateway virtual key of that reasoning agent |
-| `--chatbot-agent-token` | for chatbot hand-offs | unset | Ingest token of the chatbot agent it hands off to |
-| `--chatbot-agent-ollama-url` | no | `http://localhost:11434` | Ollama URL the chatbot hand-off is spawned with |
+| `--reasoning-agent-token` | for reasoning hand-offs | `$EVAL_REASONING_AGENT_TOKEN` | Ingest token of the reasoning agent it hands off to |
+| `--reasoning-agent-gateway-key` | for reasoning hand-offs | `$EVAL_REASONING_AGENT_GATEWAY_KEY` | Gateway virtual key of that reasoning agent |
+| `--chatbot-agent-token` | for chatbot hand-offs | `$EVAL_CHATBOT_AGENT_TOKEN` | Ingest token of the chatbot agent it hands off to |
+| `--chatbot-agent-gateway-key` | for chatbot hand-offs | `$EVAL_CHATBOT_AGENT_GATEWAY_KEY` | Gateway virtual key of that chatbot agent |
 | `--system-prompt` | no | unset | Extra instructions appended to the built-in routing prompt |
 | `--skill NAME` | no | none | Fetches a platform skill and adds it to those extra instructions; repeatable |
 | `--otel-endpoint` | no | `$EVAL_OTEL_ENDPOINT` | OTLP gRPC endpoint for spans; also forwarded to the hand-off subprocess |
 
 ```bash
-agents/.venv/bin/python -m classifier_router_agent --platform-url http://127.0.0.1:8000 --token <ROUTER_TOKEN> \
-  --gateway-url http://localhost:4000 --gateway-key <ROUTER_VIRTUAL_KEY> \
-  --reasoning-agent-token <REASONING_TOKEN> --reasoning-agent-gateway-key <REASONING_VIRTUAL_KEY> \
-  --chatbot-agent-token <CHATBOT_TOKEN> \
-  --task "What is the capital of Finland?"
+EVAL_AGENT_TOKEN=<ROUTER_TOKEN> \
+EVAL_REASONING_AGENT_TOKEN=<REASONING_TOKEN> EVAL_REASONING_AGENT_GATEWAY_KEY=<REASONING_VIRTUAL_KEY> \
+EVAL_CHATBOT_AGENT_TOKEN=<CHATBOT_TOKEN> EVAL_CHATBOT_AGENT_GATEWAY_KEY=<CHATBOT_VIRTUAL_KEY> \
+  agents/.venv/bin/python -m classifier_router_agent --platform-url http://127.0.0.1:8000 \
+  --gateway-url http://localhost:4000 --task "What is the capital of Finland?"
 ```
 
-A hand-off kind's flags may be left out if no routing rule can choose that kind. If a turn does route to a kind
-whose flags are missing, it ends in a visible error instead of misrouting. A Playground spawn fills these flags in
-from the router's configured hand-off agents, which must themselves be playground-eligible.
+A hand-off kind's credentials may be left out if no route can choose that kind. If a turn does route to a kind
+whose credentials are missing, it ends in a visible error instead of misrouting. The router passes the request's
+data classification and the route id to the child, so the child is classified at least as strictly. A Playground
+spawn fills the credentials in from the router's configured hand-off agents, which must themselves be
+playground-eligible.
 
 **Provider API keys are not configured here.** Register a provider on the Providers page by the *name* of the
 environment variable that holds its key (commonly `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `AZURE_OPENAI_API_KEY`),

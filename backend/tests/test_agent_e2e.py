@@ -56,7 +56,7 @@ def _wait_until(predicate, timeout=15.0, interval=0.05):
     raise AssertionError("condition was not met in time")
 
 
-def test_full_agent_evaluation_lifecycle(settings, file_session_factory, monkeypatch):
+def test_full_agent_evaluation_lifecycle(settings, file_session_factory, monkeypatch, eval_gateway):
     monkeypatch.delenv("MISSING_KEY", raising=False)  # the cloud evaluator's key is deliberately never set
     fake = FakeOllama(
         [make_tag("author:1"), make_tag("judge:1"), make_tag("bench:1")], _agent_aware_responder(), chunk_delay_s=0.1
@@ -73,7 +73,9 @@ def test_full_agent_evaluation_lifecycle(settings, file_session_factory, monkeyp
         repo.add_registered_model(s, provider.id, "gpt-4o")
         s.commit()
 
-    app = create_app(settings, ollama=fake, session_factory=file_session_factory)
+    # route-live-evaluation-through-gateway: live judging goes through the (fake) gateway
+    app = create_app(eval_gateway.settings(settings), ollama=fake, session_factory=file_session_factory,
+                     eval_gateway_transport=eval_gateway.transport)
     with TestClient(app) as client:
         # ---- register, rotate token
         r = client.post(
@@ -178,7 +180,7 @@ def _turn_events(ext: str) -> list[dict]:
     ]
 
 
-def test_a_continuously_chatting_agent_still_gets_evaluated(settings, file_session_factory):
+def test_a_continuously_chatting_agent_still_gets_evaluated(settings, file_session_factory, eval_gateway):
     """Reproduces the reported bug end to end through the real ingest API and the real background evaluation
     worker: an agent that keeps getting new turns (like someone actively testing a chatbot) must not have that
     ongoing activity block evaluation of its already-finished turns forever - only an actually in-flight turn
@@ -187,7 +189,9 @@ def test_a_continuously_chatting_agent_still_gets_evaluated(settings, file_sessi
     shape of someone actively chatting with it) would never get anything evaluated, which defeats the point of
     evaluating *live* traffic. The fix only defers while the agent has a turn actually open (in flight)."""
     fake = FakeOllama([make_tag("author:1"), make_tag("judge:1")], _agent_aware_responder())
-    app = create_app(settings, ollama=fake, session_factory=file_session_factory)
+    # route-live-evaluation-through-gateway: live judging goes through the (fake) gateway
+    app = create_app(eval_gateway.settings(settings), ollama=fake, session_factory=file_session_factory,
+                     eval_gateway_transport=eval_gateway.transport)
     with TestClient(app) as client:
         r = client.post(
             "/api/agents",

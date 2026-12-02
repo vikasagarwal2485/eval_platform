@@ -187,6 +187,17 @@ def _delete_group(client: httpx.Client, group_name: str) -> SyncResult:
         return SyncResult("error", f"gateway request failed: {exc}")
 
 
+def effective_declared_models(agent) -> dict[str, Any]:
+    """`agent.declared_models` plus, for an external agent, each policy fallback under its implicit key
+    `<key>__policy` (add-shared-control-plane D4) - exactly the key a hosted spec's inline `policy_fallback` gets, so
+    the gateway group (`<slug>__<key>__policy`) and the scoped key are the same for both runtimes."""
+    out = dict(getattr(agent, "declared_models", None) or {})
+    if (getattr(agent, "runtime", None) or "external") != "hosted":
+        for key, ref in (getattr(agent, "policy_fallbacks", None) or {}).items():
+            out[f"{key}__policy"] = ref
+    return out
+
+
 def agent_gateway_group_names(session: Session, agent: Agent) -> list[str]:
     """Every gateway model group `agent` currently has (or would have) a deployment for - primary
     plus fallback, for every declared task type that resolves to a gateway-routable provider
@@ -195,7 +206,7 @@ def agent_gateway_group_names(session: Session, agent: Agent) -> list[str]:
     agent's own currently-synced model groups")."""
     slug = agent_slug(agent.name)
     names: list[str] = []
-    for task_type, entry in (agent.declared_models or {}).items():
+    for task_type, entry in effective_declared_models(agent).items():
         ref = declared_model_ref(entry)
         if custom_kind_endpoint(session, ref) is not None:
             continue
@@ -357,7 +368,62 @@ def _delete_existing_key_by_alias(gateway_url: str, admin_key: str, alias: str, 
         logger.warning("could not pre-delete gateway key alias %r before re-minting: %s", alias, exc)
 
 
-def mint_virtual_key(session: Session, agent: Agent, settings: Settings) -> MintResult:
+def key_metadata(agent) -> dict[str, Any]:
+    """What a virtual key carries so the gateway's control guard knows whose call it is (add-shared-control-plane
+    D3): a hosted key is marked as already enforced by the harness."""
+    return {"agent_id": agent.id, "agent_slug": agent_slug(agent.name),
+            "runtime": getattr(agent, "runtime", None) or "external"}
+
+
+def _update_alias(client: httpx.Client, alias: str, wanted: dict[str, Any], out: dict[str, Any]) -> dict[str, Any]:
+    """Sets `wanted` on every key under `alias`, recording the outcome in `out` (returned unchanged otherwise)."""
+    try:
+        resp = client.get("/key/list", params={"key_alias": alias, "return_full_object": "true"})
+        resp.raise_for_status()
+        keys = [k for k in resp.json().get("keys", []) if isinstance(k, dict) and k.get("key_alias") == alias]
+        if not keys:
+            out["missing"].append(alias)
+        for key in keys:
+            current = key.get("metadata") or {}
+            if all(current.get(k) == v for k, v in wanted.items()):
+                out["unchanged"].append(alias)
+                continue
+            upd = client.post("/key/update", json={"key": key["token"], "metadata": {**current, **wanted}})
+            upd.raise_for_status()
+            out["updated"].append(alias)
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        out["errors"][alias] = str(exc)
+    return {}
+
+
+def update_key_metadata(session: Session, settings: Settings) -> dict[str, Any]:
+    """Brings every agent's existing virtual key up to date with `key_metadata` (add-shared-control-plane task 2.4):
+    finds each agent's key by its alias (`/key/list`) and sets its metadata with `/key/update` when it differs.
+    Idempotent: a rerun updates nothing. Returns `{"updated": [...], "unchanged": [...], "missing": [...],
+    "errors": {...}}`, or `{"skipped": reason}` without a gateway. Never raises."""
+    from sqlalchemy import select
+
+    if not settings.gateway_url:
+        return {"skipped": "no gateway configured (EVAL_GATEWAY_URL unset)"}
+    admin_key = os.environ.get("EVAL_GATEWAY_ADMIN_KEY")
+    if not admin_key:
+        return {"skipped": "no gateway admin credential configured"}
+    out: dict[str, Any] = {"updated": [], "unchanged": [], "missing": [], "errors": {}}
+    try:
+        client = httpx.Client(base_url=settings.gateway_url, timeout=settings.gateway_sync_timeout_s,
+                              headers={"Authorization": f"Bearer {admin_key}"})
+    except Exception as exc:  # noqa: BLE001
+        return {"skipped": f"could not reach gateway: {exc}"}
+    with client:
+        for agent in session.scalars(select(Agent).order_by(Agent.id)):
+            alias = agent_slug(agent.name)
+            if agent.control_key_enc is not None:
+                _update_alias(client, f"{alias}__control", {**key_metadata(agent), "runtime": "control"}, out)
+            _update_alias(client, alias, key_metadata(agent), out)
+    return out
+
+
+def mint_virtual_key(session: Session, agent: Agent, settings: Settings, *, control: bool = False) -> MintResult:
     """Mints a gateway virtual key scoped to `agent`'s current gateway-routable groups
     (`agent_gateway_group_names`) - the automation `gateway/README.md` previously documented as a
     manual `curl .../key/generate` an operator ran by hand (`add-agent-playground`). `"skipped"`
@@ -374,14 +440,17 @@ def mint_virtual_key(session: Session, agent: Agent, settings: Settings) -> Mint
     if not admin_key:
         return MintResult("skipped", detail="no gateway admin credential configured")
 
-    alias = agent_slug(agent.name)
+    # add-shared-control-plane D8: a router's platform-held control key - its own alias, and marked `control` so the
+    # gateway guard knows its calls were decided in-process by the platform (they never leave the backend).
+    alias = f"{agent_slug(agent.name)}__control" if control else agent_slug(agent.name)
     _delete_existing_key_by_alias(settings.gateway_url, admin_key, alias, settings.gateway_sync_timeout_s)
 
     groups = agent_gateway_group_names(session, agent)
+    metadata = {**key_metadata(agent), "runtime": "control"} if control else key_metadata(agent)
     try:
         resp = httpx.post(
             f"{settings.gateway_url.rstrip('/')}/key/generate",
-            json={"models": groups, "key_alias": alias},
+            json={"models": groups, "key_alias": alias, "metadata": metadata},
             headers={"Authorization": f"Bearer {admin_key}"},
             timeout=settings.gateway_sync_timeout_s,
         )
@@ -433,7 +502,7 @@ def sync_agent_model_groups(
         return {"*": SyncResult("error", f"could not reach gateway: {exc}").as_dict()}
 
     try:
-        current = agent.declared_models or {}
+        current = effective_declared_models(agent)
         previous = previous_declared_models or {}
         removed_task_types = set(previous) - set(current)
         for task_type in removed_task_types:
@@ -508,3 +577,111 @@ def list_model_group_names(settings: Settings) -> list[str] | None:
             return sorted({e.get("model_name") for e in resp.json().get("data", []) if e.get("model_name")})
     except Exception:  # noqa: BLE001 - a report, never a failure
         return None
+
+
+# ---------------------------------------------------------------- the platform's evaluator (route-live-evaluation-
+# through-gateway, design.md D2): one gateway group per evaluator model reference, `eval__<readable slug>-<hash>`.
+EVALUATOR_GROUP_PREFIX = "eval__"
+EVALUATOR_GROUP_TTL_S = 600.0
+_evaluator_groups: dict[tuple[str, str], tuple[dict[str, Any], float]] = {}  # (gateway, group) -> (params, at)
+
+
+def evaluator_group_name(ref: str) -> str:
+    """The evaluator group for model reference `ref`: a readable slug plus a short hash of the exact reference, so two
+    references that fold to the same slug ("a:b" and "a.b") never share a group."""
+    import hashlib
+
+    slug = _SLUG_RE.sub("-", ref.lower().lstrip("@")).strip("-") or "model"
+    return f"{EVALUATOR_GROUP_PREFIX}{slug}-{hashlib.sha1(ref.encode()).hexdigest()[:4]}"
+
+
+def _admin_client(settings: Settings) -> httpx.Client | None:
+    admin_key = os.environ.get("EVAL_GATEWAY_ADMIN_KEY")
+    if not settings.gateway_url or not admin_key:
+        return None
+    return httpx.Client(base_url=settings.gateway_url, timeout=settings.gateway_sync_timeout_s,
+                        headers={"Authorization": f"Bearer {admin_key}"})
+
+
+def ensure_evaluator_group(session: Session, ref: str, settings: Settings) -> tuple[str, SyncResult]:
+    """Makes sure the gateway has `ref`'s evaluator group, routed exactly as an agent's group for the same reference
+    (`to_litellm_params`). Idempotent, and remembered per process for `EVALUATOR_GROUP_TTL_S`, so a tick costs one
+    gateway call per evaluator model at most. Returns `(group name, result)`; never raises."""
+    import time
+
+    group = evaluator_group_name(ref)
+    try:
+        params = to_litellm_params(session, ref, None, settings)
+    except ValueError as exc:
+        return group, SyncResult("error", str(exc))
+    cache_key = (settings.gateway_url or "", group)
+    hit = _evaluator_groups.get(cache_key)
+    if hit and hit[0] == params and time.monotonic() - hit[1] < EVALUATOR_GROUP_TTL_S:
+        return group, SyncResult("ok")
+    client = _admin_client(settings)
+    if client is None:
+        return group, SyncResult("skipped", "no gateway or gateway admin credential configured")
+    with client:
+        result = _upsert_group(client, group, params)
+    if result.status == "ok":
+        _evaluator_groups[cache_key] = (params, time.monotonic())
+    return group, result
+
+
+def forget_evaluator_groups() -> None:
+    """Clears the per-process cache (tests, or after a gateway reset)."""
+    _evaluator_groups.clear()
+
+
+# ---------------------------------------------------------------- the platform evaluator key (D3)
+EVALUATOR_KEY_ALIAS = "platform-evaluator"
+EVALUATOR_KEY_METADATA = {"runtime": "evaluation", "owner": "platform"}
+
+
+def evaluator_group_names_in_gateway(client: httpx.Client) -> list[str]:
+    resp = client.get("/model/info")
+    resp.raise_for_status()
+    return sorted({e.get("model_name") for e in resp.json().get("data", [])
+                   if str(e.get("model_name") or "").startswith(EVALUATOR_GROUP_PREFIX)})
+
+
+def mint_evaluator_key(settings: Settings, groups: list[str]) -> MintResult:
+    """Mints the platform evaluator key, scoped to `groups` (the evaluator groups) and marked `runtime: evaluation`,
+    replacing any previous key under its alias. Never raises."""
+    admin_key = os.environ.get("EVAL_GATEWAY_ADMIN_KEY")
+    if not settings.gateway_url or not admin_key:
+        return MintResult("skipped", detail="no gateway or gateway admin credential configured")
+    _delete_existing_key_by_alias(settings.gateway_url, admin_key, EVALUATOR_KEY_ALIAS, settings.gateway_sync_timeout_s)
+    try:
+        resp = httpx.post(f"{settings.gateway_url.rstrip('/')}/key/generate",
+                          json={"models": sorted(groups), "key_alias": EVALUATOR_KEY_ALIAS,
+                                "metadata": dict(EVALUATOR_KEY_METADATA)},
+                          headers={"Authorization": f"Bearer {admin_key}"}, timeout=settings.gateway_sync_timeout_s)
+        resp.raise_for_status()
+        key = resp.json().get("key")
+        return MintResult("ok", key=key) if key else MintResult("error", detail="gateway response had no 'key' field")
+    except httpx.HTTPError as exc:
+        return MintResult("error", detail=f"gateway request failed: {exc}")
+
+
+def scope_evaluator_key(settings: Settings, groups: list[str]) -> SyncResult:
+    """Sets the evaluator key's allowed models to exactly `groups` (`/key/update`), so it can reach only evaluator
+    groups - including one just created. Never raises."""
+    client = _admin_client(settings)
+    if client is None:
+        return SyncResult("skipped", "no gateway or gateway admin credential configured")
+    try:
+        with client:
+            resp = client.get("/key/list", params={"key_alias": EVALUATOR_KEY_ALIAS, "return_full_object": "true"})
+            resp.raise_for_status()
+            keys = [k for k in resp.json().get("keys", [])
+                    if isinstance(k, dict) and k.get("key_alias") == EVALUATOR_KEY_ALIAS]
+            if not keys:
+                return SyncResult("error", f"no gateway key with alias '{EVALUATOR_KEY_ALIAS}'")
+            for k in keys:
+                if sorted(k.get("models") or []) != sorted(groups):
+                    upd = client.post("/key/update", json={"key": k["token"], "models": sorted(groups)})
+                    upd.raise_for_status()
+        return SyncResult("ok")
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        return SyncResult("error", f"gateway request failed: {exc}")

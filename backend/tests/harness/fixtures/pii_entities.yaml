@@ -1,0 +1,349 @@
+# add-pii-entity-detection (design.md D7): labeled English snippets for the `person` / `address` detector.
+# Each case lists the exact text of every name (`person`) and postal address (`address`) in it; a case with
+# `must_not_match: true` must produce no detection at all. Extend this with real (anonymised) traffic samples over time.
+cases:
+  # ---------------------------------------------------------------- support / billing, with names
+  - text: "I am Alberto and i got charged twice in last invoice ABC-202611 and not refunded. Can you handle this case?"
+    person: [Alberto]
+  # self-introduced names the small model doesn't know, or reads as places
+  - text: "I am Sofia and i got charged twice in last invoice ABC-202611 and not refunded. Can you handle this case?"
+    person: [Sofia]
+  - text: "Hi, I'm Georgia, my order is late."
+    person: [Georgia]
+  - text: "I am Canadian and was charged twice for the same order."
+    must_not_match: true
+  - text: "I Am Stuck On Login Page"
+    must_not_match: true
+  - text: "Hi, my name is Sarah Connor and I can't log in to my account."
+    person: [Sarah Connor]
+  - text: "This is Priya from the finance team, the March invoice is wrong."
+    person: [Priya]
+  - text: "hello im maria, my order never arrived"
+    person: [maria]
+  - text: "i'm alberto, my card was charged twice"
+    person: [alberto]
+  - text: "hi, i am priya sharma and need help with a refund"
+    person: [priya sharma]
+  - text: "Please cancel the subscription for John Smith, he left the company."
+    person: [John Smith]
+  - text: "Can you ask Mr. Patel to call me back about the contract?"
+    person: [Patel]
+  - text: "Dr. Elena Garcia approved the reimbursement yesterday."
+    person: [Elena Garcia]
+  - text: "My manager, David Chen, needs access to the billing dashboard."
+    person: [David Chen]
+  - text: "Thanks,\nMaria"
+    person: [Maria]
+  - text: "Regards,\nTom Baker"
+    person: [Tom Baker]
+  - text: "Kind regards,\nAisha Khan"
+    person: [Aisha Khan]
+  - text: "The refund was promised by Michael on the phone last week."
+    person: [Michael]
+  - text: "Ms Johnson in HR said my leave request was approved."
+    person: [Johnson]
+  - text: "I spoke with Anna Kowalski from your support team and she said it was fixed."
+    person: [Anna Kowalski]
+  - text: "Please send the payslip to Rahul Verma instead."
+    person: [Rahul Verma]
+  - text: "my name is ji-woo park and my parcel is lost"
+    person: [ji-woo park]
+  - text: "Call me Bob, everyone does. Anyway the app keeps crashing."
+    person: [Bob]
+  - text: "Oliver Twist was charged for an annual plan he never signed up for."
+    person: [Oliver Twist]
+  - text: "The account belongs to my wife, Emily Watson."
+    person: [Emily Watson]
+  - text: "Hi team, Lucas here. The export to CSV fails every time."
+    person: [Lucas]
+  - text: "Can you add Fatima Al-Sayed as a second account holder?"
+    person: [Fatima Al-Sayed]
+  - text: "I am Rose and I want to close my account."
+    person: [Rose]
+  - text: "This is Bill from accounts payable."
+    person: [Bill]
+  - text: "Hi, I'm Mark. Two invoices were raised for the same order."
+    person: [Mark]
+  - text: "Prof. Hiroshi Tanaka needs a copy of the receipt for his grant."
+    person: [Hiroshi Tanaka]
+  - text: "Our CEO, Satya Nadella, mentioned this feature in a keynote."
+    person: [Satya Nadella]
+  - text: "Please update the delivery name to Carlos Mendes."
+    person: [Carlos Mendes]
+  - text: "Best,\nNadia"
+    person: [Nadia]
+  - text: "Sincerely,\nGeorge Miller"
+    person: [George Miller]
+  - text: "my name is lena and i was double billed"
+    person: [lena]
+  - text: "Hello, Jessica Brown here, I need my tax invoice for 2025."
+    person: [Jessica Brown]
+  - text: "Ask Peter whether the purchase order was approved."
+    person: [Peter]
+  - text: "I booked the flight for Mrs. Thompson but the name is misspelled."
+    person: [Thompson]
+  - text: "The ticket was opened by Ahmed Hassan on Monday."
+    person: [Ahmed Hassan]
+  - text: "Is Sophie Martin still the admin on our workspace?"
+    person: [Sophie Martin]
+  - text: "this is kevin, the password reset link has expired"
+    person: [kevin]
+  - text: "Please refund Jane Doe, she was charged by mistake."
+    person: [Jane Doe]
+  - text: "Cheers,\nLiam"
+    person: [Liam]
+
+  # ---------------------------------------------------------------- addresses
+  - text: "Please ship it to 221B Baker Street, London NW1 6XE"
+    address: ["221B Baker Street, London NW1 6XE"]
+  - text: "Send to 1600 Pennsylvania Avenue NW, Washington, DC 20500"
+    address: ["1600 Pennsylvania Avenue NW, Washington, DC 20500"]
+  - text: "Deliver to Flat 3, 12 MG Road, Bengaluru 560001"
+    address: ["Flat 3, 12 MG Road, Bengaluru 560001"]
+  - text: "i live at 42 elm street"
+    address: ["42 elm street"]
+  - text: "My billing address is 350 Fifth Avenue, New York, NY 10118"
+    address: ["350 Fifth Avenue, New York, NY 10118"]
+  - text: "The office moved to 10 Downing Street"
+    address: ["10 Downing Street"]
+  - text: "Our warehouse is at 4 Industrial Way, Leeds LS11 5QR"
+    address: ["4 Industrial Way, Leeds LS11 5QR"]
+  - text: "Change my address to 77 Oak Lane, Bristol BS1 4ST"
+    address: ["77 Oak Lane, Bristol BS1 4ST"]
+  - text: "Apt 5B, 300 Main St, Springfield, IL 62701"
+    address: ["Apt 5B, 300 Main St, Springfield, IL 62701"]
+  - text: "Room 5, 22 Elm Drive, Springfield, IL 62701 is where the parcel should go"
+    address: ["Room 5, 22 Elm Drive, Springfield, IL 62701"]
+  - text: "meet at 5 Main St, Boston"
+    address: ["5 Main St, Boston"]
+  - text: "He lives at 7 St James St."
+    address: ["7 St James St."]
+  - text: "The invoice should say 1 Infinite Loop, Cupertino, CA 95014"
+    address: ["1 Infinite Loop, Cupertino, CA 95014"]
+  - text: "my zip is 94103"
+    address: ["94103"]
+  - text: "postcode SW1A 1AA please"
+    address: ["SW1A 1AA"]
+  - text: "Austin, TX 78701"
+    address: ["Austin, TX 78701"]
+  - text: "pin code 400001, Mumbai"
+    address: ["400001"]
+  - text: "The return label goes to 18 Rue Avenue, Montreal H2X 1Y4"
+    address: ["18 Rue Avenue, Montreal H2X 1Y4"]
+  - text: "Our new office: 45 Park Avenue, Suite 200, New York"
+    address: ["45 Park Avenue, Suite 200, New York"]
+  - text: "Pick up from 9 Church Road, Cambridge CB2 1TN tomorrow"
+    address: ["9 Church Road, Cambridge CB2 1TN"]
+  - text: "ship to 1234 sunset blvd los angeles"
+    address: ["1234 sunset blvd"]
+  - text: "Address: 56 Queen's Road, Brighton BN1 3XE"
+    address: ["56 Queen's Road, Brighton BN1 3XE"]
+  - text: "Send the cheque to 2/14 George Street, Sydney"
+    address: ["2/14 George Street, Sydney"]
+  - text: "The meeting is at 100 Bishopsgate, London EC2N 4AG"
+    address: ["EC2N 4AG"]
+  - text: "deliver it to 88 victoria road please"
+    address: ["88 victoria road"]
+  - text: "Postal code is K1A 0B1"
+    address: ["K1A 0B1"]
+  - text: "My new home is 3 Maple Close, Oxford OX2 6NN"
+    address: ["3 Maple Close, Oxford OX2 6NN"]
+  - text: "The billing address on file is 742 Evergreen Terrace"
+    address: ["742 Evergreen Terrace"]
+  - text: "Courier: 15 Nehru Marg, Jaipur 302001"
+    address: ["15 Nehru Marg, Jaipur 302001"]
+  - text: "Use 600 Lake Shore Drive, Chicago, IL 60611 as the shipping address"
+    address: ["600 Lake Shore Drive, Chicago, IL 60611"]
+
+  # ---------------------------------------------------------------- both
+  - text: "I am Alberto Rossi, please ship the replacement to 221B Baker Street, London NW1 6XE"
+    person: [Alberto Rossi]
+    address: ["221B Baker Street, London NW1 6XE"]
+  - text: "Hi, my name is Hannah Lee. My address is 12 Rose Lane, York YO1 7HH."
+    person: [Hannah Lee]
+    address: ["12 Rose Lane, York YO1 7HH"]
+  - text: "This is Daniel, I moved to 40 King Street, Manchester M2 4LQ last month."
+    person: [Daniel]
+    address: ["40 King Street, Manchester M2 4LQ"]
+  - text: "Send the contract to Mr. Okafor at 5 Marina Road, Lagos"
+    person: [Okafor]
+    address: ["5 Marina Road, Lagos"]
+  - text: "i'm sam, new address is 9 pine street"
+    person: [sam]
+    address: ["9 pine street"]
+
+  # ---------------------------------------------------------------- not names: products, organisations, ordinary words
+  - text: "How do I reset my password in Acme Cloud Console?"
+    must_not_match: true
+  - text: "i am happy with it"
+    must_not_match: true
+  - text: "this is urgent please"
+    must_not_match: true
+  - text: "I am not sure the invoice is right"
+    must_not_match: true
+  - text: "i am unable to login since yesterday"
+    must_not_match: true
+  - text: "I am writing about my invoice ABC-202611"
+    must_not_match: true
+  - text: "I'm sorry but this is ridiculous, the app crashed again"
+    must_not_match: true
+  - text: "This is the third time I am asking for a refund"
+    must_not_match: true
+  - text: "I am locked out of my account"
+    must_not_match: true
+  - text: "Our team uses Microsoft Teams and Slack for chat."
+    must_not_match: true
+  - text: "Does the Pro plan include the Analytics Studio?"
+    must_not_match: true
+  - text: "The Payments Gateway returned error 502."
+    must_not_match: true
+  - text: "Is there a discount for the Enterprise Suite?"
+    must_not_match: true
+  - text: "i am new here, how do I create a project?"
+    must_not_match: true
+  - text: "this is a bug in the export feature"
+    must_not_match: true
+  - text: "I am done with waiting, cancel the order"
+    must_not_match: true
+  - text: "Thanks for the quick reply!"
+    must_not_match: true
+  - text: "It's broken again after the update"
+    must_not_match: true
+  - text: "Can I pay with Apple Pay or Google Pay?"
+    must_not_match: true
+  - text: "The Help Center article about invoices is outdated."
+    must_not_match: true
+  - text: "I am charged twice every month"
+    must_not_match: true
+  - text: "i am trying to download my receipts"
+    must_not_match: true
+  - text: "This is important: the API key leaked."
+    must_not_match: true
+  - text: "My Account page shows the wrong currency."
+    must_not_match: true
+  - text: "Will the price change next year?"
+    must_not_match: true
+  - text: "Please mark this ticket as resolved."
+    must_not_match: true
+  - text: "Bill me annually instead of monthly."
+    must_not_match: true
+  - text: "Can you rose-tint the dashboard theme? Just kidding, dark mode please."
+    must_not_match: true
+
+  # ---------------------------------------------------------------- not addresses: places, numbers, IDs
+  - text: "What is the weather in London today?"
+    must_not_match: true
+  - text: "I live in Paris, France"
+    must_not_match: true
+  - text: "invoice ABC-202611 was charged twice"
+    must_not_match: true
+  - text: "order 12345 arrived late"
+    must_not_match: true
+  - text: "I paid 20 dollars on the road"
+    must_not_match: true
+  - text: "we have 3 St Patrick events this year"
+    must_not_match: true
+  - text: "Our servers are in Frankfurt and Singapore."
+    must_not_match: true
+  - text: "Do you ship to Canada?"
+    must_not_match: true
+  - text: "Reference number 560001 is not found"
+    must_not_match: true
+  - text: "The total was 94103 rupees"
+    must_not_match: true
+  - text: "I waited 5 days on the way to get this fixed"
+    must_not_match: true
+  - text: "Ticket #20500 is still open"
+    must_not_match: true
+  - text: "There are 2 ways to do this"
+    must_not_match: true
+  - text: "Is the New York office open on Sunday?"
+    must_not_match: true
+  - text: "Version 10 drive sync is slow"
+    must_not_match: true
+  - text: "I have 3 cards on my account"
+    must_not_match: true
+  - text: "We had 12 people in the Main Hall"
+    must_not_match: true
+  - text: "Error code 40001 when saving"
+    must_not_match: true
+  - text: "The flight from Delhi to Mumbai was cancelled"
+    must_not_match: true
+  - text: "Can I change my plan from 5 users to 10 users?"
+    must_not_match: true
+  - text: "Order ORD-40011 shipped to Germany"
+    must_not_match: true
+  - text: "Our EU data stays in Ireland"
+    must_not_match: true
+  - text: "Please move the deadline to 15 March"
+    must_not_match: true
+  - text: "Your app is the best in California"
+    must_not_match: true
+  - text: "Step 4 park the car in level 2"
+    must_not_match: true
+
+# ---------------------------------------------------------------- held out: written after the rules were tuned on
+# the cases above, and scored separately so the reported figures are not only the tuning set's.
+held_out:
+  - text: "Hello, I'm Giulia Bianchi and my subscription renewed without notice."
+    person: [Giulia Bianchi]
+  - text: "my name is omar and the checkout page is blank"
+    person: [omar]
+  - text: "Please let Mrs. Nakamura know the refund went through."
+    person: [Nakamura]
+  - text: "Our accountant Laura Fischer needs last year's statements."
+    person: [Laura Fischer]
+  - text: "Thank you,\nArjun Mehta"
+    person: [Arjun Mehta]
+  - text: "hey this is chloe, i can't upload files"
+    person: [chloe]
+  - text: "Can Ethan Wright get admin rights on the workspace?"
+    person: [Ethan Wright]
+  - text: "Dr Wei Zhang said the integration broke after the update."
+    person: [Wei Zhang]
+  - text: "I am Isabella and the discount code didn't apply."
+    person: [Isabella]
+  - text: "Forward this to Noah Williams in procurement."
+    person: [Noah Williams]
+  - text: "Please send the replacement to 14 Hill Street, Edinburgh EH2 3JP"
+    address: ["14 Hill Street, Edinburgh EH2 3JP"]
+  - text: "New address: 2200 Mission St, San Francisco, CA 94110"
+    address: ["2200 Mission St, San Francisco, CA 94110"]
+  - text: "Ship to 31 Brigade Road, Bengaluru 560025"
+    address: ["31 Brigade Road, Bengaluru 560025"]
+  - text: "i moved to 8 willow avenue last week"
+    address: ["8 willow avenue"]
+  - text: "Our office is Suite 400, 1 Market Square, Belfast BT1 4AA"
+    address: ["Suite 400, 1 Market Square, Belfast BT1 4AA"]
+  - text: "Hi, I'm Grace Kim, please update my address to 19 Cedar Road, Leeds LS6 2AB"
+    person: [Grace Kim]
+    address: ["19 Cedar Road, Leeds LS6 2AB"]
+  - text: "This is Victor, the parcel for 6 Station Road never arrived"
+    person: [Victor]
+    address: ["6 Station Road"]
+  - text: "i am really frustrated with the support"
+    must_not_match: true
+  - text: "This is unacceptable, I was billed for 3 seats"
+    must_not_match: true
+  - text: "How do I connect Salesforce to the Reporting Hub?"
+    must_not_match: true
+  - text: "I'm interested in the annual plan"
+    must_not_match: true
+  - text: "Do you have a data centre in Sydney or Melbourne?"
+    must_not_match: true
+  - text: "Invoice INV-2026-0042 is overdue"
+    must_not_match: true
+  - text: "The report shows 75001 active users"
+    must_not_match: true
+  - text: "It's working now, thanks!"
+    must_not_match: true
+  - text: "Can you explain the difference between Basic and Premium?"
+    must_not_match: true
+  - text: "I am in Toronto this week, does that affect billing?"
+    must_not_match: true
+  - text: "We took 3 wrong turns on the road map planning"
+    must_not_match: true
+  - text: "Grant me access to the billing page"
+    must_not_match: true
+  - text: "this is my second request about the duplicate charge"
+    must_not_match: true

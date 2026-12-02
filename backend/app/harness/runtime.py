@@ -55,7 +55,7 @@ from app.harness.recorder import TurnRecorder
 from app.harness.spec import TIERS, AgentSpec, RouterDriver, tier_key
 from app.harness.tiering.difficulty import estimate_difficulty
 from app.harness.tiering.selection import HISTORY_WINDOW, effective_ceiling
-from app.models import Agent, AgentSpecRevision, HarnessRun, utcnow
+from app.models import Agent, AgentSpecRevision, ControlDecision, HarnessRun, utcnow
 from app.schemas import declared_model_fallback_ref, declared_model_ref
 
 log = logging.getLogger(__name__)
@@ -615,6 +615,14 @@ class HarnessRuntime:
             row.data_classification = request_class.level
             row.classification_reasons = request_class.as_dict()
             row.ended_at = utcnow()
+            # add-shared-control-plane (design.md D2, D9): this run's decisions, in the ledger external calls use
+            for entry in ctx.control_log:
+                session.add(ControlDecision(
+                    agent_id=plan.agent_id, runtime="hosted", kind="model", turn_external_id=turn_ext,
+                    session_external_id=sid, group=entry["group"], model=entry["model"], decision=entry["decision"],
+                    mode="harness", code=entry["code"], reason=entry["reason"],
+                    classification=request_class.level, reasons=request_class.as_dict(),
+                    policies=entry["records"], baseline_version=plan.baseline_version, ts=utcnow()))
             session.commit()
         self.hub.publish(
             agent_channel(plan.agent_id),

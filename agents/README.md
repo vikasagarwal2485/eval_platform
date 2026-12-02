@@ -4,19 +4,61 @@ Small, runnable agents that demonstrate the live-agent-evaluation loop end to en
 platform, stream every interaction into it over the [agent SDK](eval_agent_sdk/__init__.py), and get evaluated by
 a model that never produced their answers.
 
-- **`chatbot.py`** - a REPL chatbot over one local Ollama model. Each exchange is one turn with one LLM span.
+- **`chatbot.py`** - a REPL chatbot answering through the shared gateway on its own `default` model group. Each
+  exchange is one turn with one LLM span, plus one span per connector tool call. The chatbot offers the model the
+  connector tools its registration allows (its connector allowlist, e.g. `kb-search`) as function tools, and calls
+  each through the platform (`--tools off` disables this). A model too small to call tools (e.g.
+  `qwen2.5:0.5b`) can use `--retrieve kb-search.search` instead: the tool is called with the user's message first
+  and its result given to the model as context.
 - **`reasoning_agent.py`** - answers a problem through four LLM calls per turn (classify, plan, solve, verify), so
   one turn has multiple spans, potentially from different models. `--suite` replays a suite file's reasoning
   cases and sends each one's expected answer as the turn's reference, so the platform's deterministic correctness
   check runs alongside the evaluator's score.
-- **`classifier_router_agent.py`** - a LangChain/LangGraph multi-agent orchestrator: classifies a problem via an
-  external, non-LLM context-classifier service, makes one gateway-routed LLM call that must call a tool (over
-  MCP) to decide what happens next, then either hands the problem to `reasoning_agent.py` (as its own, separately
+- **`classifier_router_agent.py`** - a LangChain/LangGraph multi-agent orchestrator: gets a route for the problem
+  from the platform's shared task catalog (or, with `--routing rules`, classifies it and makes one gateway-routed
+  routing call), then either hands the problem to `reasoning_agent.py` or `chatbot.py` (each its own, separately
   registered agent) or finishes the turn immediately with a canned response. See *Classifier-routed multi-agent
   orchestrator* below.
 
+## Under the shared control plane
+
+Every model call these agents make goes through the shared gateway with the agent's own virtual key, where the
+platform's control plane decides it: the request is classified (the agent's registered level, any level a router
+handed it, and the org's `classify_as` policies), checked against the org baseline's allowed providers, and
+substituted with the agent's local policy fallback, redacted or refused. None of them calls a model server
+directly. A refused call ends the turn in a visible error naming the reason (`ControlDenied` in the SDK).
+
+- **Credentials come from the environment**: `EVAL_AGENT_TOKEN` (ingest token) and `EVAL_GATEWAY_KEY` (gateway
+  virtual key); the `--token` / `--gateway-key` flags still work for a terminal run. A router's hand-off targets'
+  are `EVAL_REASONING_AGENT_TOKEN` / `EVAL_REASONING_AGENT_GATEWAY_KEY` and `EVAL_CHATBOT_AGENT_TOKEN` /
+  `EVAL_CHATBOT_AGENT_GATEWAY_KEY`, and the router hands them to its children the same way - never on a command line.
+- **Your own agents** get the same governance from the SDK: `client.models(gateway_url, gateway_key)` returns an
+  OpenAI-compatible client for the agent's own model groups that sends the control headers and records each call;
+  `control_headers(turn)` gives the headers to any other client (e.g. `ChatOpenAI(default_headers=...)`);
+  `client.route(text, turn=t)` and `client.tool(connector, tool, args, turn=t)` use the platform's shared task
+  catalog and registered connectors; `client.connector_tools()` lists the tools the agent may call, with input
+  schemas. Each governed call's span records the control plane's decision from the gateway's `x-eval-*` response
+  headers: `control.decision`, `control.decision_id`, `control.mode`, and the same
+  `harness.data_classification` / `harness.data_classification.reasons` /
+  `harness.data_classification.pii_types` (for example `person`, never the name itself) / `harness.model.substituted_from`
+  attributes a hosted trace has (the turn's strictest level also goes on its root span). A connector call is an
+  `execute_tool` span named `<connector>.<tool>` with `control.connector` and its decision.
+
+```python
+from eval_agent_sdk import AgentClient, ControlDenied
+
+client = AgentClient("http://localhost:8000", token)
+models = client.models("http://localhost:4000", gateway_key)
+with client.turn("session-1", input="What is the capital of Finland?") as t:
+    try:
+        reply = models.chat("default", [{"role": "user", "content": "What is the capital of Finland?"}], turn=t)
+        t.finish(reply.content)
+    except ControlDenied as exc:  # e.g. provider_not_allowed for a confidential request with no local fallback
+        t.finish(f"refused: {exc.reason}")
+```
+
 `chatbot.py` needs only `httpx` (see [`eval_agent_sdk`](eval_agent_sdk/__init__.py)) - no platform backend
-dependency. `reasoning_agent.py` also needs `litellm` (its LLM calls go through the shared gateway - see
+dependency - and the gateway. `reasoning_agent.py` also needs `litellm` (its LLM calls go through the shared gateway - see
 *Task-routed calls* below) and, for `--suite <file>.yaml`, `pyyaml` (a `.json` suite needs nothing extra).
 `classifier_router_agent.py` additionally needs `langchain`, `langchain-openai`, `langgraph` and `mcp`. See
 [`requirements.txt`](requirements.txt).
@@ -54,14 +96,8 @@ agents/.venv/bin/python -m agents.reasoning_agent --platform-url http://localhos
   --problem "..."
 ```
 
-For simple local testing **without** the gateway, pass `--model` with a literal LiteLLM model string (e.g.
-`ollama_chat/qwen3:8b`) - this overrides all three calls to that one model and skips the gateway entirely, the
-same single-model behavior the agent had before task-routing:
-
-```bash
-agents/.venv/bin/python -m agents.reasoning_agent --platform-url http://localhost:8000 --token <TOKEN> \
-  --model ollama_chat/qwen3:8b --problem "..."
-```
+There is no mode that skips the gateway (the former `--model` local-testing mode was removed by
+add-shared-control-plane): for a one-model setup, point the agent's declared models at the same model.
 
 ### Verifying self-discovery end to end
 
@@ -200,9 +236,15 @@ way:
 
 ```bash
 # chatbot.py: one message, with two skills attached, instead of the REPL
-agents/.venv/bin/python -m agents.chatbot --platform-url http://localhost:8000 --token <token> \
+EVAL_AGENT_TOKEN=<token> EVAL_GATEWAY_KEY=<key> agents/.venv/bin/python -m agents.chatbot \
+    --platform-url http://localhost:8000 \
     --system-prompt "You are a terse assistant." --skill step-by-step --skill cite-sources \
     --task "What is the capital of France?"
+
+# chatbot.py: answer from the help-center knowledge base (the agent's connector allowlist must include kb-search)
+EVAL_AGENT_TOKEN=<token> EVAL_GATEWAY_KEY=<key> agents/.venv/bin/python -m agents.chatbot \
+    --platform-url http://localhost:8000 --otel-endpoint localhost:4317 --retrieve kb-search.search \
+    --task "Can you send me instructions to reset the account password on test@abc.com?"
 
 # reasoning_agent.py: --task is an alias for --problem
 agents/.venv/bin/python -m agents.reasoning_agent --platform-url http://localhost:8000 --token <token> \
@@ -265,21 +307,26 @@ change rules; no code change is needed anywhere.
 
 - `reasoning_agent.py` registered too (however you'd normally run it), for the reasoning hand-off branch - note
   its token and gateway key.
-- `chatbot.py` registered too (`add-chatbot-handoff`), for the chatbot hand-off branch - note its token (it has
-  no gateway key: `chatbot.py` never talks to the gateway).
+- `chatbot.py` registered too (`add-chatbot-handoff`), for the chatbot hand-off branch - note its token and
+  gateway key (it answers through the gateway).
 - A virtual gateway key for *this* agent, scoped to its own `routing` group (`gateway/README.md`).
 
 ### Running it
 
 ```bash
-agents/.venv/bin/python -m agents.classifier_router_agent \
-  --platform-url http://localhost:8000 --token <this-agent's-token> \
-  --gateway-url http://localhost:4000 --gateway-key <this-agent's-virtual-key> \
-  --reasoning-agent-token <reasoning-agent's-token> \
-  --reasoning-agent-gateway-key <reasoning-agent's-virtual-key> \
-  --chatbot-agent-token <chatbot-agent's-token> \
+EVAL_AGENT_TOKEN=<this-agent's-token> \
+EVAL_REASONING_AGENT_TOKEN=<reasoning-agent's-token> EVAL_REASONING_AGENT_GATEWAY_KEY=<reasoning-agent's-key> \
+EVAL_CHATBOT_AGENT_TOKEN=<chatbot-agent's-token> EVAL_CHATBOT_AGENT_GATEWAY_KEY=<chatbot-agent's-key> \
+  agents/.venv/bin/python -m agents.classifier_router_agent --platform-url http://localhost:8000 \
   --problem "The Lakers won their basketball game last night in overtime."
 ```
+
+By default (`--routing catalog`) the platform resolves the route from the **shared task catalog** - the same
+catalog hosted catalog routers use - making the classification and routing calls on this router's behalf under
+the control plane, and returns the route with the request's data classification. The router passes both the
+classification and the route id to the child it hands off to. `--routing rules` keeps the original path below
+(classify, one routing call, `routes.yaml`) and then needs this router's own `--gateway-key`; it resolves
+`routes.yaml` through the platform's registered `routing-rules` connector rather than a server it starts itself.
 
 Both the routing model group and the classifier's address are discovered from this agent's own registration at
 startup (`GET /api/ingest/v1/whoami` - the same mechanism `reasoning_agent.py` uses, extended by
@@ -288,9 +335,8 @@ explicitly when needed - e.g. to point a test run at a different agent's group o
 instance - with no platform round-trip for the one(s) you override:
 
 ```bash
-agents/.venv/bin/python -m agents.classifier_router_agent \
+agents/.venv/bin/python -m agents.classifier_router_agent --routing rules \
   --platform-url ... --token ... --gateway-url ... --gateway-key ... \
-  --reasoning-agent-token ... --reasoning-agent-gateway-key ... --chatbot-agent-token ... \
   --routing-model-group my-router__routing --classifier-url http://127.0.0.1:9999 \
   --problem "..."
 ```
@@ -375,19 +421,19 @@ local models, or register an enterprise model as the evaluator via `/api/provide
 4. **Run the chatbot** against the platform (from the repo root, using the venv from *Setup* above):
 
    ```bash
-   agents/.venv/bin/python -m agents.chatbot --model qwen3:8b --platform-url http://localhost:8000 --token <TOKEN>
+   EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> \
+     agents/.venv/bin/python -m agents.chatbot --platform-url http://localhost:8000
    ```
 
-   Or the reasoning agent, once on a single problem and once replaying a suite's reasoning cases - here using
-   `--model` to skip the gateway and keep this demo to one model, matching the setup above (see *Task-routed
-   calls* above for running it against the gateway's two separate model groups instead):
+   Or the reasoning agent, once on a single problem and once replaying a suite's reasoning cases (both through the
+   gateway, on its own declared models - see *Task-routed calls* above):
 
    ```bash
-   agents/.venv/bin/python -m agents.reasoning_agent --model ollama_chat/qwen3:8b --platform-url http://localhost:8000 \
-     --token <TOKEN> --problem "A train travels 60 miles in 40 minutes. What is its speed in mph?"
+   EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> agents/.venv/bin/python -m agents.reasoning_agent \
+     --platform-url http://localhost:8000 --problem "A train travels 60 miles in 40 minutes. What is its speed in mph?"
 
-   agents/.venv/bin/python -m agents.reasoning_agent --model ollama_chat/qwen3:8b --platform-url http://localhost:8000 \
-     --token <TOKEN> --suite backend/app/data/starter_suite.yaml
+   EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> agents/.venv/bin/python -m agents.reasoning_agent \
+     --platform-url http://localhost:8000 --suite backend/app/data/starter_suite.yaml
    ```
 
 5. **Watch it get evaluated.** After the configured quiet period, open the agent in the UI (Agents -> demo-chatbot)

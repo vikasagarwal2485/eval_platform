@@ -34,6 +34,9 @@ model_list:
       api_base: http://localhost:11434
 
 litellm_settings:
+  # add-shared-control-plane: every external agent's request is decided by the platform's control plane before it is
+  # routed (gateway/control_guard.py). Needs EVAL_CONTROL_URL and EVAL_CONTROL_TOKEN in the gateway's environment.
+  callbacks: control_guard.proxy_handler_instance
   drop_params: true
   num_retries: 3
   # Seconds per upstream call. The global default for every group, including those the platform creates at runtime

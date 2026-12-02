@@ -53,6 +53,7 @@ HARNESS_DATA_CLASSIFICATION = "harness.data_classification"
 HARNESS_DATA_CLASSIFICATION_REASONS = "harness.data_classification.reasons"  # e.g. "agent,caller,policy:pii-confidential"
 HARNESS_DATA_CLASSIFICATION_CALLER = "harness.data_classification.caller"  # the caller's label, only when one was sent
 HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED = "harness.data_classification.caller_ignored"  # true: looser than the agent
+HARNESS_DATA_CLASSIFICATION_PII_TYPES = "harness.data_classification.pii_types"  # e.g. "email,person" - never values
 HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
 # and, per dimension (design.md D15): harness.route.<intent|domain|difficulty>.method / .model
 

@@ -1,8 +1,10 @@
 import { useState } from 'react';
+import GovernanceFields, { DEFAULT_GOVERNANCE, governanceChanges } from './GovernanceFields';
 import { ApiError } from '../../api/client';
 import { useAgentMutations, useAgents, useModels } from '../../api/hooks';
 import type {
   Agent,
+  AgentGovernance,
   AgentKind,
   DeclaredModels,
   GatewaySyncResult,
@@ -247,6 +249,9 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
   const [rubric, setRubric] = useState<RubricCriterion[]>(agent.rubric ?? []);
   const [pendingAcks, setPendingAcks] = useState<string[]>([]);
   const [newToken, setNewToken] = useState<string | null>(null);
+  const [governance, setGovernance] = useState<AgentGovernance>(
+    agent.governance ?? DEFAULT_GOVERNANCE,
+  );
   const [gatewaySync, setGatewaySync] = useState<GatewaySyncResult | undefined>(undefined);
 
   const ackNeeded =
@@ -271,6 +276,8 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
               // for a router, so changing kind away from it must clear the now-invalid list in the
               // same request - [] unambiguously means "cleared".
               handoff_agent_names: kind === 'router' ? handoffAgentNames : [],
+              // add-shared-control-plane: only what changed, so an unrelated save never re-checks the rest
+              ...governanceChanges(agent.governance ?? DEFAULT_GOVERNANCE, governance),
             }),
         eval_config: {
           evaluators,
@@ -405,6 +412,11 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
                 )}
               </div>
             )}
+            <GovernanceFields
+              value={governance}
+              onChange={setGovernance}
+              declaredKeys={declaredModelRows.map((r) => r.key)}
+            />
           </>
         )}
         <div className="row">

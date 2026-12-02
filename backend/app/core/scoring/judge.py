@@ -151,6 +151,8 @@ async def run_judge(
             )
             metrics.append(
                 {k: final.get(k) for k in ("total_duration", "eval_count", "eval_duration", "load_duration")}
+                # a judge call through the gateway (live evaluation) reports its own latency, tokens and model
+                | (final.get("gateway_metrics") or {})
             )
             scores = parse_judge_output(content, call.rubric)
         except OllamaUnreachable:

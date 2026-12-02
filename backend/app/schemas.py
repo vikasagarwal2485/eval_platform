@@ -361,6 +361,11 @@ class AgentCreate(_BM):
     # script only ever consumes the first. Validated in `repo.py` (each must name an existing
     # `reasoning`-kind agent, never itself, no duplicates).
     handoff_agent_names: list[str] = []
+    # add-shared-control-plane (design.md D5): an external agent's governance. New registrations are enforced.
+    data_classification: Literal["public", "internal", "confidential", "restricted"] = "internal"
+    enforcement_mode: Literal["monitor", "enforce"] = "enforce"
+    policy_fallbacks: dict[str, str] = {}
+    connector_allowlist: list[str] = []
 
     @field_validator("declared_models")
     @classmethod
@@ -385,6 +390,11 @@ class AgentSettingsUpdate(_BM):
     # this replaced, a list needs no separate `clear_*` escape hatch: the empty list already says
     # exactly that, unambiguously.
     handoff_agent_names: list[str] | None = None
+    # add-shared-control-plane: `None` leaves each unchanged (an external agent's governance; see AgentCreate)
+    data_classification: Literal["public", "internal", "confidential", "restricted"] | None = None
+    enforcement_mode: Literal["monitor", "enforce"] | None = None
+    policy_fallbacks: dict[str, str] | None = None
+    connector_allowlist: list[str] | None = None
 
     @field_validator("declared_models")
     @classmethod

@@ -147,7 +147,7 @@ async def test_the_azure_router_uses_local_models_for_a_confidential_request(ses
     run = _run(session_factory, result.run_id)
     assert run.data_classification == "confidential"
     assert run.classification_reasons["reasons"][-1] == {"source": "policy", "policy": "pii-confidential",
-                                                          "level": "confidential"}
+                                                          "level": "confidential", "types": ["email"]}
     subs = [d["meta"] for d in run.decisions if d["decision"] == "substitute"]
     assert [(m["from_slot"], m["to_slot"], m["to_model"]) for m in subs] == [
         ("classification", "classification__policy", "@classifier_model/classifier_model"),
@@ -256,6 +256,8 @@ async def test_the_trace_carries_the_classification_and_substitutions(session, s
     assert spans["gen_ai.chat"].attributes["harness.model.substituted_from"] == "@azure-main/o3-mini"
     root = spans["agent.turn"].attributes
     assert root["harness.data_classification.reasons"] == "agent,policy:pii-confidential"
+    assert root["harness.data_classification.pii_types"] == "email"  # the type found, never the value
+    assert "a@b.com" not in repr(dict(root))
     assert "harness.data_classification.caller" not in root  # nothing sent by the caller
 
 
@@ -281,6 +283,7 @@ async def test_the_trace_shows_the_callers_label(session, session_factory, provi
     assert root["harness.data_classification.reasons"] == reasons
     assert root["harness.data_classification.caller"] == declared
     assert root.get("harness.data_classification.caller_ignored") is ignored
+    assert "harness.data_classification.pii_types" not in root  # no pii policy matched
     assert _run(session_factory, result.run_id).classification_reasons["declared"] == declared
 
 

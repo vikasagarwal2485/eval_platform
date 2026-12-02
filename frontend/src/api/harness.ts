@@ -622,7 +622,17 @@ export const useAudit = (targetType = '') =>
   useQuery({
     queryKey: hkeys.audit(targetType),
     queryFn: () =>
-      api.get<AuditEvent[]>(`/harness/audit${targetType ? `?target_type=${targetType}` : ''}`),
+      api.get<AuditEvent[]>(
+        // `action:<prefix>` filters by action (add-shared-control-plane: "agent.governance"); anything else
+        // is a target type
+        `/harness/audit${
+          targetType.startsWith('action:')
+            ? `?action=${targetType.slice('action:'.length)}`
+            : targetType
+              ? `?target_type=${targetType}`
+              : ''
+        }`,
+      ),
   });
 
 // ------------------------------------------------------------------ add-tiered-model-routing: sweeps and analyses

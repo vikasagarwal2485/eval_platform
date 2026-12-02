@@ -45,6 +45,10 @@ class _Task:
     evaluation_id: int
     turn_id: int
     judge_model: str
+    classification: str | None = None  # the turn's level its evaluators were checked against (ledger record)
+
+
+GATEWAY_NOT_CONFIGURED = "gateway_not_configured"
 
 
 class EvaluationWorker:
@@ -59,7 +63,14 @@ class EvaluationWorker:
         batch_limit: int = 50,
         backlog_cap: int = 500,
         on_event: Callable[[int, str, dict], Awaitable[None]] | None = None,
+        settings=None,
+        gateway_transport=None,
     ):
+        # route-live-evaluation-through-gateway: judge calls go only through the gateway (`settings` names it and
+        # holds EVAL_SECRET_KEY); `router` is kept for evaluator resolution and unloading a local model, which are
+        # model-server management, not model calls. `gateway_transport` is a test seam.
+        self.settings = settings
+        self.gateway_transport = gateway_transport
         self.sf = session_factory
         self.router = router
         self.discovery = discovery
@@ -120,16 +131,37 @@ class EvaluationWorker:
             ready = repo.list_ready_pending_evaluations(session, limit=self.batch_limit)
             if not ready:
                 return stats
-
-            installed, digests, thinking = await self._model_facts()
-            tasks, touched_ids, order = self._plan(session, ready, stats, installed=installed, digests=digests)
-            await self._run_tasks(session, order, tasks, thinking, stats)
-            self._finalize(session, touched_ids)
-            session.commit()
+            if self._skip_without_gateway(session, ready, stats):
+                session.commit()
+            else:
+                installed, digests, thinking = await self._model_facts()
+                tasks, touched_ids, order = self._plan(session, ready, stats, installed=installed, digests=digests)
+                await self._run_tasks(session, order, tasks, thinking, stats)
+                self._finalize(session, touched_ids)
+                session.commit()
         if self.on_event:
             for agent_id, type_, data in self._pending_events:
                 await self.on_event(agent_id, type_, data)
         return stats
+
+    def _skip_without_gateway(self, session, ready, stats) -> bool:
+        """No gateway, admin credential or secret key: every ready evaluation is skipped with
+        `gateway_not_configured` - never judged directly (design.md D6). Returns whether it skipped."""
+        from app.control.evaluator import EvaluatorUnavailable, _require_config
+
+        try:
+            if self.settings is None:
+                raise EvaluatorUnavailable("live evaluation judges only through the gateway; no settings given")
+            _require_config(self.settings)
+            return False
+        except EvaluatorUnavailable as exc:
+            log.warning("live evaluation skipped: %s", exc)
+        for ev in ready:
+            repo.set_evaluation_status(session, ev.id, "skipped", skip_reason=GATEWAY_NOT_CONFIGURED)
+            stats.skipped += 1
+            self._pending_events.append(
+                (ev.turn.agent_id, "evaluation_finished", {"turn_id": ev.turn.id, "status": "skipped"}))
+        return True
 
     async def _model_facts(self) -> tuple[set[str], dict[str, str], dict[str, bool]]:
         try:
@@ -145,7 +177,7 @@ class EvaluationWorker:
         for ev in ready:
             turn = ev.turn
             repo.set_evaluation_status(session, ev.id, "running")
-            evaluators = self._allowed_evaluators(session, ev, turn)
+            evaluators, level = self._allowed_evaluators(session, ev, turn)
             if not evaluators:
                 repo.set_evaluation_status(session, ev.id, "skipped", skip_reason="provider_not_allowed")
                 stats.skipped += 1
@@ -170,33 +202,42 @@ class EvaluationWorker:
                 continue
             touched_ids.append(ev.id)
             for name in resolved.available:
-                tasks.append(_Task(ev.id, turn.id, name))
+                tasks.append(_Task(ev.id, turn.id, name, level))
                 if name not in order:
                     order.append(name)
         session.commit()
         return tasks, touched_ids, order
 
-    def _allowed_evaluators(self, session, ev, turn) -> list[str]:
-        """add-classification-aware-model-routing (design.md D7): a hosted turn's evaluators, minus those on a provider
-        the org baseline does not allow for that turn's data classification - each recorded as a `skipped`
-        judgement with the reason `provider_not_allowed`, never sent the turn. External agents' turns are unchanged."""
-        agent = turn.agent
-        if (getattr(agent, "runtime", None) or "external") != "hosted":
-            return list(ev.evaluators)
+    def _allowed_evaluators(self, session, ev, turn) -> tuple[list[str], str]:
+        """add-classification-aware-model-routing (design.md D7), extended to external agents by
+        add-shared-control-plane (D9): a turn's evaluators, minus those on a provider the org baseline does not allow
+        for that turn's data classification - each recorded as a `skipped` judgement with the reason
+        `provider_not_allowed`, never sent the turn.
+
+        The turn's level: for a hosted turn, its run's classification (else the active spec's); for an external
+        turn, the strictest classification the control plane recorded for its calls (else the agent's own)."""
         from sqlalchemy import select
 
-        from app.harness.classification import tags_allowed
+        from app.control.classification import strictest, tags_allowed
         from app.harness.org_policy import current_baseline
         from app.harness.validate import provider_tags
-        from app.models import AgentSpecRevision, HarnessRun
+        from app.models import AgentSpecRevision, ControlDecision, HarnessRun
 
-        run = session.scalar(select(HarnessRun).where(HarnessRun.agent_id == agent.id,
-                                                      HarnessRun.turn_external_id == turn.external_id))
-        level = run.data_classification if run is not None else None
-        if level is None:
-            rev = session.scalar(select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id,
-                                                                 AgentSpecRevision.status == "active"))
-            level = ((rev.spec or {}).get("governance") or {}).get("data_classification", "internal") if rev else "internal"
+        agent = turn.agent
+        if (getattr(agent, "runtime", None) or "external") == "hosted":
+            run = session.scalar(select(HarnessRun).where(HarnessRun.agent_id == agent.id,
+                                                          HarnessRun.turn_external_id == turn.external_id))
+            level = run.data_classification if run is not None else None
+            if level is None:
+                rev = session.scalar(select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id,
+                                                                     AgentSpecRevision.status == "active"))
+                level = (((rev.spec or {}).get("governance") or {}).get("data_classification", "internal")
+                         if rev else "internal")
+        else:
+            recorded = session.scalars(select(ControlDecision.classification).where(
+                ControlDecision.agent_id == agent.id, ControlDecision.turn_external_id == turn.external_id,
+                ControlDecision.runtime != "evaluation")).all()
+            level = strictest(*recorded) if any(recorded) else (agent.data_classification or "internal")
         org = current_baseline(session)
         allowed = []
         for ref in ev.evaluators:
@@ -205,7 +246,7 @@ class EvaluationWorker:
             else:
                 repo.add_turn_judgement(session, ev.id, judge_model=ref, value=None, outcome="skipped",
                                         detail={"reason": "provider_not_allowed", "classification": level})
-        return allowed
+        return allowed, level
 
     async def _run_tasks(
         self, session: Session, order: list[str], tasks: list[_Task], thinking: dict, stats: TickStats
@@ -214,33 +255,64 @@ class EvaluationWorker:
         for t in tasks:
             by_model.setdefault(t.judge_model, []).append(t)
 
+        from app.control.evaluator import EvaluatorUnavailable, prepare
+        from app.core.scoring.gateway_judge import GatewayJudgeClient
+
+        client: GatewayJudgeClient | None = None
+        client_key: str | None = None
         previous: str | None = None
-        for name in order:
-            if self._stop.is_set():
-                break
-            if previous is not None:
-                await self._unload_quietly(previous)
-            previous = name
-            think = None if is_cloud_ref(name) else (False if thinking.get(name) else None)
-            for t in by_model.get(name, []):
+        try:
+            for name in order:
                 if self._stop.is_set():
                     break
                 try:
-                    await self._run_one(session, t, name, think)
-                except OllamaUnreachable as exc:
-                    log.warning("evaluator %s unreachable, pausing until next tick: %s", name, exc)
-                    return
-                stats.evaluated += 1
+                    group, key = prepare(session, self.settings, name)  # its evaluator group, and the platform key
+                    session.commit()
+                except EvaluatorUnavailable as exc:
+                    log.warning("evaluator %s cannot judge through the gateway: %s", name, exc)
+                    for t in by_model.get(name, []):
+                        repo.add_turn_judgement(session, t.evaluation_id, judge_model=name, value=None,
+                                                outcome="error", detail={"error": str(exc),
+                                                                         "reason": GATEWAY_NOT_CONFIGURED})
+                    session.commit()
+                    continue
+                if client is None or key != client_key:
+                    if client is not None:
+                        await client.aclose()
+                    redactor = getattr(self.router, "redactor", None)
+                    client, client_key = GatewayJudgeClient(
+                        self.settings.gateway_url, key, transport=self.gateway_transport,
+                        redact=redactor.redact if redactor is not None else None), key
+                if previous is not None:
+                    await self._unload_quietly(previous)
+                previous = name
+                think = None if is_cloud_ref(name) else (False if thinking.get(name) else None)
+                for t in by_model.get(name, []):
+                    if self._stop.is_set():
+                        break
+                    try:
+                        await self._run_one(session, t, name, think, client, group)
+                    except OllamaUnreachable as exc:
+                        log.warning("evaluator %s unreachable through the gateway, pausing until next tick: %s",
+                                    name, exc)
+                        return
+                    stats.evaluated += 1
+        finally:
+            if client is not None:
+                await client.aclose()
 
-    async def _run_one(self, session: Session, t: _Task, judge_model: str, think: bool | None) -> None:
+    async def _run_one(self, session: Session, t: _Task, judge_model: str, think: bool | None, client,
+                       group: str) -> None:
         ev = repo.get_evaluation(session, t.evaluation_id)
         turn: AgentTurn = repo.get_turn(session, t.turn_id)
         agent = turn.agent
         context_turns = int((agent.eval_config or {}).get("context_turns", 4))
         prior = repo.list_prior_turns(session, turn, limit=context_turns)
         call = build_judge_call(turn, prior, ev.rubric, context_turns=context_turns)
-        score, metrics = await run_judge(self.router, judge_model, call, think=think)
+        judge = client.bind(group, turn_id=turn.external_id, session_id=turn.session.external_id)
+        score, metrics = await run_judge(judge, judge_model, call, think=think)
         score.detail["judge_metrics"] = metrics
+        self._record(session, t, turn, judge_model, group, judge.last, score.outcome)
         repo.add_turn_judgement(
             session,
             t.evaluation_id,
@@ -256,6 +328,22 @@ class EvaluationWorker:
                 "evaluation_progress",
                 {"turn_id": turn.id, "evaluation_id": ev.id, "judge_model": judge_model},
             )
+
+    def _record(self, session: Session, t: _Task, turn, ref: str, group: str, last: dict, outcome: str) -> None:
+        """One `runtime: evaluation` ledger row per judge call (design.md D5): the judged agent and turn, the evaluator
+        model, the turn's classification. Never the turn's text."""
+        from app.models import ControlDecision
+        from app.providers.refs import is_cloud_ref as _cloud
+        from app.providers.refs import parse_ref
+
+        tokens = sum(v for v in (last.get("prompt_tokens"), last.get("completion_tokens")) if v) or None
+        session.add(ControlDecision(
+            agent_id=turn.agent_id, runtime="evaluation", kind="model", turn_external_id=turn.external_id,
+            session_external_id=turn.session.external_id, group=group, model=last.get("model") or ref,
+            provider=parse_ref(ref).provider if _cloud(ref) else "local", decision="allow", mode="platform",
+            code=None if outcome == "judged" else outcome, reason="", classification=t.classification,
+            reasons={"evaluator": ref}, policies=[], tokens=tokens))
+        session.flush()
 
     def _finalize(self, session: Session, touched_ids: list[int]) -> None:
         """Rebuilds the aggregate for every evaluation that got at least one judgement this tick; an evaluation

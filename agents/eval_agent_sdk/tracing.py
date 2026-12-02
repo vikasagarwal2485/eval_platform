@@ -146,3 +146,32 @@ def compute_cost(model: str | None, prompt_tokens: int | None, completion_tokens
     if entry is None:
         return None
     return (prompt_tokens / 1000.0) * entry["input_per_1k"] + (completion_tokens / 1000.0) * entry["output_per_1k"]
+
+# add-shared-control-plane: how the control plane classified and decided a governed call, read from the gateway's
+# `x-eval-*` response headers. The classification attributes use the same names a hosted turn's trace does, so one
+# query finds both runtimes; they are set on the call's span and (the strictest level of the turn) on its root span.
+HARNESS_DATA_CLASSIFICATION = "harness.data_classification"
+HARNESS_DATA_CLASSIFICATION_REASONS = "harness.data_classification.reasons"  # e.g. "agent,policy:pii-confidential"
+HARNESS_DATA_CLASSIFICATION_CALLER = "harness.data_classification.caller"
+HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED = "harness.data_classification.caller_ignored"
+HARNESS_DATA_CLASSIFICATION_PII_TYPES = "harness.data_classification.pii_types"  # e.g. "email,person" - never values
+HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
+CONTROL_DECISION = "control.decision"  # allow | substitute | redact | deny
+CONTROL_DECISION_ID = "control.decision_id"  # the platform's ledger row
+CONTROL_MODE = "control.mode"  # enforce | monitor
+CONTROL_WOULD_DECISION = "control.would_decision"  # monitor mode: what enforce would have done
+CONTROL_CONNECTOR = "control.connector"  # a connector tool call made through the platform
+
+# response header -> span attribute
+CONTROL_HEADER_ATTRIBUTES = {
+    "x-eval-decision": CONTROL_DECISION,
+    "x-eval-decision-id": CONTROL_DECISION_ID,
+    "x-eval-control-mode": CONTROL_MODE,
+    "x-eval-would-decision": CONTROL_WOULD_DECISION,
+    "x-eval-data-classification": HARNESS_DATA_CLASSIFICATION,
+    "x-eval-data-classification-reasons": HARNESS_DATA_CLASSIFICATION_REASONS,
+    "x-eval-data-classification-caller": HARNESS_DATA_CLASSIFICATION_CALLER,
+    "x-eval-data-classification-caller-ignored": HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED,
+    "x-eval-data-classification-pii-types": HARNESS_DATA_CLASSIFICATION_PII_TYPES,
+    "x-eval-substituted-from": HARNESS_SUBSTITUTED_FROM,
+}

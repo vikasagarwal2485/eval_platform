@@ -26,7 +26,16 @@ import httpx
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.trace import SpanKind, Status, StatusCode, set_span_in_context
 
+from eval_agent_sdk.control import (  # noqa: F401  (re-exported)
+    ChatResult,
+    ControlDenied,
+    ControlUnavailable,
+    GovernedModels,
+    control_headers,
+)
 from eval_agent_sdk.tracing import (
+    CONTROL_CONNECTOR,
+    CONTROL_HEADER_ATTRIBUTES,
     EVAL_COST,
     EVAL_ERROR,
     EVAL_KIND,
@@ -46,6 +55,9 @@ from eval_agent_sdk.tracing import (
     GEN_AI_USAGE_OUTPUT_TOKENS,
     GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
     GEN_AI_WORKFLOW_NAME,
+    HARNESS_DATA_CLASSIFICATION,
+    HARNESS_DATA_CLASSIFICATION_PII_TYPES,
+    HARNESS_DATA_CLASSIFICATION_REASONS,
     compute_cost,
     setup_tracing,
 )
@@ -76,6 +88,21 @@ def _status_for(error: str | None) -> Status:
     return Status(StatusCode.ERROR, error) if error else Status(StatusCode.OK)
 
 
+LEVELS = ("public", "internal", "confidential", "restricted")
+
+
+def control_attributes(control: dict | None) -> dict:
+    """Span attributes for a control-plane decision, from the gateway's `x-eval-*` response headers (or the same
+    keys from a platform answer). Unknown keys are ignored; nothing is fabricated when a header is absent."""
+    out = {}
+    for header, attr in CONTROL_HEADER_ATTRIBUTES.items():
+        value = (control or {}).get(header)
+        if value in (None, ""):
+            continue
+        out[attr] = True if value in (True, "true") else str(value)
+    return out
+
+
 class Turn:
     """One turn of a conversation. Use as a context manager via `AgentClient.turn(...)`.
 
@@ -97,13 +124,26 @@ class Turn:
         self._client = client
         self.session_id = session_id
         self.turn_id = turn_id
+        # add-shared-control-plane (D3, D8): a classification this turn received (from a router, or the caller) and
+        # the route behind it - sent on every governed model call of the turn, and passed on to a hand-off.
+        self.data_classification: str | None = None
+        self.route_id = None
         self._output = ""
         self._error: str | None = None
         self._models: list[str] = []
+        # add-shared-control-plane (design.md D7): how many model calls this turn made, reported on `turn.end` so the
+        # platform can check each was decided by the control plane. A failed call (e.g. one the gateway refused) was
+        # never sent, so it is not counted.
+        self._llm_calls = 0
         self._prompt_tokens: int | None = None
         self._completion_tokens: int | None = None
         self._cost: float | None = None
         self._thinking_parts: list[str] = []
+        # add-shared-control-plane: the strictest level the control plane classified any of this turn's calls at,
+        # and every reason given - set on the root span when the turn ends, as a hosted turn's root span has them
+        self._classification: str | None = None
+        self._classification_reasons: list[str] = []
+        self._pii_types: set[str] = set()  # the personal-data types any call's classification found (never values)
         self.trace_id: str | None = None
         self._root_span = None
         self._root_ctx = None
@@ -157,6 +197,13 @@ class Turn:
         if exc is not None:
             self._error = str(exc)
         if self._root_span is not None:
+            if self._classification:
+                self._root_span.set_attribute(HARNESS_DATA_CLASSIFICATION, self._classification)
+                if self._classification_reasons:
+                    self._root_span.set_attribute(HARNESS_DATA_CLASSIFICATION_REASONS,
+                                                  ",".join(self._classification_reasons))
+                if self._pii_types:
+                    self._root_span.set_attribute(HARNESS_DATA_CLASSIFICATION_PII_TYPES, ",".join(sorted(self._pii_types)))
             self._root_span.set_status(_status_for(self._error))
             self._root_span.end(end_time=_now_ns())
         self._client._emit(
@@ -172,6 +219,7 @@ class Turn:
                 "error": self._error,
                 # add-otel-tracing: reported directly - the SDK already held this while instrumenting
                 "models": self._models,
+                "llm_calls": self._llm_calls,
                 "prompt_tokens": self._prompt_tokens,
                 "completion_tokens": self._completion_tokens,
                 "cost": self._cost,
@@ -200,6 +248,7 @@ class Turn:
         ended_at: str | None = None,
         error: str | None = None,
         kind: str | None = None,
+        control: dict | None = None,
     ) -> None:
         """Records one LLM call. `model` is required: a turn with no models reported is never eligible to be
         evaluated (spec `trace-ingestion`). Emits a real OpenTelemetry span (GenAI semantic-convention
@@ -227,7 +276,11 @@ class Turn:
         count), so it is apportioned from `thinking`'s share of `thinking + output`'s combined
         character length and paired with `eval.reasoning_tokens_approx = true` so the estimate is
         never presented as a provider-reported fact - mirrors the Runner's own identical
-        approximation (`app/core/metrics.py`'s `thinking_tokens`/`thinking_tokens_approx`)."""
+        approximation (`app/core/metrics.py`'s `thinking_tokens`/`thinking_tokens_approx`).
+
+        `control`: the gateway's `x-eval-*` response headers for a governed call (`GovernedModels.chat` passes
+        them) - the decision, the data classification and why, and any substitution - recorded on the span with
+        the same `harness.data_classification*` names a hosted trace uses."""
         now = _now_iso()
         started_at, ended_at = started_at or now, ended_at or now
         cost = compute_cost(model, prompt_tokens, completion_tokens)
@@ -240,6 +293,8 @@ class Turn:
 
         if model and model not in self._models:
             self._models.append(model)
+        if error is None:
+            self._llm_calls += 1
         if prompt_tokens is not None:
             self._prompt_tokens = (self._prompt_tokens or 0) + prompt_tokens
         if completion_tokens is not None:
@@ -248,6 +303,8 @@ class Turn:
             self._cost = (self._cost or 0.0) + cost
         if thinking:
             self._thinking_parts.append(thinking)
+        control_attrs = control_attributes(control)
+        self._note_classification(control_attrs)
 
         if self._root_span is not None:
             tracer = self._client._tracer_provider.get_tracer("eval_agent_sdk")
@@ -269,8 +326,20 @@ class Turn:
                 span.set_attribute("eval.ttft_ms", ttft_ms)
             if kind is not None:
                 span.set_attribute(EVAL_KIND, kind)
+            for attr, value in control_attrs.items():
+                span.set_attribute(attr, value)
             span.set_status(_status_for(error))
             span.end(end_time=_iso_to_ns(ended_at))
+
+    def _note_classification(self, attrs: dict) -> None:
+        level = attrs.get(HARNESS_DATA_CLASSIFICATION)
+        if level in LEVELS and (self._classification is None or LEVELS.index(level) > LEVELS.index(
+                self._classification)):
+            self._classification = level
+        for reason in str(attrs.get(HARNESS_DATA_CLASSIFICATION_REASONS) or "").split(","):
+            if reason and reason not in self._classification_reasons:
+                self._classification_reasons.append(reason)
+        self._pii_types |= {t for t in str(attrs.get(HARNESS_DATA_CLASSIFICATION_PII_TYPES) or "").split(",") if t}
 
     def tool_call(
         self,
@@ -285,6 +354,7 @@ class Turn:
         description: str | None = None,
         call_id: str | None = None,
         tool_type: str = "function",
+        control: dict | None = None,
     ) -> None:
         """Records one tool call. GenAI semconv's own tool-call attributes (name, arguments, result,
         description, call id, type) rather than this SDK's earlier ad hoc `tool.*` names - unlike
@@ -300,7 +370,10 @@ class Turn:
         single model/service to name - never fabricated. `description`/`call_id` are likewise omitted
         unless the caller actually has one. `tool_type` defaults to "function" (the conventional value
         for a structured name/args/result call like this - GenAI semconv defines the attribute but not
-        a closed set of values); pass a different one if a tool genuinely isn't that shape."""
+        a closed set of values); pass a different one if a tool genuinely isn't that shape.
+
+        `control`: for a connector tool called through the platform (`AgentClient.tool`), its decision -
+        `{"connector", "x-eval-decision", "x-eval-decision-id", ...}` - recorded on the span."""
         if self._root_span is None:
             return
         now = _now_iso()
@@ -322,6 +395,10 @@ class Turn:
             span.set_attribute(EVAL_ERROR, error)
         if model is not None:
             span.set_attribute(GEN_AI_REQUEST_MODEL, model)
+        if control and control.get("connector"):
+            span.set_attribute(CONTROL_CONNECTOR, control["connector"])
+        for attr, value in control_attributes(control).items():
+            span.set_attribute(attr, value)
         span.set_status(_status_for(error))
         span.end(end_time=_iso_to_ns(ended_at))
 
@@ -353,6 +430,7 @@ class AgentClient:
         workflow_name: str | None = None,
     ):
         self._url = base_url.rstrip("/") + "/api/ingest/v1/events"
+        self._base_url = base_url.rstrip("/")
         self._token = token
         self._batch_size = batch_size
         self._flush_interval_s = flush_interval_s
@@ -393,6 +471,37 @@ class AgentClient:
         system_prompt: str | None = None,
     ) -> Turn:
         return Turn(self, session_id, turn_id or _new_id(), input, reference, system_prompt)
+
+    # ------------------------------------------------------------------ add-shared-control-plane (D11)
+    def models(self, gateway_url: str, gateway_key: str, *, groups: dict[str, str] | None = None,
+               transport: httpx.BaseTransport | None = None, timeout_s: float = 300.0):
+        """A governed, OpenAI-compatible client for this agent's own model groups on the shared gateway. `groups`
+        (declared key -> gateway group) defaults to what `whoami` reports for this agent."""
+
+        if groups is None:
+            groups = whoami(self._base_url, self._token).get("gateway_model_groups") or {}
+        return GovernedModels(gateway_url, gateway_key, groups=groups, transport=transport, timeout_s=timeout_s)
+
+    def route(self, text: str, *, turn=None, data_classification: str | None = None) -> dict:
+        """The shared task catalog's route for `text`, decided by the platform (D8)."""
+        from eval_agent_sdk.control import route
+
+        return route(self._client, self._base_url, self._token, text, turn=turn,
+                     data_classification=data_classification)
+
+    def tool(self, connector: str, name: str, arguments: dict, *, turn=None, record: bool = True) -> str:
+        """Calls a registered connector's tool through the platform (D10). With `turn`, the call - allowed or
+        refused - is recorded on it as an `execute_tool` span (`record=False` leaves that to the caller)."""
+        from eval_agent_sdk.control import tool
+
+        return tool(self._client, self._base_url, self._token, connector, name, arguments, turn=turn, record=record)
+
+    def connector_tools(self) -> list[dict]:
+        """The connector tools this agent may call (its allowlist, the org baseline and each connector's own
+        allowlist applied), each `{"connector", "tool", "description", "input_schema"}` (D10)."""
+        from eval_agent_sdk.control import connector_tools
+
+        return connector_tools(self._client, self._base_url, self._token)
 
     def close(self, timeout_s: float = 5.0) -> None:
         """Flushes what it can within `timeout_s`, then stops the background thread."""

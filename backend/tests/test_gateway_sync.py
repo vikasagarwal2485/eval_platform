@@ -55,6 +55,7 @@ class _MockGateway:
         self._next_id = 1
         self._next_key_id = 1
         self.minted_aliases: set[str] = set()
+        self.keys: dict[str, dict] = {}  # token -> {key_alias, models, metadata} (add-shared-control-plane)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         if self.fail:
@@ -96,10 +97,26 @@ class _MockGateway:
             self._next_key_id += 1
             if alias is not None:
                 self.minted_aliases.add(alias)
+            self.keys[f"hash-{key}"] = {"key_alias": alias, "models": body["models"],
+                                        "metadata": dict(body.get("metadata") or {})}
             return httpx.Response(200, json={"key": key, "models": body["models"], "key_alias": alias})
+        if path == "/key/list" and request.method == "GET":
+            alias = request.url.params.get("key_alias")
+            keys = [{"token": t, **k} for t, k in self.keys.items() if alias is None or k["key_alias"] == alias]
+            return httpx.Response(200, json={"keys": keys})
+        if path == "/key/update" and request.method == "POST":
+            key = self.keys.get(body["key"])
+            if key is None:
+                return httpx.Response(404, json={"error": "key not found"})
+            if "metadata" in body:
+                key["metadata"] = dict(body["metadata"])
+            if "models" in body:
+                key["models"] = list(body["models"])
+            return httpx.Response(200, json={"key": body["key"]})
         if path == "/key/delete" and request.method == "POST":
             for alias in body.get("key_aliases", []):
                 self.minted_aliases.discard(alias)
+                self.keys = {t: k for t, k in self.keys.items() if k["key_alias"] != alias}
             return httpx.Response(200, json={"deleted_keys": body.get("key_aliases", [])})
         return httpx.Response(404)
 
@@ -495,7 +512,10 @@ def test_mint_virtual_key_posts_scoped_groups_and_returns_the_key(session, monke
     assert result.status == "ok"
     assert result.key == "sk-minted"
     assert captured["url"] == f"{GATEWAY_URL}/key/generate"
-    assert captured["json"] == {"models": [model_group_name("my-reasoner", "reasoning")], "key_alias": "my-reasoner"}
+    assert captured["json"] == {
+        "models": [model_group_name("my-reasoner", "reasoning")], "key_alias": "my-reasoner",
+        # add-shared-control-plane D3: the gateway's control guard identifies the agent from its key
+        "metadata": {"agent_id": agent.id, "agent_slug": "my-reasoner", "runtime": "external"}}
     assert captured["headers"] == {"Authorization": "Bearer admin-key"}
 
 
