@@ -15,6 +15,8 @@ function attrValue(v: TempoAttributeValue): string | number | boolean {
   if (v.intValue !== undefined) return typeof v.intValue === 'string' ? Number(v.intValue) : v.intValue;
   if (v.doubleValue !== undefined) return v.doubleValue;
   if (v.boolValue !== undefined) return v.boolValue;
+  // a string-array attribute (e.g. `harness.classify.unresolved`), shown as JSON so an empty one reads `[]`
+  if (v.arrayValue !== undefined) return JSON.stringify((v.arrayValue.values ?? []).map(attrValue));
   return '';
 }
 

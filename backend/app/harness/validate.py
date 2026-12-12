@@ -32,8 +32,6 @@ from app.harness.spec import (
     POLICY_HOOKS,
     PROFILE_DRIVERS,
     AgentSpec,
-    ConnectorRules,
-    InlineRules,
     LlmStep,
     OutputSchemaPolicy,
     PatternGuardPolicy,
@@ -95,7 +93,7 @@ def parse_document(source: str | bytes | dict) -> tuple[dict | None, list[Issue]
 # a path names only the document's own keys.
 _UNION_TAGS = {
     "single_shot", "pipeline", "router", "llm", "tool", "input_length", "pattern_guard", "pii", "output_schema",
-    "str", "DeclaredModelSpec", "InlineRules", "ConnectorRules", "CatalogRules", "slot_ref", "slot_object",
+    "str", "DeclaredModelSpec", "CatalogRules", "slot_ref", "slot_object",
     "slot_tiers", "RoutingInstructions",
 }
 
@@ -261,47 +259,16 @@ def structural_issues(spec: AgentSpec) -> list[Issue]:
                 )
             )
 
-    # router: rules and hand-offs
+    # router: the catalog's kind binding and hand-offs
     if isinstance(d, RouterDriver):
-        # add-harness-task-catalog (design.md D4): catalog rules generate their routing contract; the other forms
-        # still need routing instructions, and the catalog-only fields mean nothing without a catalog.
-        if not d.uses_catalog():
-            if d.routing is None:
-                issues.append(Issue("driver.routing", "inline and connector rules need routing instructions",
-                                    "routing_required"))
-            if d.kind_map:
-                issues.append(Issue("driver.kind_map", "kind_map applies only to catalog rules", "catalog_only"))
-            if d.shadow_classifier is not None:
-                issues.append(Issue("driver.shadow_classifier", "a shadow classifier applies only to catalog rules",
-                                    "catalog_only"))
         for kind, target in d.kind_map.items():
             if not kind or not target:
                 issues.append(Issue(f"driver.kind_map.{kind}", "kind_map entries need a kind on both sides",
                                     "kind_map"))
-        if isinstance(d.rules, ConnectorRules):
-            _check_tool_use(spec, "driver.rules", d.rules.connector, d.rules.tool, issues)
-        if isinstance(d.rules, InlineRules):
-            for i, rule in enumerate(d.rules.inline):
-                if rule.action == "short_circuit" and not rule.response:
-                    issues.append(
-                        Issue(f"driver.rules.inline[{i}].response", "a short_circuit rule needs a response", "route_rule")
-                    )
-                if rule.action == "handoff" and (rule.target_kind or "reasoning") not in d.handoff_kinds:
-                    issues.append(
-                        Issue(
-                            f"driver.rules.inline[{i}].target_kind",
-                            f"hand-off kind '{rule.target_kind or 'reasoning'}' is not in driver.handoff_kinds",
-                            "route_rule",
-                        )
-                    )
         if len(set(d.handoff_targets)) != len(d.handoff_targets):
             issues.append(Issue("driver.handoff_targets", "hand-off targets must be distinct", "handoff_targets"))
         if spec.name in d.handoff_targets:
             issues.append(Issue("driver.handoff_targets", "a router cannot hand off to itself", "handoff_targets"))
-        if d.handoff_kinds and not d.handoff_targets:
-            issues.append(
-                Issue("driver.handoff_targets", "hand-off kinds are allowed but no hand-off target is named", "handoff_targets")
-            )
     elif spec.profile != "router" and spec.connectors and not isinstance(d, PipelineDriver):
         issues.append(Issue("connectors", f"a '{d.type}' driver never calls a tool", "unused_connector"))
 
@@ -486,19 +453,6 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
                 )
 
     d = spec.driver
-    catalog_mode = isinstance(d, RouterDriver) and d.uses_catalog()
-    if (isinstance(d, RouterDriver) and not catalog_mode and d.classifier in spec.models
-            and not isinstance(spec.models[d.classifier], TieredSlot)):
-        from app.core.gateway_sync import custom_kind_endpoint
-
-        if custom_kind_endpoint(session, declared_model_ref(spec.models[d.classifier])) is None:
-            issues.append(
-                Issue(
-                    f"models.{d.classifier}",
-                    "the router's classifier slot must name a model of a registered custom-kind provider",
-                    "classifier_slot",
-                )
-            )
     custom_ok = d.classifier if isinstance(d, RouterDriver) else None
     for entry_path, key, entry in spec.model_entries():
         from app.core.gateway_sync import custom_kind_endpoint
@@ -524,11 +478,6 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
             issues.append(Issue(f"models.{slot}.policy_fallback", f"'{fallback}' is a custom-kind classifier, which only "
                                 "a router's classifier slot can fall back to", "policy_fallback"))
 
-    # add-shared-control-plane (design.md D8): the org can require every router to route by the shared task catalog
-    if org.require_catalog_routing and isinstance(d, RouterDriver) and not d.uses_catalog():
-        issues.append(Issue("driver.rules", "the org baseline requires routers to route through the shared task "
-                            "catalog (rules: {catalog: tasks})", "catalog_routing_required"))
-
     caps = org.budget_caps
     for field in _BUDGET_FIELDS:
         value, cap = getattr(spec.budgets, field), getattr(caps, field)
@@ -551,11 +500,8 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
             Issue("governance.eval_gate", "the org baseline requires an evaluation gate on every promotion", "org_gate")
         )
 
-    if catalog_mode:
-        issues += _catalog_router_issues(session, spec, agent_name)
-
     if isinstance(d, RouterDriver):
-        targets = []
+        issues += _catalog_router_issues(session, spec, agent_name)
         for i, name in enumerate(d.handoff_targets):
             target = repo.get_agent_by_name(session, name)
             if target is None:
@@ -570,20 +516,6 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
                     )
                 )
                 continue
-            if agent_name is not None and name == agent_name:
-                continue  # already reported structurally
-            targets.append(target)
-        for kind in d.handoff_kinds:
-            matching = [t.name for t in targets if t.kind == kind]
-            if len(matching) != 1:
-                detail = "none" if not matching else ", ".join(matching)
-                issues.append(
-                    Issue(
-                        "driver.handoff_kinds",
-                        f"hand-off kind '{kind}' must resolve to exactly one hosted target (found: {detail})",
-                        "handoff_ambiguous" if matching else "handoff_unresolved",
-                    )
-                )
     return issues
 
 

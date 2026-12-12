@@ -13,6 +13,8 @@ Which kind of classifier produced the signal never changes how it is resolved.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from app.harness import telemetry as T
 from app.harness.budgets import BudgetExceeded
@@ -80,23 +82,52 @@ async def classify_with(ctx: RunContext, slot: str, *, span_kind: str) -> dict:
     cat = ctx.catalog
     slot, _ = ctx.resolve_slot(slot)
     if _is_custom(ctx, slot):
+        started = datetime.now(UTC).isoformat()
         results, endpoint = await ctx.classify(slot, ctx.input)
-        ctx.recorder.tool_call(name=span_kind, args={"text": ctx.input}, result=json.dumps(results), model=endpoint,
-                               description=CLASSIFY_DESCRIPTION)
-        return signal.from_custom(cat, results, model=_model_ref(ctx, slot))
+        model = _model_ref(ctx, slot)
+        sig = signal.from_custom(cat, results, model=model)
+        # the classifier service is an external API (`extension`); `gen_ai.request.model` names its model, and the
+        # endpoint it answered from is `server.address` / `server.port`
+        ctx.recorder.tool_call(name=span_kind, args={"text": ctx.input}, result=json.dumps(results),
+                               model=model or endpoint, description=CLASSIFY_DESCRIPTION, started_at=started,
+                               tool_type=T.TOOL_TYPE_EXTENSION, span_attributes=_server_attributes(endpoint),
+                               attributes=_classify_attributes(cat, sig, span_kind))
+        return sig
     messages = [{"role": "system", "content": prompts.classifier_instructions(cat)},
                 {"role": "user", "content": f"Request:\n{ctx.input}"}]
     tool = prompts.classify_tool(cat)
     result, call, usage = await _forced_call(
         ctx, slot, messages, tool, attempts=2,
         retry_prompt=prompts.DEFAULT_RETRY_PROMPT.format(tool=prompts.CLASSIFY_TOOL))
+    # no tool call: the completion call fills everything in
+    sig = signal.empty() if call is None else signal.from_tool_args(
+        cat, call.get("args") or {}, step="classify", model=_model_ref(ctx, slot), tool=prompts.CLASSIFY_TOOL)
+    attrs = {**(result.harness_attributes or {}), **_classify_attributes(cat, sig, span_kind)}
     ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
                           prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                          kind=span_kind, attributes=result.harness_attributes or None)
-    if call is None:
-        return signal.empty()  # the completion call fills everything in
-    return signal.from_tool_args(cat, call.get("args") or {}, step="classify", model=_model_ref(ctx, slot),
-                                 tool=prompts.CLASSIFY_TOOL)
+                          kind=span_kind, attributes=attrs or None)
+    return sig
+
+
+def _server_attributes(endpoint: str | None) -> dict:
+    try:
+        url = urlsplit(endpoint or "")
+        return {T.SERVER_ADDRESS: url.hostname, T.SERVER_PORT: url.port} if url.hostname else {}
+    except ValueError:
+        return {}
+
+
+def _classify_attributes(cat, sig: dict, span_kind: str) -> dict:
+    """The classify span's verdict: `decided`, `needs_routing` (with each left dimension as `dimension:reason`) or
+    `guarded`. Only the routing classifier's span carries it - a shadow never routes."""
+    if span_kind != "classify":
+        return {}
+    if any(g.get("triggered") for g in sig["guards"].values()):
+        outcome, left = "guarded", []
+    else:
+        left = signal.unresolved(cat, sig)
+        outcome = "needs_routing" if left else "decided"
+    return {T.HARNESS_CLASSIFY_OUTCOME: outcome, T.HARNESS_CLASSIFY_UNRESOLVED: left}
 
 
 async def _complete(ctx: RunContext, driver: RouterDriver, sig: dict) -> dict:
@@ -188,8 +219,9 @@ async def run_catalog(ctx: RunContext) -> str:
         ctx.routing_record = {"signal": final, "decision": decision, "catalog": meta,
                               "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
         return ""
+    # a local rule lookup over the catalog: a `function` tool
     ctx.recorder.tool_call(name="route", args=final, result=json.dumps(decision), description=ROUTE_DESCRIPTION,
-                           attributes=_route_attributes(decision, meta, final))
+                           tool_type=T.TOOL_TYPE_FUNCTION, attributes=_route_attributes(decision, meta, final))
     shadow = await _shadow(ctx, driver)
     ctx.routing_record = {"signal": final, "shadow": shadow, "decision": decision, "catalog": meta,
                           "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
@@ -204,14 +236,22 @@ async def run_catalog(ctx: RunContext) -> str:
     kind = decision["routed_kind"]
     if kind not in ctx.handoff_targets:
         raise DriverError(f"the catalog routes to kind '{kind}', but this router has no hand-off target of that kind")
-    name = f"handoff_to_{kind}_agent"
-    description = f"Runs the hosted {kind} agent as its own governed turn and returns its final answer"
+    # GenAI `execute_tool` "agent as a tool" refinement: the span names the TARGET agent in `gen_ai.transfer.target.name`
+    # (`gen_ai.agent.name` stays this router, the caller); its arguments are what the target receives besides the
+    # request (the routing decision itself is on the `route` span). The target's turn runs inside this span, so the
+    # router's trace shows the target's own model and tool calls, and the span lasts as long as the hand-off.
+    target = ctx.handoff_targets[kind]
+    span = ctx.recorder.start_tool(
+        name=f"handoff_to_{kind}_agent", tool_type=T.TOOL_TYPE_EXTENSION, transfer_target=target,
+        description=f"Hands the request to the hosted {kind} agent, which answers it as its own governed turn",
+        args={"kind": kind, **{k: decision.get(k) for k in ("intent", "domain", "band", "difficulty")}})
     try:
-        result = await ctx.handoff(kind, signal=ctx.route_signal)
+        result = await ctx.handoff(kind, signal=ctx.route_signal, trace_parent=span.context)
     except HandoffFailed as exc:
-        ctx.recorder.tool_call(name=name, args={**decision, "target_agent": getattr(exc, "target_name", None)},
-                               error=str(exc), description=description)
+        span.end(error=str(exc), error_type="handoff_failed")
         raise
-    ctx.recorder.tool_call(name=name, args={**decision, "target_agent": result.target_name}, result=result.output,
-                           description=description)
+    except BaseException as exc:
+        span.end(error=str(exc) or type(exc).__name__, error_type=type(exc).__name__)
+        raise
+    span.end(result=result.output)
     return result.output

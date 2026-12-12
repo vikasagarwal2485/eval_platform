@@ -19,7 +19,7 @@ from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_h
 LOCAL_ONLY_SENSITIVE = {"public": ["*"], "internal": ["*"], "confidential": ["local", "custom"],
                         "restricted": ["local", "custom"]}
 PII = {"id": "pii-confidential", "type": "pii", "hooks": ["input"], "action": "classify", "classify_as": "confidential"}
-SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "ag_news": {"label": "Sports", "confidence": 0.9}}
+SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "label": {"label": "sports", "confidence": 0.9}}
 
 
 def _baseline(session, **doc):
@@ -251,10 +251,12 @@ async def test_the_trace_carries_the_classification_and_substitutions(session, s
     org_policy.ensure_seeded(session)
     _baseline(session)
     await runtime(session_factory, FakeGateway([Reply("ok")]), tracer_provider=provider).invoke(agent.id, "a@b.com please")
-    spans = {s.name: s for s in exporter.get_finished_spans()}
-    assert spans["agent.turn"].attributes["harness.data_classification"] == "confidential"
-    assert spans["gen_ai.chat"].attributes["harness.model.substituted_from"] == "@azure-main/o3-mini"
-    root = spans["agent.turn"].attributes
+    finished = exporter.get_finished_spans()
+    root_span = next(s for s in finished if s.parent is None)
+    chat = next(s for s in finished if s.attributes.get("gen_ai.operation.name") == "chat")
+    assert root_span.attributes["harness.data_classification"] == "confidential"
+    assert chat.attributes["harness.model.substituted_from"] == "@azure-main/o3-mini"
+    root = root_span.attributes
     assert root["harness.data_classification.reasons"] == "agent,policy:pii-confidential"
     assert root["harness.data_classification.pii_types"] == "email"  # the type found, never the value
     assert "a@b.com" not in repr(dict(root))
@@ -278,7 +280,7 @@ async def test_the_trace_shows_the_callers_label(session, session_factory, provi
     org_policy.ensure_seeded(session)
     result = await runtime(session_factory, FakeGateway([Reply("ok")]), tracer_provider=provider).invoke(
         agent.id, "hello", data_classification=declared)
-    root = next(s for s in exporter.get_finished_spans() if s.name == "agent.turn").attributes
+    root = next(s for s in exporter.get_finished_spans() if s.parent is None).attributes
     assert root["harness.data_classification"] == level
     assert root["harness.data_classification.reasons"] == reasons
     assert root["harness.data_classification.caller"] == declared

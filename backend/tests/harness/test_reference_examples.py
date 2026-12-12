@@ -27,7 +27,7 @@ def seeded(session, monkeypatch):
 
 def test_seed_registers_everything_and_is_idempotent(session, seeded):
     assert seeded["providers"] == ["classifier_model"]
-    assert seeded["connectors"] == ["routing-rules", "kb-search"]
+    assert seeded["connectors"] == ["kb-search"]
     assert seeded["agents"] == [
         "chatbot-agent-hosted", "reasoning-agent-hosted", "classifier-router-agent-hosted",
         "ticket-classifier-hosted", "release-notes-writer-hosted", "help-center-qa-hosted",
@@ -61,7 +61,7 @@ async def test_the_qa_example_answers_from_retrieved_context(session, session_fa
     assert result.status == "ok"
     with session_factory() as s:
         spans = s.get(HarnessRun, result.run_id).spans
-    assert [sp["name"] for sp in spans] == ["search", "gen_ai.chat"]
+    assert [sp["name"] for sp in spans] == ["kb-search.search", "gen_ai.chat"]  # the connector and its tool
     passage = spans[0]["result"]
     assert "[accounts.md]" in passage and "Forgot password" in passage
     prompt = gw.requests[0]["messages"][-1]["content"]

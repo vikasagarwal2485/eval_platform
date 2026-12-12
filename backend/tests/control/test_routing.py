@@ -15,7 +15,7 @@ from tests.control.helpers import external_agent
 from tests.harness import specs
 from tests.harness.fakes import SECRET, FakeGateway, Reply, classifier_transport, make_hosted, runtime, settings
 
-SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "ag_news": {"label": "Sports", "confidence": 0.9}}
+SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "label": {"label": "sports", "confidence": 0.9}}
 MODELS = {"classification": "@classifier_model/classifier_model", "routing": "qwen3:8b"}
 PII = {"id": "pii-confidential", "type": "pii", "hooks": ["input"], "action": "classify", "classify_as": "confidential"}
 

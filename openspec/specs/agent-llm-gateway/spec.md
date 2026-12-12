@@ -105,3 +105,77 @@ that credential without exposing its literal value in any management-interface r
   reference rather than a literal value
 - **THEN** no response from the gateway's management interface contains that credential's literal
   value
+
+### Requirement: The gateway returns the personal-data types it was told about
+When the control plane's decision for an external call names personal-data types, the gateway SHALL return them in
+the `x-eval-data-classification-pii-types` response header, comma-separated and sorted. The header SHALL be absent
+when there are none. It SHALL never carry a detected value.
+
+#### Scenario: A name in the request
+- **WHEN** an external agent's call is classified `confidential` because a `pii` policy found a name
+- **THEN** the response carries `x-eval-data-classification-pii-types: person`
+
+### Requirement: The gateway returns the decision to the agent
+For every external call it lets through, the gateway SHALL return the control plane's decision in response headers:
+- the decision, its ledger id and the enforcement mode (and, in monitor mode, the decision enforce would have made);
+- the data classification and the reasons for it, in the same form a hosted trace uses;
+- the model a substitution replaced.
+
+The agent SDK SHALL record these on the call's span, with the same classification attribute names a hosted
+trace uses, and the turn's strictest classification on its root span.
+
+#### Scenario: A confidential call's trace shows why
+- **WHEN** an external chatbot's message contains an email address and is classified `confidential`
+- **THEN** its `chat <model>` span and its turn's root (`invoke_agent <agent>`) span carry `harness.data_classification = confidential` and
+  `harness.data_classification.reasons = agent,policy:pii-confidential`, and the chat span carries the decision
+  and its ledger id
+
+### Requirement: Every external agent's request is checked by the control plane before it is routed
+Before routing any request made with an external agent's credential, the gateway SHALL obtain the control plane's
+decision for it, and SHALL apply that decision:
+- an allowed request is routed unchanged;
+- a substituted request is routed to the fallback model group named in the decision;
+- a redacted request is routed with the redacted messages;
+- a refused request is rejected with the decision's reason, and nothing is sent to any provider.
+
+Every credential the gateway issues SHALL identify its agent and runtime. A request made with a credential that
+identifies no agent SHALL be refused. When no decision can be obtained, the gateway SHALL refuse the request for an
+enforced agent.
+
+#### Scenario: A refused request never reaches a provider
+- **WHEN** an external agent's request is refused by the control plane
+- **THEN** the gateway returns an error naming the reason and the decision, and no provider deployment receives
+  the request
+
+#### Scenario: A substituted request is answered by the fallback
+- **WHEN** the control plane substitutes an external agent's request with its local fallback group
+- **THEN** the gateway routes it to that group, and the response identifies the fallback deployment that answered
+
+#### Scenario: A credential without an agent is refused
+- **WHEN** a request uses a gateway credential that identifies no registered agent
+- **THEN** the gateway refuses it as an unmanaged credential
+
+#### Scenario: A hosted agent's request is not checked twice
+- **WHEN** a hosted agent's runtime, which has already applied the control plane's decision, sends a request with
+  its platform-held credential
+- **THEN** the gateway routes it without a second decision, and records that the decision was made by the hosted
+  runtime
+
+### Requirement: The gateway serves the platform's evaluator with its own groups and key
+The platform SHALL keep one gateway model group per evaluator model in use, named for the model, created on first use
+and routed exactly as an agent's group for the same model reference. It SHALL hold one evaluator key:
+- scoped to the evaluator groups only;
+- marked as the platform's evaluation traffic;
+- stored encrypted and never returned by any API;
+- rotatable by an operator.
+
+The control guard SHALL NOT decide evaluation-key calls again, because the platform applied the classification check
+before choosing the evaluator. It SHALL still reject the evaluator key on any group outside its scope.
+
+#### Scenario: The evaluator key is scoped
+- **WHEN** a request with the evaluator key names an agent's model group instead of an evaluator group
+- **THEN** the gateway rejects it
+
+#### Scenario: Rotating the evaluator key
+- **WHEN** an operator rotates the evaluator key
+- **THEN** a new key is minted and stored, the old key stops working, and the next judge call uses the new key

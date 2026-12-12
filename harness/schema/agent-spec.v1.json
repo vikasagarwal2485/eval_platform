@@ -118,27 +118,6 @@
       "title": "CatalogRules",
       "type": "object"
     },
-    "ConnectorRules": {
-      "additionalProperties": false,
-      "properties": {
-        "connector": {
-          "minLength": 1,
-          "title": "Connector",
-          "type": "string"
-        },
-        "tool": {
-          "default": "resolve_route",
-          "minLength": 1,
-          "title": "Tool",
-          "type": "string"
-        }
-      },
-      "required": [
-        "connector"
-      ],
-      "title": "ConnectorRules",
-      "type": "object"
-    },
     "ConnectorUse": {
       "additionalProperties": false,
       "properties": {
@@ -320,30 +299,6 @@
         }
       },
       "title": "HistoryConfig",
-      "type": "object"
-    },
-    "InlineRules": {
-      "additionalProperties": false,
-      "properties": {
-        "inline": {
-          "items": {
-            "$ref": "#/$defs/RouteRule"
-          },
-          "minItems": 1,
-          "title": "Inline",
-          "type": "array"
-        },
-        "default": {
-          "$ref": "#/$defs/RouteDefault",
-          "default": {
-            "action": "error"
-          }
-        }
-      },
-      "required": [
-        "inline"
-      ],
-      "title": "InlineRules",
       "type": "object"
     },
     "InputLengthConfig": {
@@ -976,102 +931,9 @@
       "title": "PipelineDriver",
       "type": "object"
     },
-    "RouteDefault": {
-      "additionalProperties": false,
-      "properties": {
-        "action": {
-          "const": "error",
-          "default": "error",
-          "title": "Action",
-          "type": "string"
-        }
-      },
-      "title": "RouteDefault",
-      "type": "object"
-    },
-    "RouteRule": {
-      "additionalProperties": false,
-      "properties": {
-        "task": {
-          "minLength": 1,
-          "title": "Task",
-          "type": "string"
-        },
-        "label": {
-          "description": "The label to match, or `*` for any label of that task.",
-          "minLength": 1,
-          "title": "Label",
-          "type": "string"
-        },
-        "min_confidence": {
-          "anyOf": [
-            {
-              "maximum": 1,
-              "minimum": 0,
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Min Confidence"
-        },
-        "action": {
-          "enum": [
-            "short_circuit",
-            "handoff"
-          ],
-          "title": "Action",
-          "type": "string"
-        },
-        "response": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Response"
-        },
-        "target_kind": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Target Kind"
-        },
-        "target_agent": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Target Agent"
-        }
-      },
-      "required": [
-        "task",
-        "label",
-        "action"
-      ],
-      "title": "RouteRule",
-      "type": "object"
-    },
     "RouterDriver": {
       "additionalProperties": false,
+      "description": "A router routes by the shared task catalog only (add-harness-task-catalog): classify, complete what the\nclassifier cannot say with one forced routing call, resolve guards -> intent -> band override -> `kind_map`, then\nshort-circuit or hand off with the difficulty, intent and domain.",
       "properties": {
         "type": {
           "const": "router",
@@ -1079,7 +941,7 @@
           "type": "string"
         },
         "classifier": {
-          "description": "Model slot of the classifier: a custom-kind model, or (with catalog rules) a chat model.",
+          "description": "Model slot of the classifier: a custom-kind model, or a chat model.",
           "minLength": 1,
           "title": "Classifier",
           "type": "string"
@@ -1102,18 +964,7 @@
           "default": null
         },
         "rules": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/InlineRules"
-            },
-            {
-              "$ref": "#/$defs/ConnectorRules"
-            },
-            {
-              "$ref": "#/$defs/CatalogRules"
-            }
-          ],
-          "title": "Rules"
+          "$ref": "#/$defs/CatalogRules"
         },
         "handoff_targets": {
           "default": [],
@@ -1122,15 +973,6 @@
             "type": "string"
           },
           "title": "Handoff Targets",
-          "type": "array"
-        },
-        "handoff_kinds": {
-          "default": [],
-          "description": "Agent kinds the router may hand off to.",
-          "items": {
-            "type": "string"
-          },
-          "title": "Handoff Kinds",
           "type": "array"
         },
         "workflow_name": {
@@ -1144,12 +986,6 @@
           ],
           "default": null,
           "title": "Workflow Name"
-        },
-        "emit_difficulty": {
-          "default": false,
-          "description": "Ask the routing call for a 0-1 difficulty and pass it to the hand-off target.",
-          "title": "Emit Difficulty",
-          "type": "boolean"
         },
         "kind_map": {
           "additionalProperties": {
@@ -1184,9 +1020,10 @@
     },
     "RoutingInstructions": {
       "additionalProperties": false,
+      "description": "Optional additions to the catalog's generated routing call.",
       "properties": {
         "system_prompt": {
-          "description": "The routing contract; always sent, never replaced.",
+          "description": "Appended to the generated routing contract as additional instructions; never replaces it.",
           "minLength": 1,
           "title": "System Prompt",
           "type": "string"

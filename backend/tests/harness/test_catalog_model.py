@@ -27,7 +27,9 @@ def test_the_shipped_catalog_validates():
     assert report.ok, report.as_dict()
     cat = report.catalog
     assert [g.id for g in cat.guards] == ["spam"]
-    assert list(cat.intents) == ["chat", "qa", "reasoning", "generation", "classification"]
+    assert list(cat.intents) == ["chat", "qa", "support", "reasoning", "generation", "classification"]
+    # taxonomy v2: general knowledge goes to a conversational agent, help-center requests to the documents-backed kind
+    assert (cat.intents["qa"].target_kind, cat.intents["support"].target_kind) == ("chatbot", "qa")
     assert [b.id for b in cat.bands_sorted()] == ["simple", "moderate", "complex"]
     assert cat.kinds() == {"chatbot", "qa", "reasoning", "generation", "classification"}
 
@@ -41,7 +43,8 @@ def test_bands_are_half_open_and_the_last_is_closed(d, band):
 def test_overrides_pick_the_kind_by_intent_and_band():
     cat = TaskCatalog.model_validate(shipped())
     assert cat.kind_for("qa", "complex") == "reasoning"
-    assert cat.kind_for("qa", "simple") == "qa"
+    assert cat.kind_for("qa", "simple") == "chatbot"
+    assert cat.kind_for("support", "complex") == "qa"  # the override is for general questions only
     assert cat.kind_for("chat", "complex") == "chatbot"
 
 
@@ -78,17 +81,19 @@ def test_bands_must_exactly_cover_0_to_1(bands, message):
 
 def test_a_signal_map_naming_an_undeclared_domain_is_rejected():
     doc = catalog()
-    doc["signals"][1]["domain"]["Sports"] = "football"
-    assert ("signals[1].domain.Sports", "unknown_reference") in _rules(doc)
+    i = next(n for n, s in enumerate(doc["signals"]) if s.get("domain"))
+    doc["signals"][i]["domain"]["sports"] = "football"
+    assert (f"signals[{i}].domain.sports", "unknown_reference") in _rules(doc)
 
 
 def test_references_must_be_declared():
     doc = catalog(overrides=[{"intent": "nope", "band": "huge", "target_kind": "x"}])
     doc["signals"][0]["guard"] = "abuse"
-    doc["signals"].append({"head": "intent", "intent": {"x": "shopping"}})
+    i = len(doc["signals"])
+    doc["signals"].append({"head": "topic", "intent": {"x": "shopping"}})
     rules = _rules(doc)
     assert {("overrides[0].intent", "unknown_reference"), ("overrides[0].band", "unknown_reference"),
-            ("signals[0].guard", "unknown_reference"), ("signals[2].intent.x", "unknown_reference")} <= rules
+            ("signals[0].guard", "unknown_reference"), (f"signals[{i}].intent.x", "unknown_reference")} <= rules
 
 
 def test_duplicates_are_rejected():
@@ -114,8 +119,21 @@ def test_a_signal_map_targets_exactly_one_dimension():
     doc["signals"][1]["guard"] = "spam"
     assert any(e["path"] == "signals[1]" for e in _errors(doc))
     doc = catalog()
-    del doc["signals"][0]["when"]
-    assert any("`when`" in e["message"] for e in _errors(doc))
+    del doc["signals"][0]["label"]
+    assert any("needs `label`" in e["message"] for e in _errors(doc))
+    doc = catalog()
+    doc["signals"][1]["label"] = "World"  # a label map is keyed by label; `label` belongs to a guard
+    assert any("belongs to a guard" in e["message"] for e in _errors(doc))
+
+
+def test_a_stored_catalog_that_says_when_loads_and_is_written_back_as_label():
+    """Catalog versions saved before the rename use `when` for a guard's label; they load unchanged."""
+    doc = catalog()
+    doc["signals"][0]["when"] = doc["signals"][0].pop("label")
+    cat = TaskCatalog.model_validate(doc)
+    assert cat.signals[0].label == "spam"
+    signal = cat.normalized()["signals"][0]
+    assert signal["label"] == "spam" and "when" not in signal
 
 
 def test_the_default_can_only_be_error_and_the_kind_is_fixed():

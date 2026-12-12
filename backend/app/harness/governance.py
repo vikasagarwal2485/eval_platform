@@ -368,6 +368,11 @@ def prepare_rollback(session: Session, agent: Agent, number: int, *, actor: str,
         raise GovernanceError("invalid_state",
                               f"revision {number} is {rev.status}; only a previously active, retired revision can be "
                               "rolled back to")
+    # a revision written before a format change (e.g. a router on classic rules) no longer parses: refuse it clearly
+    report = validate_document(session, rev.spec, agent_name=agent.name)
+    if not report.ok:
+        raise GovernanceError("revision_invalid", "the revision no longer validates against the current spec format "
+                              "and platform state", http_status=422, issues=report.issues)
     require_provider_acks(session, agent, rev, actor=actor, provider_acks=provider_acks)
     spec = AgentSpec.model_validate(rev.spec)
     if gate_required(spec, current_baseline(session), for_rollback=True):

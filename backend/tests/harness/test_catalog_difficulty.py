@@ -16,7 +16,7 @@ from tests.harness import specs
 from tests.harness.catalog_fixtures import catalog, shipped
 from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_hosted, runtime, tool_call
 
-SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "ag_news": {"label": "Sports", "confidence": 0.9}}
+SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "label": {"label": "sports", "confidence": 0.9}}
 
 
 # ------------------------------------------------------------------ 12.1 the catalog
@@ -50,9 +50,10 @@ def test_the_estimation_order_is_validated(difficulty, rule_path):
 
 def test_difficulty_signal_maps_need_scores_in_range():
     doc = catalog()
-    doc["signals"].append({"head": "difficulty", "difficulty": {"easy": 0.1, "hard": 1.4}})
+    i = len(doc["signals"])
+    doc["signals"].append({"head": "effort", "difficulty": {"easy": 0.1, "hard": 1.4}})
     errors = validate_catalog(doc).as_dict()["errors"]
-    assert {"path": "signals[2].difficulty.hard", "message": "difficulty score 1.4 is outside [0, 1]",
+    assert {"path": f"signals[{i}].difficulty.hard", "message": "difficulty score 1.4 is outside [0, 1]",
             "rule": "difficulty_score"} in errors
 
 
@@ -178,10 +179,14 @@ async def test_flat_attributes_reach_the_otel_span(router, session_factory):
     gw = _gw({"intent": "qa", "difficulty": 0.3, "confidence": {"difficulty": 0.75}})
     rt = runtime(session_factory, gw, classifier_transport=classifier_transport(SPORTS), tracer_provider=provider)
     await rt.invoke(router.id, "Who won the 2022 FIFA World Cup?")
-    route = [sp for sp in exporter.get_finished_spans() if sp.name == "route"][0]
+    route = [sp for sp in exporter.get_finished_spans() if sp.name == "execute_tool route"][0]
     assert route.attributes["harness.route.difficulty.method"] == "llm_estimate"
     assert route.attributes["harness.route.difficulty.model"] == "qwen3:8b"
     assert route.attributes["harness.route.band"] == "simple"
+    classify = [sp for sp in exporter.get_finished_spans() if sp.name == "execute_tool classify"][0]
+    assert classify.attributes["harness.classify.outcome"] == "needs_routing"
+    assert tuple(classify.attributes["harness.classify.unresolved"]) == (
+        "intent:no_signal", "domain:intent_unresolved", "difficulty:no_signal")
 
 
 def test_the_live_catalog_can_move_to_the_order_as_a_new_version(session):

@@ -65,7 +65,7 @@ def from_custom(cat: TaskCatalog, results: dict[str, dict], *, model: str | None
         prod = producer("classifier_head", step="classify", model=model, head=m.head, label=label)
         below = m.min_confidence is not None and (confidence or 0) < m.min_confidence
         if m.guard is not None:
-            triggered = label == m.when
+            triggered = label == m.label
             if triggered and below:
                 sig["discarded"].append({"dimension": f"guard:{m.guard}", "value": True, "reason": "below_min_confidence",
                                          "confidence": confidence, "producer": prod})
@@ -214,6 +214,32 @@ def missing(cat: TaskCatalog, sig: dict[str, Any]) -> list[str]:
             out.append("domain")
     if needs_llm_difficulty(cat, sig):
         out.append("difficulty")
+    return out
+
+
+def unresolved(cat: TaskCatalog, sig: dict[str, Any]) -> list[str]:
+    """Why the classifier left each `missing()` dimension to the completion call, as `dimension:reason`:
+
+        below_min_confidence  a value was produced but under its threshold
+        unmapped              a head answered with a label its signal map does not list
+        not_in_catalog        a chat-model classifier answered outside the catalog's ids
+        no_confidence         a chat-model difficulty estimate stated no confidence
+        intent_unresolved     the domain is asked again because the intent is (a classifier's domain may not fit it)
+        no_signal             nothing produced the dimension
+
+    Empty exactly when nothing is missing, so it explains every field the completion call is asked for."""
+    head_dim = {m.head: ("difficulty" if m.difficulty is not None else "intent" if m.intent is not None else "domain")
+                for m in cat.signals if m.guard is None}
+    out = []
+    for dim in missing(cat, sig):
+        reason = next((d["reason"] for d in sig["discarded"] if d.get("dimension") == dim), None)
+        if reason is None and dim == "difficulty":
+            reason = next((r for c in sig.get("difficulty_candidates") or [] if (r := rejection(cat, c))), None)
+        if reason is None and any(head_dim.get(u.get("head")) == dim for u in sig["unmapped"]):
+            reason = "unmapped"
+        if reason is None and dim == "domain" and sig["domain"] is not None:
+            reason = "intent_unresolved"
+        out.append(f"{dim}:{reason or 'no_signal'}")
     return out
 
 

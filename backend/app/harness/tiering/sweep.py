@@ -72,7 +72,7 @@ def llm_slots_per_run(spec: AgentSpec) -> list[str]:
 
 
 def _router_for(session: Session, agent: Agent) -> Agent | None:
-    """A hosted router whose active revision rates difficulty (emit_difficulty, or catalog rules) and hands off to
+    """A hosted router (every router rates difficulty, by the task catalog) whose active revision hands off to
     `agent` (design.md D7)."""
     from app.harness.runtime import active_revision
 
@@ -81,8 +81,7 @@ def _router_for(session: Session, agent: Agent) -> Agent | None:
         if rev is None:
             continue
         spec = AgentSpec.model_validate(rev.spec)
-        # a catalog router always rates difficulty (add-harness-task-catalog); others only with emit_difficulty
-        rates = (spec.driver.emit_difficulty or spec.driver.uses_catalog()) if isinstance(spec.driver, RouterDriver) else False
+        rates = isinstance(spec.driver, RouterDriver)  # a (catalog) router always rates difficulty
         if rates and agent.name in spec.driver.handoff_targets:
             return router
     return None

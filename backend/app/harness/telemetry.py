@@ -8,6 +8,7 @@ The `harness.*` attributes are this runtime's own, purely additive ones - no SDK
 from __future__ import annotations
 
 GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
+GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
 GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 GEN_AI_USAGE_REASONING_OUTPUT_TOKENS = "gen_ai.usage.reasoning.output_tokens"
@@ -22,6 +23,18 @@ GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 GEN_AI_AGENT_ID = "gen_ai.agent.id"
 GEN_AI_AGENT_DESCRIPTION = "gen_ai.agent.description"
 GEN_AI_WORKFLOW_NAME = "gen_ai.workflow.name"
+GEN_AI_AGENT_INVOCATION_ROOT = "gen_ai.agent.invocation.root"
+GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"
+GEN_AI_TRANSFER_TARGET_NAME = "gen_ai.transfer.target.name"
+GEN_AI_TRANSFER_MODE = "gen_ai.transfer.mode"
+GEN_AI_DATA_SOURCE_ID = "gen_ai.data_source.id"
+ERROR_TYPE = "error.type"
+SERVER_ADDRESS = "server.address"
+SERVER_PORT = "server.port"
+CONTROL_CONNECTOR = "control.connector"
+TOOL_TYPE_FUNCTION = "function"  # a local function (a router's rule lookup)
+TOOL_TYPE_EXTENSION = "extension"  # an external API: a connector tool, a classifier service, another agent
+TOOL_TYPE_DATASTORE = "datastore"  # a retrieval source
 EVAL_COST = "eval.cost"
 EVAL_ERROR = "eval.error"
 EVAL_KIND = "eval.kind"
@@ -48,6 +61,10 @@ HARNESS_ROUTE_BAND = "harness.route.band"
 HARNESS_ROUTE_KIND = "harness.route.kind"
 HARNESS_ROUTE_CATALOG_VERSION = "harness.route.catalog_version"
 HARNESS_ROUTE_DIFFICULTY = "harness.route.difficulty"
+# On the `classify` span: whether the classifier settled the turn (`decided`), left dimensions to the routing call
+# (`needs_routing`) or triggered a guard (`guarded`), and each left dimension as `dimension:reason`.
+HARNESS_CLASSIFY_OUTCOME = "harness.classify.outcome"
+HARNESS_CLASSIFY_UNRESOLVED = "harness.classify.unresolved"
 # add-classification-aware-model-routing (design.md D8)
 HARNESS_DATA_CLASSIFICATION = "harness.data_classification"
 HARNESS_DATA_CLASSIFICATION_REASONS = "harness.data_classification.reasons"  # e.g. "agent,caller,policy:pii-confidential"
@@ -59,6 +76,7 @@ HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
 
 SDK_CONSTANT_NAMES = (
     "GEN_AI_REQUEST_MODEL",
+    "GEN_AI_PROVIDER_NAME",
     "GEN_AI_USAGE_INPUT_TOKENS",
     "GEN_AI_USAGE_OUTPUT_TOKENS",
     "GEN_AI_USAGE_REASONING_OUTPUT_TOKENS",
@@ -73,8 +91,56 @@ SDK_CONSTANT_NAMES = (
     "GEN_AI_AGENT_ID",
     "GEN_AI_AGENT_DESCRIPTION",
     "GEN_AI_WORKFLOW_NAME",
+    "GEN_AI_AGENT_INVOCATION_ROOT",
+    "GEN_AI_CONVERSATION_ID",
+    "GEN_AI_TRANSFER_TARGET_NAME",
+    "GEN_AI_TRANSFER_MODE",
+    "GEN_AI_DATA_SOURCE_ID",
+    "ERROR_TYPE",
+    "SERVER_ADDRESS",
+    "SERVER_PORT",
+    "CONTROL_CONNECTOR",
+    "TOOL_TYPE_FUNCTION",
+    "TOOL_TYPE_EXTENSION",
+    "TOOL_TYPE_DATASTORE",
     "EVAL_COST",
     "EVAL_ERROR",
     "EVAL_KIND",
     "EVAL_REASONING_TOKENS_APPROX",
 )
+
+
+# Span names (GenAI semconv), identical to the SDK's `tracing.root_span_name` / `chat_span_name` / `tool_span_name`
+# (`tests/harness/test_recorder.py` compares them).
+def root_operation(workflow_name: str | None) -> str:
+    return "invoke_workflow" if workflow_name is not None else "invoke_agent"
+
+
+def root_span_name(agent_name: str | None, workflow_name: str | None) -> str:
+    op = root_operation(workflow_name)
+    return f"{op} {agent_name}" if agent_name else op
+
+
+def chat_span_name(model: str | None) -> str:
+    return f"chat {model}" if model else "chat"
+
+
+def tool_span_name(tool: str) -> str:
+    return f"execute_tool {tool}"
+
+
+# `gen_ai.provider.name` from the concrete model the gateway reports (`x-litellm-model-name`): LiteLLM's provider
+# prefix, mapped to the semconv's well-known value. The platform's gateway writes only these prefixes
+# (`app/core/gateway_sync.py`); a model without a known prefix (e.g. a group name a call fell back to) gets none.
+_PROVIDER_BY_LITELLM_PREFIX = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "azure": "azure.ai.openai",
+    "ollama_chat": "ollama",
+    "ollama": "ollama",
+}
+
+
+def provider_name(model: str | None) -> str | None:
+    prefix, sep, _ = (model or "").partition("/")
+    return _PROVIDER_BY_LITELLM_PREFIX.get(prefix) if sep else None

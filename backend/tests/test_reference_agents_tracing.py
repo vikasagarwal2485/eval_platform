@@ -59,7 +59,7 @@ def test_chatbots_call_produces_a_real_span_in_one_trace_matching_turn_end(monke
     client.close(timeout_s=2.0)
     provider.shutdown()
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert call_span.attributes["gen_ai.request.model"] == "ollama_chat/qwen3:8b"
     assert call_span.attributes["gen_ai.usage.input_tokens"] == 10
     assert call_span.attributes["gen_ai.usage.output_tokens"] == 5

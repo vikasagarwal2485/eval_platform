@@ -157,7 +157,7 @@ function ConnectorForm({ existing, onDone }: { existing?: Connector; onDone: () 
               id="c-args"
               value={args}
               onChange={(e) => setArgs(e.target.value)}
-              placeholder="-m harness.connectors.routing_mcp.server"
+              placeholder="-m harness.connectors.kb_search.server"
             />
           </div>
           <div className="field">

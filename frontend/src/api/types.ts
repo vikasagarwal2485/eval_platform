@@ -766,6 +766,7 @@ export interface TempoAttributeValue {
   intValue?: string | number;
   doubleValue?: number;
   boolValue?: boolean;
+  arrayValue?: { values?: TempoAttributeValue[] };
 }
 export interface TempoAttribute {
   key: string;

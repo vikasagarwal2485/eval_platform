@@ -22,7 +22,7 @@ from tests.test_gateway_sync import _MockGateway, _patch_gateway
 
 TIERED = {"chatbot-tiered": "chatbot-tiered", "reasoning-tiered": "reasoning-tiered",
           "default-router": "default-router-agent"}
-TOPIC = {"ag_news": {"label": "Sci-Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
+TOPIC = {"ag_news": {"label": "Sci/Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
 
 
 def _seed(session, monkeypatch):
@@ -52,7 +52,7 @@ def test_tiered_reference_specs_validate_against_the_published_schema(file):
 def test_the_default_router_rates_difficulty_and_targets_the_tiered_agents():
     # add-harness-task-catalog: it routes by the shared catalog, which always rates difficulty
     spec = AgentSpec.model_validate(specs.reference("default-router"))
-    assert spec.driver.uses_catalog() and spec.driver.rules.catalog == "tasks"
+    assert spec.driver.rules.catalog == "tasks"
     assert sorted(spec.driver.handoff_targets) == ["chatbot-tiered", "reasoning-tiered"]
     assert spec.models["routing"] == "gemma4:e4b" and spec.models["classification"] == "@classifier_model/classifier_model"
     chatbot = AgentSpec.model_validate(specs.reference("chatbot-tiered"))
@@ -112,10 +112,13 @@ def test_the_six_existing_reference_agents_are_unchanged(session, monkeypatch):
 
     _seed(session, monkeypatch)
     names = {"chatbot": "chatbot-agent-hosted", "reasoning": "reasoning-agent-hosted",
-             "router": "classifier-router-agent-hosted", "classification": "ticket-classifier-hosted",
+             "classification": "ticket-classifier-hosted",
              "generation": "release-notes-writer-hosted", "qa": "help-center-qa-hosted"}
     for ref, name in names.items():
         assert content_hash(_active_spec(session, name).normalized()) == PRE_CHANGE_HASHES[ref]
+    # the classifier router routes by the shared task catalog (routes.yaml is retired)
+    router = _active_spec(session, "classifier-router-agent-hosted")
+    assert router.driver.rules.catalog == "tasks" and not router.connectors
 
 
 def test_without_cloud_tier_only_removes_that_providers_tiers():
@@ -207,13 +210,12 @@ def test_seeding_registers_the_catalog_router_and_the_catalog(session, monkeypat
     created = _seed(session, monkeypatch)
     assert "default-router-agent" in created["agents"] and latest_row(session, "tasks").version == 1
     spec = _active_spec(session, "default-router-agent")
-    assert spec.driver.uses_catalog() and spec.models["classification"] == "@classifier_model/classifier_model"
+    assert spec.driver.rules.catalog == "tasks" and spec.models["classification"] == "@classifier_model/classifier_model"
     assert validate_document(session, spec.normalized(), agent_name="default-router-agent").ok
 
 
 def test_seeding_leaves_an_existing_default_router_alone(session, monkeypatch):
-    old = specs.reference("router")
-    old["name"] = "default-router-agent"
+    old = specs.catalog_router("default-router-agent", targets=[])  # not the reference spec
     from tests.harness.fakes import make_hosted
 
     repo.create_provider(session, kind="custom", name="classifier_model", key_env=None,
@@ -224,4 +226,4 @@ def test_seeding_leaves_an_existing_default_router_alone(session, monkeypatch):
     _seed(session, monkeypatch)
     after = [(r.number, r.spec_hash) for r in session.scalars(
         select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id))]
-    assert before == after and not _active_spec(session, "default-router-agent").driver.uses_catalog()
+    assert before == after and _active_spec(session, "default-router-agent").driver.handoff_targets == []

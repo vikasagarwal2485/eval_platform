@@ -4,12 +4,14 @@ parity suite proves behavioural equivalence"; design.md D11/D12).
 Each case drives a script agent from `agents/` (imported, never modified) and its hosted reference spec with the
 same input against the same scripted model, classifier and tool responses:
 
-- **script side**: the script's own entry function (`chatbot.answer`, `reasoning_agent.solve_one`,
-  `classifier_router_agent.solve_one`) with its LLM seams faked (the gateway's chat endpoint, `litellm.completion`, the
-  `ChatOpenAI` routing LLM, the classifier call, the routing tool, the hand-off spawns), its events captured through a
-  stub `AgentClient` transport and its spans through an in-memory exporter;
+- **script side**: the script's own entry function (`chatbot.answer`, `reasoning_agent.solve_one`) with its LLM seams
+  faked (the gateway's chat endpoint, `litellm.completion`), its events captured through a stub `AgentClient`
+  transport and its spans through an in-memory exporter;
 - **hosted side**: the reference spec run by the real runtime against a `FakeGateway` answering with the same
-  replies, the real routing connector (the `harness/connectors/routing_mcp` server) and an in-memory exporter.
+  replies and an in-memory exporter.
+
+The router has no parity case: the script router and the hosted routers all route by the platform's task catalog, so
+there is no separate script-side routing to compare.
 
 `compare` normalises both (ids, timestamps and `harness.*` attributes dropped) and asserts equality of the
 `turn.start` fields, the `turn.end` status / output / error presence / models / tokens / cost / thinking, the ordered
@@ -35,14 +37,10 @@ from tests.harness.fakes import FakeGateway, Reply, classifier_transport, runtim
 AGENTS = Path(__file__).resolve().parents[4] / "agents"
 if str(AGENTS) not in sys.path:
     sys.path.insert(0, str(AGENTS))
-if str(AGENTS.parent) not in sys.path:
-    sys.path.insert(0, str(AGENTS.parent))  # the repository root (harness/connectors/routing_mcp)
 
 import chatbot  # noqa: E402
-import classifier_router_agent as router_script  # noqa: E402
 import reasoning_agent  # noqa: E402
 from eval_agent_sdk import AgentClient  # noqa: E402
-from harness.connectors.routing_mcp.server import load_routes, resolve  # noqa: E402
 
 VOLATILE_EVENT_FIELDS = {"event_id", "ts", "session_id", "turn_id", "trace_id"}
 HARNESS_ATTRS = {"harness.run_id", "harness.revision", "harness.spec_hash", "harness.traffic", "harness.data_classification",
@@ -185,79 +183,6 @@ def run_reasoning_script(monkeypatch, calls: list[Call], problem: str, *, agent_
     return cap
 
 
-class _AIResponse:
-    def __init__(self, call: Call):
-        self.tool_calls = [{"name": t["name"], "args": t["args"], "id": f"call_{i}"}
-                           for i, t in enumerate(call.tool_calls or [])]
-        self.content = call.content
-        self.response_metadata = {
-            "headers": {"x-litellm-model-name": call.model},
-            "token_usage": {"prompt_tokens": call.prompt_tokens, "completion_tokens": call.completion_tokens},
-        }
-
-
-_ROLES = {"SystemMessage": "system", "HumanMessage": "user", "AIMessage": "assistant"}
-
-
-def run_router_script(monkeypatch, calls: list[Call], problem: str, *, agent_name: str, classification: dict,
-                      targets: dict[str, tuple[str, str]], system_prompt: str | None = None,
-                      paused: set[str] | None = None, routes: dict | None = None) -> Capture:
-    """`targets`: kind -> (registered name, the answer that target produces). A kind absent from `targets` has no
-    credentials (the script's "missing target" case); a kind in `paused` fails its spawn."""
-    queue = list(calls)
-    cap = Capture()
-
-    class _Bound:
-        def invoke(self, messages):
-            cap.requests.append({
-                "messages": [{"role": _ROLES[type(m).__name__], "content": m.content} for m in messages],
-                "fallback": None,
-            })
-            return _AIResponse(queue.pop(0))
-
-    class _LLM:
-        model_name = f"{agent_name}__routing"
-
-        def bind_tools(self, tools, *, tool_choice=None):
-            cap.tool_choice = tool_choice
-            return _Bound()
-
-    monkeypatch.setattr(router_script, "make_routing_llm", lambda *a, **kw: _LLM())
-    monkeypatch.setattr(router_script, "classify", lambda url, text: classification)
-    monkeypatch.setattr(router_script, "call_resolve_route", lambda c: resolve(c, routes or load_routes()))
-    names = {tok: name for kind, (name, _) in targets.items() for tok in [f"tok-{kind}"]}
-    monkeypatch.setattr(router_script, "_discover_agent_name", lambda url, token: names.get(token))
-    paused = paused or set()
-
-    def spawn(kind):
-        def _spawn(problem_, **kw):
-            if kind in paused:
-                raise RuntimeError(f"{kind} agent is paused")
-            return targets[kind][1]
-
-        return _spawn
-
-    monkeypatch.setattr(router_script, "spawn_reasoning_agent", spawn("reasoning"))
-    monkeypatch.setattr(router_script, "spawn_chatbot_agent", spawn("chatbot"))
-    provider, exporter = _provider()
-    client = _client(cap.events, provider, agent_name=agent_name, workflow_name="classifier-router-graph")
-    try:
-        cap.output = router_script.solve_one(
-            client, "s", "http://gateway.local", "sk", problem, platform_url="http://platform.local",
-            classifier_url="http://classifier.local",
-            reasoning_agent_token="tok-reasoning" if "reasoning" in targets else None,
-            reasoning_agent_gateway_key="sk-r" if "reasoning" in targets else None,
-            chatbot_agent_token="tok-chatbot" if "chatbot" in targets else None,
-            system_prompt=system_prompt,
-        )
-    except Exception as exc:  # noqa: BLE001 - every failure mode ends the turn in an error; compared below
-        cap.error = str(exc)
-    _close(client, cap.events)
-    cap.spans = list(exporter.get_finished_spans())
-    monkeypatch.undo()
-    return cap
-
-
 # ------------------------------------------------------------------ hosted runner
 async def run_hosted(session_factory, agent_id: int, inputs: list[str], gateway_script, *,
                      classification: dict | None = None, session_id: str = "parity-session",
@@ -284,7 +209,7 @@ async def run_hosted(session_factory, agent_id: int, inputs: list[str], gateway_
                         for r in gw.requests[before_requests:]]
         out.append(cap)
     spans = list(exporter.get_finished_spans())
-    roots = [s for s in spans if s.name == "agent.turn"]
+    roots = [s for s in spans if s.parent is None]
     for cap in out:
         turn_id = cap.events[0]["turn_id"]
         root = next(r for r in roots if r.attributes.get("turn.id") == turn_id)
@@ -304,16 +229,21 @@ def normalize_events(events: list[dict]) -> list[dict]:
 
 
 def span_tuples(spans) -> tuple[dict, list[tuple]]:
-    root = next(s for s in spans if s.name == "agent.turn")
-    root_view = {k: v for k, v in root.attributes.items() if k not in HARNESS_ATTRS | {"session.id", "turn.id"}}
+    root = next(s for s in spans if s.parent is None)
+    # ids differ by construction (a session id, the platform's agent id); the hosted root also knows the spec's
+    # description, which a script is not told
+    per_run = {"session.id", "turn.id", "gen_ai.conversation.id", "gen_ai.agent.id", "gen_ai.agent.description"}
+    root_view = {k: v for k, v in root.attributes.items() if k not in HARNESS_ATTRS | per_run}
+    root_view["name"] = root.name
     root_view["status"] = root.status.status_code.name
-    children = sorted((s for s in spans if s.name != "agent.turn"), key=lambda s: s.start_time)
+    children = sorted((s for s in spans if s is not root), key=lambda s: s.start_time)
     tuples = []
     for s in children:
         a = s.attributes
         args = a.get("gen_ai.tool.call.arguments")
         tuples.append((
-            s.name, a.get("eval.kind"), a.get("gen_ai.request.model"), a.get("gen_ai.tool.name"),
+            # a chat span is named after its model, which is compared (mapped) on its own below
+            "chat" if a.get("gen_ai.operation.name") == "chat" else s.name, a.get("eval.kind"), a.get("gen_ai.request.model"), a.get("gen_ai.tool.name"),
             json.loads(args) if args else None, a.get("gen_ai.tool.call.result"),
             a.get("gen_ai.usage.input_tokens"), a.get("gen_ai.usage.output_tokens"), s.status.status_code.name,
         ))

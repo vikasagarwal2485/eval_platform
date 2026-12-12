@@ -16,7 +16,6 @@ This directory holds **data only**; the code lives in `backend/app/harness/`.
 | `reference/*.yaml` | Reference specs: hosted equivalents of the three script agents, plus classification, generation and Q&A examples |
 | `schema/agent-spec.v1.json` | The published JSON Schema (generated: `make harness-schema`) |
 | `org-baseline.yaml` | The org baseline policy, seeded into the database on first start |
-| `connectors/routing_mcp/` | The routing-rules MCP connector (`resolve_route` over `routes.yaml`), shared with `agents/classifier_router_agent.py` |
 | `connectors/kb_search/` | A reference knowledge-base MCP connector (keyword search over Markdown files) |
 
 ## Quick start
@@ -79,7 +78,7 @@ and YAML versus JSON never change it.
 | `generation` | `single_shot` | |
 | `reasoning` | `pipeline` | Ordered `llm` and `tool` steps |
 | `qa` | `pipeline` | Must retrieve through a declared connector (at least one `tool` step) |
-| `router` | `router` | classify → forced `resolve_route` call → short-circuit, hand-off or error |
+| `router` | `router` | classify → one forced routing call for what the classifier cannot say → the task catalog's short-circuit, hand-off or error |
 
 **Pipeline steps.** An `llm` step has a `model` slot, a `prompt` template, `system_prompt` (whether the composed
 system prompt is sent), `record_thinking` and a `kind` span label. A `tool` step has a `connector`, a `tool` and
@@ -87,18 +86,23 @@ system prompt is sent), `record_thinking` and a `kind` span label. A `tool` step
 `{steps.<earlier-id>.output}`; write `{{` and `}}` for literal braces. Nothing else is accepted, including
 `{input.__class__}`. The turn's output is the output of the step named by `driver.output`, or of the last step.
 
-**Router.** The router needs:
+**Router.** Every router routes by the shared task catalog (*Task catalog*, below). It needs:
 
-- `classifier`: a slot naming a **custom-kind** provider's model, the context classifier;
+- `classifier`: a slot naming the classifier - a **custom-kind** provider's model, or a chat model;
 - `routing_model`: the slot for the routing call;
-- `routing`: `system_prompt` (the routing contract, always sent; an agent system prompt is appended as
-  "Additional instructions"), `retry_prompt` and `max_attempts`;
-- `rules`: either `{connector, tool}` (a routing tool) or `{inline: [...], default}` (first match wins; `*` matches
-  any label; `min_confidence` applies);
-- `handoff_targets` and `handoff_kinds`: each allowed kind must resolve to exactly one **hosted** target.
+- `rules: {catalog: tasks}`: the catalog it routes by;
+- `handoff_targets`: its **hosted** hand-off agents, and `kind_map` for the catalog kinds it has no agent of its own
+  for (for example `{qa: chatbot}`);
+- optionally `routing`: `system_prompt` (appended to the generated routing contract as "Additional instructions"),
+  `retry_prompt` and `max_attempts`.
+
+Classic rules routing - inline rules, or a `resolve_route` connector, with `handoff_kinds` and `emit_difficulty` -
+was removed: such a spec no longer validates, and a revision written that way can no longer be promoted or rolled
+back to (`422 revision_invalid`).
 
 A hand-off runs the target as its own governed turn, under its own identity, policies and budgets and in a new
-session. The router records a `handoff_to_<kind>_agent` span, and the two runs are linked in the run ledger.
+session. The router records a `handoff_to_<kind>_agent` span naming the target in `gen_ai.transfer.target.name`; the
+target's turn is traced inside that span, and the two runs are linked in the run ledger.
 
 ## Policies
 
@@ -195,10 +199,8 @@ The runtime makes every tool call itself. A call goes through only when:
 `pre_tool` and `post_tool` policies, the tool-call budget and the connector's timeout all apply. A crash or a
 timeout fails only that call.
 
-The two reference connectors, registered by `make harness-seed`, are:
+The reference connector, registered by `make harness-seed`, is:
 
-- `routing-rules`: `connectors/routing_mcp` (`resolve_route`) and its `routes.yaml`. The script router
-  `agents/classifier_router_agent.py` spawns the same server;
 - `kb-search`: `connectors/kb_search` (`search(query, top_k)`). Point `KB_CORPUS_DIR` at your own folder of
   Markdown files to search it instead.
 
@@ -280,9 +282,9 @@ tiering:
 
 ### Where the difficulty comes from
 
-1. **A router.** With `driver.emit_difficulty: true`, the router's existing forced routing call also returns a
-   `difficulty` in [0, 1]. A missing or out-of-range value falls back to a deterministic heuristic. The score travels
-   with the hand-off. The router never chooses the target's models.
+1. **A router.** Every router rates the request's difficulty from the catalog's `difficulty.estimate` order (a
+   classifier head, the routing call's estimate, then a deterministic heuristic). The score travels with the
+   hand-off. The router never chooses the target's models.
 2. **The agent's estimator.** When the agent is invoked directly, `tiering.estimator: {model: <untiered slot>}`
    makes one cheap rating call before the driver runs.
 3. **Neither.** Each slot uses its `default` tier.
@@ -348,12 +350,18 @@ rules routes by it, so routing stays consistent whichever classifier a router us
 | Dimension | Says | Decides |
 |---|---|---|
 | **guards** (`spam`) | is it allowed? | short-circuit, before any routing |
-| **intent** (`chat`, `qa`, `reasoning`, `generation`, `classification`) | what is being asked | the *kind* of agent |
+| **intent** (`chat`, `qa`, `support`, `reasoning`, `generation`, `classification`) | what is being asked | the *kind* of agent |
 | **domain** (`sports`, `algebra`, ...; per intent) | about what | nothing; recorded and reported |
 | **difficulty** (0-1; bands `simple` / `moderate` / `complex`) | how hard | the target's model *tier* |
 
+`qa` is a general-knowledge question and goes to the `chatbot` kind. `support` (the user's account, billing, orders or
+the product) goes to the documents-backed `qa` kind, such as `help-center-qa-hosted`. The two were split in catalog v5,
+matching the llms routing taxonomy v2.
+
 The catalog also holds `overrides` (for example `qa` + `complex` goes to `reasoning`) and `signals`, which map a
-custom-kind classifier's heads and labels onto these dimensions.
+custom-kind classifier's heads and labels onto these dimensions. A signal reads one `head` (a key of the classifier's
+results) and is either a guard (`guard` plus the `label` that triggers it) or a label -> value map for `intent`,
+`domain` or `difficulty`. Stored catalogs that still say `when` for a guard's label load unchanged.
 
 ### A catalog router
 
@@ -373,13 +381,20 @@ driver:
      A result below its `min_confidence` is discarded.
    - A **chat-model** classifier makes one forced `classify_request` call. Its instructions and allowed values are
      generated from the catalog, so it can only answer with declared ids.
-2. **Complete.** Whatever intent or domain is still missing (the local classifier has no intent head) comes from one
-   forced `route_request` call on the router's routing model slot, limited to the missing fields. While the intent is
+2. **Complete.** Whatever intent, domain or difficulty is still missing (no signal, or below its `min_confidence`)
+   comes from one forced `route_request` call on the router's routing model slot, limited to the missing fields. While the intent is
    unknown it is also asked for a domain. A classifier's domain is kept only when it belongs to the final intent.
 3. **Difficulty.** Difficulty comes from the catalog's `difficulty.estimate` order, below.
 4. **Resolve.** Guards are checked first. Then the intent gives a kind, an override may change it by difficulty band,
    and `kind_map` translates it. The catalog default is `error`. The router hands off with the difficulty, intent and
    domain.
+
+The classify span says whether the classifier settled the turn:
+- `harness.classify.outcome`: `decided`, `needs_routing` (the routing call fills in the rest) or `guarded`;
+- `harness.classify.unresolved`: each field left to the routing call as `field:reason`. The reason is
+  `below_min_confidence`, `no_signal`, `unmapped` (the head's label has no catalog value), `intent_unresolved` (a
+  domain asked again because the intent is unknown) or a rejected difficulty candidate's reason. Example:
+  `["difficulty:below_min_confidence"]`.
 
 **Kinds and agents.** The catalog decides which *kind* of agent a request needs, and each router binds kinds to its
 own agents. Validation requires every kind the catalog can route to to have exactly one hosted hand-off target, or a
@@ -411,8 +426,9 @@ difficulty:
   llm_min_confidence: 0.6                   # an LLM estimate counts only if the model states at least this confidence
 ```
 
-- **`classifier`** is a head mapped to scores in `signals`, for example `{head: difficulty, difficulty: {easy: 0.15,
-  hard: 0.85}}`. None is mapped yet.
+- **`classifier`** is a head mapped to scores in `signals`. The shipped catalog maps the local classifier's
+  `difficulty` head: `{head: difficulty, difficulty: {simple: 0.15, moderate: 0.55, complex: 0.85}, min_confidence:
+  0.7}`.
 - **`llm`** is the classifier's or the completion call's estimate. The generated schemas ask for a confidence, and it
   is required when a minimum is set. An estimate with no confidence, or a low one, is rejected (`no_confidence` or
   `below_min_confidence`) and the next method is used.
@@ -435,14 +451,15 @@ Harness page → **Task catalog**, or `PUT /api/harness/catalog/tasks`.
 1. Run a router with a strong classifier and the local classifier as its `shadow_classifier`.
    `reference/default-router-llm.yaml` does exactly this with Azure OpenAI.
 2. The router's **Tiering** tab shows **classifier agreement** per dimension, with the disagreements. A dimension the
-   local classifier never produces (intent, today) shows as *not covered*.
+   local classifier does not produce shows as *not covered*.
 3. **Export the labelled dataset** (JSONL: text, `intent`, `domain`, band, each with its producer and confidence).
    - Filter by method and model, for example `method=llm_classification&model=@azure-openai/o3-mini`, so the
      labels come only from the strong classifier and not from estimates.
    - Guarded inputs and inputs a policy withheld are excluded.
    - The text is the recorded, redacted input.
-4. Train a new head in the `llms` repository, for example `intent`, and map it in the catalog's `signals`. Every
-   catalog router uses it from its next turn, with no router change.
+4. Retrain the heads in the `llms` repository (its routing taxonomy, `tasks/routing/taxonomy.yaml`, uses the
+   catalog's ids) and map them in the catalog's `signals`. Pick each `min_confidence` from the llms evaluation's
+   coverage and accuracy table. Every catalog router uses the new heads from its next turn, with no router change.
 
 ## Data classification and allowed providers
 
@@ -509,8 +526,8 @@ an external agent and a hosted one with the same level, input, model and baselin
 runtimes' decisions go to one ledger, shown on each agent's Governance tab.
 
 - **The task catalog** is shared too: an external router asks `POST /api/control/v1/route` for a route from the
-  same catalog version hosted catalog routers use. `require_catalog_routing: true` in the org baseline rejects a
-  hosted router that does not route by the catalog, and marks an external router's turns `ungoverned`
+  same catalog version hosted routers use. Hosted routers always route by the catalog;
+  `require_catalog_routing: true` in the org baseline marks an external router's turns `ungoverned`
   (`catalog_bypass`) when they hand off without a catalog route.
 - **Connectors** registered here are callable by external agents through
   `POST /api/control/v1/connectors/{name}/tools/{tool}`, limited by each agent's connector allowlist and the
@@ -524,10 +541,52 @@ min_external_enforcement: enforce
 require_catalog_routing: false
 ```
 
+## Traces
+
+With `EVAL_OTEL_ENDPOINT` set, hosted turns and SDK-instrumented external turns emit the same span tree, following the
+[OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/registry/attributes/gen-ai.md):
+
+| Span | When | Key attributes |
+|---|---|---|
+| `invoke_agent <agent>` | the turn's root (`invoke_workflow <agent>` when the driver declares a `workflow_name`) | `gen_ai.operation.name`, `gen_ai.agent.name` / `.id` / `.description`, `gen_ai.conversation.id` (the session), `gen_ai.agent.invocation.root` (top-level turns only), `harness.*` |
+| `chat <model>` | each model call | `gen_ai.request.model` (the concrete model the gateway called), `gen_ai.provider.name`, `gen_ai.usage.*`, `eval.kind`, `eval.cost` |
+| `execute_tool <tool>` | each tool call (kind INTERNAL) | `gen_ai.tool.name` / `.type` / `.description`, `gen_ai.tool.call.arguments` / `.result`, `gen_ai.agent.name` (the agent that called the tool) |
+
+- **Agent vs tool.** `gen_ai.agent.*` always names the agent the span belongs to, or the caller of a tool. It never
+  names a tool or a hand-off's target.
+- **Tool types.** `function` is a local function, such as the router's `route` lookup or `short_circuit`. `extension`
+  calls something outside the agent: a connector tool, the classifier service, a hand-off.
+- **Connector tools** are named `<connector>.<tool>`, for example `execute_tool kb-search.search`, with
+  `control.connector`.
+- **The classifier** (`execute_tool classify`) names its model in `gen_ai.request.model` and its endpoint in
+  `server.address` / `server.port`.
+- **Hand-offs** follow the agent-transfer convention. `execute_tool handoff_to_<kind>_agent` keeps the router in
+  `gen_ai.agent.name` and names the target in `gen_ai.transfer.target.name`, with mode `return_to_caller`. Its
+  arguments are the signal the target receives, and it lasts the whole hand-off. The target's own turn (`invoke_* <target>`,
+  not marked as root) is traced inside it, in the router's trace, so one trace shows the routing and the answer:
+
+  ```
+  invoke_workflow classifier-router-agent-hosted
+  ├─ execute_tool classify
+  ├─ chat ollama_chat/qwen3:8b            only when the classifier left something unresolved
+  ├─ execute_tool route
+  └─ execute_tool handoff_to_qa_agent     -> help-center-qa-hosted
+     └─ invoke_workflow help-center-qa-hosted
+        ├─ execute_tool kb-search.search
+        └─ chat <model>
+  ```
+- **Providers.** `gen_ai.provider.name` comes from the gateway's provider prefix of the concrete model: `ollama_chat/`
+  gives `ollama`, `azure/` gives `azure.ai.openai`, and `openai/` and `anthropic/` give themselves. It is left out
+  when the model has no known prefix.
+- **Failures** set the span status, `error.type` (`_OTHER` when there is no finer class) and `eval.error`, the message.
+- **Older traces** keep their original names (`agent.turn`, `gen_ai.chat`, a bare tool name); stored traces are never
+  rewritten.
+
 ## Parity with the script agents
 
-`reference/chatbot.yaml`, `reasoning.yaml` and `router.yaml` reproduce `agents/chatbot.py`,
-`reasoning_agent.py` and `classifier_router_agent.py` (the router in its `--routing rules` mode). The golden parity
+`reference/chatbot.yaml` and `reasoning.yaml` reproduce `agents/chatbot.py` and `reasoning_agent.py`. The router
+needs no parity case: `reference/router.yaml` and `agents/classifier_router_agent.py` both route by the platform's
+shared task catalog, so there is no separate script-side routing to compare. The golden parity
 suite (`backend/tests/harness/parity/`) runs each script and its spec against the same scripted responses. It
 compares their `turn.start` and `turn.end` events, their ordered spans (name, kind, model, tool, arguments, result)
 and every outgoing message. The intended differences are asserted explicitly:
@@ -535,12 +594,7 @@ and every outgoing message. The intended differences are asserted explicitly:
 1. **Both chatbots go through the gateway** (add-shared-control-plane) and record the gateway-reported concrete
    model, `ollama_chat/qwen3:8b` - the script no longer calls Ollama directly, so the former model-name deviation
    is gone.
-2. **Hand-offs run in process** instead of as subprocesses. The router's own turn is identical, and the target
-   still records its own turn under its own identity.
-3. **Suite replay** (`--suite`) becomes one `invoke` per case with a `reference`.
-
-The routing-rules lookup is recorded inside the single `routing` span, whose output is the decision, exactly as the
-script records it.
+2. **Suite replay** (`--suite`) becomes one `invoke` per case with a `reference`.
 
 ## Troubleshooting
 
@@ -552,7 +606,7 @@ script records it.
 | `422 ack_required` on stage, promote or rollback | The revision uses a hosted provider not acknowledged for this agent. Repeat the request with `provider_acks`, or use *Acknowledge and …* on the Harness tab |
 | `422 forced_tier_live` | `force_tier` / `force_difficulty` are accepted only with `"mode": "test"` |
 | `budget_exceeded: per-turn tier cost ceiling` | Even the lowest tier's estimated cost exceeds what is left of the ceiling. Raise `max_cost_per_turn_usd` or add a cheaper (local) tier |
-| `422 no_difficulty_source` on a sweep | Tag cases `difficulty:<0-1>`, register a router with `emit_difficulty: true` that hands off to the agent, or declare `tiering.estimator` |
+| `422 no_difficulty_source` on a sweep | Tag cases `difficulty:<0-1>`, register a router that hands off to the agent, or declare `tiering.estimator` |
 | `422 budget_not_confirmed` on a sweep | The confirmed budget is below the estimate; the response carries the estimate per tier |
 | `409 no_active_revision` | The first revision is still waiting on its evaluation gate (see the Harness tab) |
 | `409 session_busy`, `429 concurrency_limit` | A turn for that session is already running, or the per-agent or global concurrency cap is reached |

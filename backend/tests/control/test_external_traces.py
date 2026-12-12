@@ -112,7 +112,15 @@ def _run(world: World, **tool_kw):
     out = chatbot.answer(client, models, "s1", chatbot.DEFAULT_SYSTEM_PROMPT, [], QUESTION, tools=tools)
     client.close(timeout_s=2.0)
     provider.shutdown()
-    return out, {s.name: s for s in exp.get_finished_spans()}, [s.name for s in exp.get_finished_spans()]
+    spans = exp.get_finished_spans()
+    return out, {_role(s): s for s in spans}, [_role(s) for s in spans]
+
+
+def _role(span) -> str:
+    """`turn` for the root (`invoke_agent <agent>`), `chat` for a model call (`chat <model>`), else the tool's name."""
+    if span.parent is None:
+        return "turn"
+    return span.attributes.get("gen_ai.tool.name") or span.attributes["gen_ai.operation.name"]
 
 
 def test_the_chatbot_offers_its_connector_tools_and_traces_the_call_and_the_classification():
@@ -123,18 +131,18 @@ def test_the_chatbot_offers_its_connector_tools_and_traces_the_call_and_the_clas
     assert world.tool_calls == [{"arguments": {"query": "reset password"}, "turn_id": world.tool_calls[0]["turn_id"]}]
     assert world.gateway[1]["messages"][-1] == {"role": "tool", "tool_call_id": "call_1",
                                                 "content": "[account.md] Reset your password from Settings > Security."}
-    assert order == ["gen_ai.chat", "kb-search.search", "gen_ai.chat", "agent.turn"]
+    assert order == ["chat", "kb-search.search", "chat", "turn"]
 
     tool = spans["kb-search.search"].attributes
     assert tool["gen_ai.operation.name"] == "execute_tool" and tool["control.connector"] == "kb-search"
     assert tool["control.decision"] == "allow" and tool["control.decision_id"] == "30"
     assert "Settings > Security" in tool["gen_ai.tool.call.result"]
 
-    chat = spans["gen_ai.chat"].attributes
+    chat = spans["chat"].attributes
     assert chat["harness.data_classification"] == "confidential"
     assert chat["harness.data_classification.reasons"] == "agent,policy:pii-confidential"
     assert chat["control.decision"] == "allow" and chat["control.decision_id"] == "26"
-    root = spans["agent.turn"].attributes
+    root = spans["turn"].attributes
     assert root["harness.data_classification"] == "confidential"
     assert root["harness.data_classification.reasons"] == "agent,policy:pii-confidential"
 
@@ -145,7 +153,7 @@ def test_retrieve_then_answer_for_a_model_that_cannot_call_tools():
     assert world.tool_calls[0]["arguments"] == {"query": QUESTION}
     assert "tools" not in world.gateway[0] and len(world.gateway) == 1
     assert "Context:\n[account.md] Reset your password" in world.gateway[0]["messages"][-1]["content"]
-    assert order == ["kb-search.search", "gen_ai.chat", "agent.turn"]
+    assert order == ["kb-search.search", "chat", "turn"]
 
 
 def test_without_connectors_the_chatbot_makes_one_plain_call():
@@ -153,7 +161,7 @@ def test_without_connectors_the_chatbot_makes_one_plain_call():
     world.platform = lambda r: (httpx.Response(200, json={"tools": []}) if r.url.path.endswith("/connectors")
                                 else httpx.Response(200, json={"accepted": 1, "rejected": []}))
     out, _, order = _run(world, offer=True, retrieve=None)
-    assert len(world.gateway) == 1 and "tools" not in world.gateway[0] and order == ["gen_ai.chat", "agent.turn"]
+    assert len(world.gateway) == 1 and "tools" not in world.gateway[0] and order == ["chat", "turn"]
 
 
 # ------------------------------------------------------------------ platform: decide reasons and tool listing
@@ -218,8 +226,8 @@ async def test_a_name_in_an_external_call_is_traced_by_type_not_value():
     chatbot.answer(client, models, "s1", chatbot.DEFAULT_SYSTEM_PROMPT, [], ALBERTO)
     client.close(timeout_s=2.0)
     provider.shutdown()
-    spans = {s.name: dict(s.attributes) for s in exp.get_finished_spans()}
-    for name in ("gen_ai.chat", "agent.turn"):
+    spans = {_role(s): dict(s.attributes) for s in exp.get_finished_spans()}
+    for name in ("chat", "turn"):
         assert spans[name]["harness.data_classification.reasons"] == "agent,policy:pii-confidential"
         assert spans[name]["harness.data_classification.pii_types"] == "person"
         assert "Alberto" not in repr(spans[name])

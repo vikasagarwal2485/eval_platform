@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from app import repo
+from app.harness.catalog.prompts import ROUTE_TOOL
 from app.main import create_app
 from app.models import AgentSpecRevision, AgentTurn, HarnessRun, HarnessTierSweepCase, TurnEvaluation
 from app.schemas import CaseIn, SuiteIn
@@ -18,7 +19,7 @@ from tests.harness import specs
 from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_hosted, settings, tool_call
 
 ACTOR = {"X-Actor": "alice"}
-TOPIC = {"ag_news": {"label": "Sci-Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
+TOPIC = {"ag_news": {"label": "Sci/Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
 ANSWERS = {"low": "Final answer: 5", "medium": "Final answer: 4", "high": "Final answer: 4"}
 
 
@@ -33,7 +34,7 @@ def _reply(body):
     group = body["model"]
     if group.endswith("__routing"):
         return Reply("", model="ollama_chat/qwen3:8b", tool_calls=[tool_call(
-            "resolve_route", {"classification": TOPIC, "complexity": "reasoning", "difficulty": 0.7})])
+            ROUTE_TOOL, {"intent": "reasoning", "difficulty": 0.7, "confidence": {"intent": 0.9, "difficulty": 0.9}})])
     if group.endswith("__rater"):
         return Reply("0.4", model="ollama_chat/qwen2.5:0.5b")
     tier = _tier_of(group)
@@ -251,17 +252,13 @@ def test_case_tags_give_the_difficulty(client, session, session_factory):
     assert {(c["difficulty"], c["difficulty_source"]) for c in out["cases"]} == {(0.85, "case_config")}
 
 
-def test_a_difficulty_emitting_router_rates_cases_with_its_routing_call_only(client, session, session_factory, chat):
+def test_a_router_rates_cases_with_its_routing_call_only(client, session, session_factory, chat):
     repo.create_provider(session, kind="custom", name="classifier_model", key_env=None,
                          base_url="http://classifier.local", ack_at=None)
     agent = make_hosted(session, specs.tiered_chatbot())
     make_hosted(session, specs.reference("reasoning"))
-    router_spec = specs.reference("router")
-    router_spec["driver"].update(emit_difficulty=True, handoff_targets=["tiered-bot", "reasoning-agent-hosted"],
-                                 rules={"inline": [{"task": "spam", "label": "*", "action": "handoff",
-                                                    "target_kind": "chatbot"}]})
-    router_spec["connectors"] = []
-    make_hosted(session, router_spec)
+    make_hosted(session, specs.catalog_router("classifier-router-agent-hosted",
+                                              targets=["tiered-bot", "reasoning-agent-hosted"]))
     _suite(session_factory, [CaseIn(category="reasoning", prompt="2+2?", expected="4")])
     out = _sweep(client, agent.id)
     assert {(c["difficulty"], c["difficulty_source"]) for c in out["cases"]} == {(0.7, "router")}

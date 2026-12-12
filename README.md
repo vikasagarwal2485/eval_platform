@@ -510,10 +510,9 @@ curl -s -X POST http://127.0.0.1:8000/api/control/v1/admin/key-metadata
 ```
 
 Without `EVAL_GATEWAY_URL` and `EVAL_GATEWAY_ADMIN_KEY`, no agent can be spawned: every flavor, the chatbot
-included, answers through the gateway with a minted virtual key. With catalog routing (the default) the platform
-makes a router's classification and routing calls; with `--routing rules` the router calls the
-context-classifier service itself, at the address registered as its `classification` custom model (default
-`http://127.0.0.1:8765`).
+included, answers through the gateway with a minted virtual key. The platform makes a router's classification and
+routing calls, by the shared task catalog; the classifier is the address registered as the router's
+`classification` custom model (default `http://127.0.0.1:8765`).
 
 ## Running an agent from the CLI
 
@@ -576,20 +575,15 @@ EVAL_AGENT_TOKEN=<TOKEN> EVAL_GATEWAY_KEY=<VIRTUAL_KEY> agents/.venv/bin/python 
 | Flag | Required | Default | Purpose |
 |---|---|---|---|
 | `--platform-url` | yes | - | Eval platform base URL |
-| `--token` | yes (or `$EVAL_AGENT_TOKEN`) | `$EVAL_AGENT_TOKEN` | This router's ingest token; also used to discover its routing group and classifier URL |
+| `--token` | yes (or `$EVAL_AGENT_TOKEN`) | `$EVAL_AGENT_TOKEN` | This router's ingest token; the platform routes the request for it by the shared task catalog |
 | `--problem TEXT` / `--task TEXT` | one of them | - | The problem to route and answer (`--task` is an alias) |
-| `--routing` | no | `catalog` | `catalog`: the platform's shared task catalog decides the route; `rules`: classify, routing call, `routes.yaml` through the `routing-rules` connector |
-| `--gateway-url` | no | `$EVAL_GATEWAY_URL` or `http://localhost:4000` | Gateway base URL |
-| `--gateway-key` | with `--routing rules` | `$EVAL_GATEWAY_KEY` | This router's gateway virtual key |
-| `--routing-model-group` | no | discovered | Overrides the routing-call gateway group |
-| `--routing-fallback-group` | no | unset | Fallback group for the routing call |
-| `--classifier-url` | no | discovered, else `http://127.0.0.1:8765` | Overrides the context-classifier service address |
+| `--gateway-url` | no | `$EVAL_GATEWAY_URL` or `http://localhost:4000` | The gateway its hand-off targets answer through (the router makes no model call itself, so it has no gateway key) |
 | `--reasoning-agent-token` | for reasoning hand-offs | `$EVAL_REASONING_AGENT_TOKEN` | Ingest token of the reasoning agent it hands off to |
 | `--reasoning-agent-gateway-key` | for reasoning hand-offs | `$EVAL_REASONING_AGENT_GATEWAY_KEY` | Gateway virtual key of that reasoning agent |
 | `--chatbot-agent-token` | for chatbot hand-offs | `$EVAL_CHATBOT_AGENT_TOKEN` | Ingest token of the chatbot agent it hands off to |
 | `--chatbot-agent-gateway-key` | for chatbot hand-offs | `$EVAL_CHATBOT_AGENT_GATEWAY_KEY` | Gateway virtual key of that chatbot agent |
-| `--system-prompt` | no | unset | Extra instructions appended to the built-in routing prompt |
-| `--skill NAME` | no | none | Fetches a platform skill and adds it to those extra instructions; repeatable |
+| `--system-prompt` | no | unset | Recorded on the turn; the catalog route's prompts are generated from the catalog |
+| `--skill NAME` | no | none | Fetches a platform skill and adds it to the recorded system prompt; repeatable |
 | `--otel-endpoint` | no | `$EVAL_OTEL_ENDPOINT` | OTLP gRPC endpoint for spans; also forwarded to the hand-off subprocess |
 
 ```bash

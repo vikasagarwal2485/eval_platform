@@ -3,9 +3,11 @@
 
 `TurnRecorder` is a line-for-line counterpart of the SDK's `Turn`: the same `turn.start` / `turn.end` event dicts
 (validated against the platform's own `TurnStartEvent` / `TurnEndEvent`), the same accumulation of models, token
-totals, cost and thinking text, and - when tracing is configured - the same span tree: an `agent.turn` root with one
-`gen_ai.chat` child per model call and one span per tool call, carrying the SDK's exact attribute names. The only
-additions are the `harness.*` root attributes.
+totals, cost and thinking text, and - when tracing is configured - the same GenAI-semconv span tree: an
+`invoke_agent <agent>` (or `invoke_workflow <agent>`) root with one `chat <model>` child per model call and one
+`execute_tool <tool>` child per tool call, carrying the SDK's exact attribute names. The additions are the `harness.*`
+attributes, and nesting: a hand-off target's turn is recorded inside the hand-off's tool span (`parent_context`), so a
+router's trace shows the target agent's own calls.
 
 Events go to `emit` (the runtime applies live events through the shared ingest function; test and gate traffic
 never reaches ingest). Every call is also kept as a plain dict in `spans`, which the run ledger stores for test and
@@ -66,8 +68,14 @@ class TurnRecorder:
         emit: Callable[[dict], None] | None = None,
         tracer_provider: TracerProvider | None = None,
         harness_attributes: dict | None = None,
+        agent_id: str | None = None,
+        agent_description: str | None = None,
+        parent_context=None,
     ):
+        """`parent_context`: the OTel context of the span this turn runs inside (a router's hand-off span); `None`
+        for a top-level turn, which is then marked `gen_ai.agent.invocation.root`."""
         self.session_id = session_id
+        self.agent_name = agent_name
         self.turn_id = turn_id
         self._emit = emit or (lambda _event: None)
         self._models: list[str] = []
@@ -86,14 +94,25 @@ class TurnRecorder:
         if tracer_provider is not None:
             try:
                 tracer = tracer_provider.get_tracer("eval_platform.harness")
-                self._root_span = tracer.start_span("agent.turn", start_time=time.time_ns(), kind=SpanKind.INTERNAL)
-                self._root_span.set_attribute("session.id", session_id)
-                self._root_span.set_attribute("turn.id", turn_id)
+                self._root_span = tracer.start_span(
+                    T.root_span_name(agent_name, workflow_name), context=parent_context, start_time=time.time_ns(),
+                    kind=SpanKind.INTERNAL,
+                )
+                root = self._root_span
+                root.set_attribute(T.GEN_AI_OPERATION_NAME, T.root_operation(workflow_name))
+                if parent_context is None:
+                    root.set_attribute(T.GEN_AI_AGENT_INVOCATION_ROOT, True)
+                root.set_attribute(T.GEN_AI_CONVERSATION_ID, session_id)
+                root.set_attribute("session.id", session_id)
+                root.set_attribute("turn.id", turn_id)
                 if agent_name is not None:
-                    self._root_span.set_attribute(T.GEN_AI_AGENT_NAME, agent_name)
+                    root.set_attribute(T.GEN_AI_AGENT_NAME, agent_name)
+                if agent_id is not None:
+                    root.set_attribute(T.GEN_AI_AGENT_ID, agent_id)
+                if agent_description:
+                    root.set_attribute(T.GEN_AI_AGENT_DESCRIPTION, agent_description)
                 if workflow_name is not None:
-                    self._root_span.set_attribute(T.GEN_AI_OPERATION_NAME, "invoke_workflow")
-                    self._root_span.set_attribute(T.GEN_AI_WORKFLOW_NAME, workflow_name)
+                    root.set_attribute(T.GEN_AI_WORKFLOW_NAME, workflow_name)
                 for key, value in (harness_attributes or {}).items():
                     if value is not None:
                         self._root_span.set_attribute(key, value)
@@ -179,12 +198,15 @@ class TurnRecorder:
             try:
                 tracer = self._provider.get_tracer("eval_platform.harness")
                 span = tracer.start_span(
-                    "gen_ai.chat", context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT
+                    T.chat_span_name(model), context=self._root_ctx, start_time=_iso_to_ns(started_at),
+                    kind=SpanKind.CLIENT,
                 )
                 for key, value in attributes.items():
                     span.set_attribute(key, value)
                 span.set_attribute(T.GEN_AI_OPERATION_NAME, "chat")
                 span.set_attribute(T.GEN_AI_REQUEST_MODEL, model)
+                if (provider := T.provider_name(model)) is not None:
+                    span.set_attribute(T.GEN_AI_PROVIDER_NAME, provider)
                 if prompt_tokens is not None:
                     span.set_attribute(T.GEN_AI_USAGE_INPUT_TOKENS, prompt_tokens)
                 if completion_tokens is not None:
@@ -196,6 +218,8 @@ class TurnRecorder:
                     span.set_attribute(T.EVAL_COST, cost)
                 if kind is not None:
                     span.set_attribute(T.EVAL_KIND, kind)
+                if error:
+                    span.set_attribute(T.ERROR_TYPE, "_OTHER")
                 span.set_status(_status_for(error))
                 span.end(end_time=_iso_to_ns(ended_at))
             except Exception:  # noqa: BLE001
@@ -212,52 +236,75 @@ class TurnRecorder:
         error: str | None = None,
         model: str | None = None,
         description: str | None = None,
-        tool_type: str = "function",
+        tool_type: str = T.TOOL_TYPE_FUNCTION,
         attributes: dict | None = None,
+        transfer_target: str | None = None,
+        transfer_mode: str = "return_to_caller",
+        data_source: str | None = None,
+        connector: str | None = None,
+        error_type: str | None = None,
+        span_attributes: dict | None = None,
     ) -> None:
-        """`attributes`: additive `harness.*` attributes (add-harness-task-catalog: the routing decision), kept on the
-        ledger span under `harness` and set on the OTel span - only when given, so other spans are unchanged."""
-        now = _now_iso()
-        started_at, ended_at = started_at or now, ended_at or now
-        attributes = {k: v for k, v in (attributes or {}).items() if v is not None}
-        self.spans.append(
-            {
-                "name": name,
-                "type": "tool",
-                "tool": name,
-                "args": args or {},
-                "result": result,
-                "error": error,
-                "model": model,
-                "started_at": started_at,
-                "ended_at": ended_at,
-                **({"harness": attributes} if attributes else {}),
-            }
-        )
-        if self._root_span is None:
-            return
-        try:
-            tracer = self._provider.get_tracer("eval_platform.harness")
-            span = tracer.start_span(name, context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT)
-            span.set_attribute(T.GEN_AI_OPERATION_NAME, "execute_tool")
-            span.set_attribute(T.GEN_AI_TOOL_NAME, name)
-            span.set_attribute(T.GEN_AI_TOOL_TYPE, tool_type)
-            if description is not None:
-                span.set_attribute(T.GEN_AI_TOOL_DESCRIPTION, description)
-            if args:
-                span.set_attribute(T.GEN_AI_TOOL_CALL_ARGUMENTS, json.dumps(args, default=str))
-            if result is not None:
-                span.set_attribute(T.GEN_AI_TOOL_CALL_RESULT, result)
-            if error:
-                span.set_attribute(T.EVAL_ERROR, error)
-            if model is not None:
-                span.set_attribute(T.GEN_AI_REQUEST_MODEL, model)
-            for key, value in attributes.items():
-                span.set_attribute(key, value)
-            span.set_status(_status_for(error))
-            span.end(end_time=_iso_to_ns(ended_at))
-        except Exception:  # noqa: BLE001
-            pass
+        """One finished tool call (the SDK's `Turn.tool_call`). `attributes`: additive `harness.*` attributes (the
+        routing decision), kept on the ledger span under `harness` and set on the OTel span - only when given."""
+        self.start_tool(name=name, args=args, started_at=started_at, model=model, description=description,
+                        tool_type=tool_type, attributes=attributes, transfer_target=transfer_target,
+                        transfer_mode=transfer_mode, data_source=data_source, connector=connector,
+                        span_attributes=span_attributes).end(result=result, error=error, error_type=error_type, ended_at=ended_at)
+
+    def start_tool(
+        self,
+        *,
+        name: str,
+        args: dict | None = None,
+        started_at: str | None = None,
+        model: str | None = None,
+        description: str | None = None,
+        tool_type: str = T.TOOL_TYPE_FUNCTION,
+        attributes: dict | None = None,
+        transfer_target: str | None = None,
+        transfer_mode: str = "return_to_caller",
+        data_source: str | None = None,
+        connector: str | None = None,
+        span_attributes: dict | None = None,
+    ) -> ToolSpan:
+        """Opens a tool span now and returns it; `ToolSpan.end` records it. Work done in between under
+        `ToolSpan.context` (a hand-off target's turn) is nested inside it, and the span covers its real duration.
+
+        GenAI `execute_tool` convention: named `execute_tool <name>`, kind INTERNAL; `gen_ai.agent.name` is the agent
+        that called the tool (this turn's agent), a hand-off's target goes in `gen_ai.transfer.target.name`, a
+        connector in `control.connector`, a retrieval source in `gen_ai.data_source.id`. `span_attributes`: other
+        OTel attributes (e.g. `server.address`), set on the span only - not kept on the ledger like `attributes`."""
+        span = None
+        if self._root_span is not None:
+            try:
+                tracer = self._provider.get_tracer("eval_platform.harness")
+                span = tracer.start_span(T.tool_span_name(name), context=self._root_ctx,
+                                         start_time=_iso_to_ns(started_at) if started_at else time.time_ns(),
+                                         kind=SpanKind.INTERNAL)
+                span.set_attribute(T.GEN_AI_OPERATION_NAME, "execute_tool")
+                span.set_attribute(T.GEN_AI_TOOL_NAME, name)
+                span.set_attribute(T.GEN_AI_TOOL_TYPE, tool_type)
+                if self.agent_name is not None:
+                    span.set_attribute(T.GEN_AI_AGENT_NAME, self.agent_name)
+                if transfer_target is not None:
+                    span.set_attribute(T.GEN_AI_TRANSFER_TARGET_NAME, transfer_target)
+                    span.set_attribute(T.GEN_AI_TRANSFER_MODE, transfer_mode)
+                if data_source is not None:
+                    span.set_attribute(T.GEN_AI_DATA_SOURCE_ID, data_source)
+                if description is not None:
+                    span.set_attribute(T.GEN_AI_TOOL_DESCRIPTION, description)
+                if model is not None:
+                    span.set_attribute(T.GEN_AI_REQUEST_MODEL, model)
+                if connector is not None:
+                    span.set_attribute(T.CONTROL_CONNECTOR, connector)
+                for key, value in (span_attributes or {}).items():
+                    if value is not None:
+                        span.set_attribute(key, value)
+            except Exception:  # noqa: BLE001 - telemetry being broken never blocks a turn
+                span = None
+        return ToolSpan(self, span, name=name, args=args, started_at=started_at or _now_iso(), model=model,
+                        attributes=attributes)
 
     # ---------------------------------------------------------------- end
     @property
@@ -297,3 +344,50 @@ class TurnRecorder:
         TurnEndEvent.model_validate(end)
         self._send(end)
         return end
+
+
+class ToolSpan:
+    """A tool span opened by `TurnRecorder.start_tool`; `end` records it on the ledger and finishes the OTel span."""
+
+    def __init__(self, recorder: TurnRecorder, span, *, name: str, args: dict | None, started_at: str,
+                 model: str | None, attributes: dict | None):
+        self._recorder, self._span = recorder, span
+        self._name, self._args, self._started_at, self._model = name, args, started_at, model
+        self._attributes = {k: v for k, v in (attributes or {}).items() if v is not None}
+        self.context = set_span_in_context(span) if span is not None else None
+
+    def end(self, *, result: str | None = None, error: str | None = None, error_type: str | None = None,
+            args: dict | None = None, ended_at: str | None = None) -> None:
+        ended_at = ended_at or _now_iso()
+        args = self._args if args is None else args
+        self._recorder.spans.append(
+            {
+                "name": self._name,
+                "type": "tool",
+                "tool": self._name,
+                "args": args or {},
+                "result": result,
+                "error": error,
+                "model": self._model,
+                "started_at": self._started_at,
+                "ended_at": ended_at,
+                **({"harness": self._attributes} if self._attributes else {}),
+            }
+        )
+        span = self._span
+        if span is None:
+            return
+        try:
+            if args:
+                span.set_attribute(T.GEN_AI_TOOL_CALL_ARGUMENTS, json.dumps(args, default=str))
+            if result is not None:
+                span.set_attribute(T.GEN_AI_TOOL_CALL_RESULT, result)
+            if error:
+                span.set_attribute(T.EVAL_ERROR, error)
+                span.set_attribute(T.ERROR_TYPE, error_type or "_OTHER")
+            for key, value in self._attributes.items():
+                span.set_attribute(key, value)
+            span.set_status(_status_for(error))
+            span.end(end_time=_iso_to_ns(ended_at))
+        except Exception:  # noqa: BLE001
+            pass

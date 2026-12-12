@@ -14,9 +14,8 @@ a model that never produced their answers.
   one turn has multiple spans, potentially from different models. `--suite` replays a suite file's reasoning
   cases and sends each one's expected answer as the turn's reference, so the platform's deterministic correctness
   check runs alongside the evaluator's score.
-- **`classifier_router_agent.py`** - a LangChain/LangGraph multi-agent orchestrator: gets a route for the problem
-  from the platform's shared task catalog (or, with `--routing rules`, classifies it and makes one gateway-routed
-  routing call), then either hands the problem to `reasoning_agent.py` or `chatbot.py` (each its own, separately
+- **`classifier_router_agent.py`** - a LangGraph multi-agent orchestrator: gets a route for the problem from the
+  platform's shared task catalog, then either hands the problem to `reasoning_agent.py` or `chatbot.py` (each its own, separately
   registered agent) or finishes the turn immediately with a canned response. See *Classifier-routed multi-agent
   orchestrator* below.
 
@@ -42,7 +41,12 @@ directly. A refused call ends the turn in a visible error naming the reason (`Co
   `harness.data_classification` / `harness.data_classification.reasons` /
   `harness.data_classification.pii_types` (for example `person`, never the name itself) / `harness.model.substituted_from`
   attributes a hosted trace has (the turn's strictest level also goes on its root span). A connector call is an
-  `execute_tool` span named `<connector>.<tool>` with `control.connector` and its decision.
+  `execute_tool <connector>.<tool>` span (tool type `extension`) with `control.connector` and its decision.
+- **Spans follow the OpenTelemetry GenAI conventions**, the same as a hosted turn's: an `invoke_agent <agent>` root
+  (`invoke_workflow <agent>` when the client is given a `workflow_name`), `chat <model>` per model call with
+  `gen_ai.provider.name`, and `execute_tool <tool>` per tool call. `Turn.tool_call()` takes `tool_type` (`function`,
+  `extension` or `datastore`), `transfer_target` (for a hand-off: the target agent's name, recorded as
+  `gen_ai.transfer.target.name`), `data_source` and `error_type`. See [harness/README.md](../harness/README.md#traces).
 
 ```python
 from eval_agent_sdk import AgentClient, ControlDenied
@@ -254,62 +258,46 @@ agents/.venv/bin/python -m agents.reasoning_agent --platform-url http://localhos
 
 ## Classifier-routed multi-agent orchestrator
 
-`classifier_router_agent.py` (`openspec/changes/add-classifier-router-agent`) proves the same gateway-only,
-self-discovered, fallback-capable task-routing conventions `reasoning_agent.py` already uses hold for a real
-agentic-framework (LangChain/LangGraph) agent that uses actual LLM-driven tool-calling and hands work off to a
-*second*, independently registered agent - not just a single agent making several calls of its own.
+`classifier_router_agent.py` (`openspec/changes/add-classifier-router-agent`) is a LangGraph agent that hands work
+off to a *second*, independently registered agent - not just a single agent making several calls of its own.
 
 Per turn:
-1. **Classify** - an HTTP call to an external, already-running context-classifier service
-   (`https://github.com/vikasagarwal2485/llms/tree/main/classifier_model`'s `POST /classify`) - a `tool` span,
-   not an `llm` span. Not a generative model call, so it is explicitly exempt from the gateway-only constraint
-   every other call in this repo's agents is held to.
-2. **Route** - one gateway-routed LLM call (via `langchain-openai`'s `ChatOpenAI`, addressed to this agent's own
-   discovered `routing` task group) that must call the `resolve_route` tool, reached over MCP, to decide what
-   happens next. The tool's own result *is* the routing decision - the orchestrator's own code never branches on
-   the classifier's raw labels.
-3. **Act** - either **hand off** to `reasoning_agent.py` or to `chatbot.py` (`add-chatbot-handoff`), depending on
-   the routing decision's `target_kind`, spawned as its own subprocess with its own platform credentials (it
-   registers its own, separate turn, under its own agent identity - never attributed to the orchestrator's
-   spans), or **short-circuit**: finish the turn immediately with a canned response and no further model call at
-   all. An unmapped classification result ends the turn in a visible error rather than guessing a branch - so
-   does a routing decision wanting a hand-off kind this run was never given credentials for.
+1. **Route** - the router asks the platform for a route (`client.route()`, `POST /api/control/v1/route`). The
+   platform classifies the request with the router's registered classifier and makes the routing call on its behalf,
+   under the control plane, by the **shared task catalog** (`harness/catalog/tasks.yaml`, stored on the platform as
+   catalog `tasks`) - the same guards, intents and difficulty bands the hosted catalog routers use. The decision names
+   the action, the hand-off kind and the request's data classification; the router's own code never branches on the
+   classifier's raw labels, and it makes no model call of its own (so it needs no gateway key).
+2. **Act** - either **hand off** to `reasoning_agent.py` or to `chatbot.py`, depending on the decision's
+   `target_kind`, spawned as its own subprocess with its own platform credentials (it registers its own, separate
+   turn, under its own agent identity) together with the router's data classification and the route id, or
+   **short-circuit**: finish the turn immediately with the decision's fixed response (the catalog's `spam` guard). A
+   request the catalog has no route for ends the turn in a visible error rather than a guess - so does a decision
+   wanting a hand-off kind this run was never given credentials for.
 
-The `resolve_route` tool is served by `harness/connectors/routing_mcp/server.py` (at the repository root), a small
-standalone MCP server (stdio transport) this agent spawns from the repository root and owns for the duration of
-resolving one turn's routing decision. The hosted router uses the same server as its `routing-rules` connector. Its
-label -> action mapping lives in `harness/connectors/routing_mcp/routes.yaml` - edit that file to add, reorder or
-change rules; no code change is needed anywhere.
+The router's turn records `execute_tool route` and `execute_tool short_circuit` or `execute_tool
+handoff_to_<kind>_agent`. The hand-off span names the target in `gen_ai.transfer.target.name` and lasts until the
+target answers. The target runs as its own process, so its spans are in its own trace, under its own agent.
+
+To change how requests are routed, edit the catalog on the Harness page (Catalog) or with
+`PUT /api/harness/catalog/tasks`; every save is versioned, audited, and applies to every catalog router's next turn.
 
 ### Prerequisites
 
-- The context-classifier service running and reachable (default `http://127.0.0.1:8765`).
-- That service registered as a **`custom`-kind** provider/model on the platform (`add-custom-model-provider-kind`)
-  - no key, just a base URL - so this agent can discover its address instead of relying on a hardcoded one:
-
-  ```bash
-  curl -s -X POST http://localhost:8000/api/providers \
-    -H 'Content-Type: application/json' \
-    -d '{"kind": "custom", "name": "context-classifier", "base_url": "http://127.0.0.1:8765"}'
-  curl -s -X POST http://localhost:8000/api/providers/<id-from-above>/models \
-    -H 'Content-Type: application/json' -d '{"model_id": "classify"}'
-  ```
-
-- This agent registered with a `router` kind, a `routing` declared model (any chat-capable model/group), a
-  `classification` declared model pointing at the custom provider's model above, and one or more
-  `handoff_agent_names` naming its own hand-off targets by their registered name:
+- The context-classifier service running and reachable (default `http://127.0.0.1:8765`), registered as a
+  **`custom`-kind** provider/model on the platform (`make harness-seed` registers it as `classifier_model`).
+- This agent registered with a `router` kind, a `routing` declared model (any chat-capable model; the platform makes
+  the routing call with it), a `classification` declared model pointing at the custom provider's model above, and one
+  or more `handoff_agent_names` naming its own hand-off targets by their registered name:
 
   ```bash
   curl -s -X POST http://localhost:8000/api/agents \
     -H 'Content-Type: application/json' \
-    -d '{"name": "classifier-router-agent", "kind": "router", "declared_models": {"routing": "qwen3:8b", "classification": "@context-classifier/classify"}, "handoff_agent_names": ["reasoning-agent", "chatbot-agent"]}'
+    -d '{"name": "classifier-router-agent", "kind": "router", "declared_models": {"routing": "qwen3:8b", "classification": "@classifier_model/classifier_model"}, "handoff_agent_names": ["reasoning-agent", "chatbot-agent"]}'
   ```
 
-- `reasoning_agent.py` registered too (however you'd normally run it), for the reasoning hand-off branch - note
-  its token and gateway key.
-- `chatbot.py` registered too (`add-chatbot-handoff`), for the chatbot hand-off branch - note its token and
-  gateway key (it answers through the gateway).
-- A virtual gateway key for *this* agent, scoped to its own `routing` group (`gateway/README.md`).
+- `reasoning_agent.py` and `chatbot.py` registered too, for the two hand-off branches - note each one's token and
+  gateway key (both answer through the gateway).
 
 ### Running it
 
@@ -321,65 +309,15 @@ EVAL_CHATBOT_AGENT_TOKEN=<chatbot-agent's-token> EVAL_CHATBOT_AGENT_GATEWAY_KEY=
   --problem "The Lakers won their basketball game last night in overtime."
 ```
 
-By default (`--routing catalog`) the platform resolves the route from the **shared task catalog** - the same
-catalog hosted catalog routers use - making the classification and routing calls on this router's behalf under
-the control plane, and returns the route with the request's data classification. The router passes both the
-classification and the route id to the child it hands off to. `--routing rules` keeps the original path below
-(classify, one routing call, `routes.yaml`) and then needs this router's own `--gateway-key`; it resolves
-`routes.yaml` through the platform's registered `routing-rules` connector rather than a server it starts itself.
+`--reasoning-agent-token`/`--reasoning-agent-gateway-key` and `--chatbot-agent-token`/`--chatbot-agent-gateway-key`
+are each **optional** - a run that will never route to a given hand-off kind need not supply its credentials - but a
+decision that *does* want a kind this run has no credentials for ends that turn in a visible error rather than
+silently misrouting or crashing.
 
-Both the routing model group and the classifier's address are discovered from this agent's own registration at
-startup (`GET /api/ingest/v1/whoami` - the same mechanism `reasoning_agent.py` uses, extended by
-`add-custom-model-provider-kind` to also expose a `custom`-kind dependency's address). Override either
-explicitly when needed - e.g. to point a test run at a different agent's group or a different classifier
-instance - with no platform round-trip for the one(s) you override:
-
-```bash
-agents/.venv/bin/python -m agents.classifier_router_agent --routing rules \
-  --platform-url ... --token ... --gateway-url ... --gateway-key ... \
-  --routing-model-group my-router__routing --classifier-url http://127.0.0.1:9999 \
-  --problem "..."
-```
-
-`--routing-fallback-group` names a gateway group to fall back to if the routing call's primary group is
-unreachable, the same way `reasoning_agent.py`'s fallback flags work.
-
-`--reasoning-agent-token`/`--reasoning-agent-gateway-key` and `--chatbot-agent-token` (`add-chatbot-handoff`)
-are each **optional** - a run that will never route to a given hand-off kind need not supply its credentials -
-but a routing decision that *does* want a kind this run has no credentials for ends that turn in a visible
-error rather than silently misrouting or crashing. `chatbot.py` itself has no self-discovery of its own model,
-so the chatbot branch discovers the target's declared model on its behalf (via `whoami()`, using the target's
-own token) and passes it through explicitly.
-
-**Chatbot vs. reasoning is decided by `complexity`, not by news topic**: the classifier only knows spam and
-`ag_news` topic, neither of which says how much reasoning a problem needs - topic-only routing sent
-"What is the capital of Finland?" (topic `Sci-Tech`/`Business`) to the reasoning agent. So the routing LLM
-now sees the problem text and sets a required `complexity` argument (`simple` or `reasoning`) on its
-`resolve_route` call; if it omits or garbles it, a deterministic heuristic (`heuristic_complexity()`: math
-expressions, reasoning keywords, long or multi-question prompts -> `reasoning`) fills it in. The agent adds
-it to the classification as `complexity: {"label": ..., "source": "routing_llm" | "heuristic"}`, and
-`routes.yaml` matches `complexity` right after the spam rule: `simple` -> chatbot, `reasoning` -> reasoning.
-
-**A note on the classifier's own labels**: the reference `routes.yaml` routes any confidently
-`spam`-labeled result (`min_confidence: 0.8` - see below) to the short-circuit branch, then routes on
-`complexity` (above). The `ag_news` topic rules after that are only a fallback for callers that don't supply
-`complexity`: `Sports`/`World` go to the chatbot, every other topic (`Business`/`Sci-Tech`) to reasoning -
-a demonstration split, not a claim that a topic label reliably predicts how much reasoning a problem needs.
-The classifier is also a
-real, independently trained model, and its `spam` detector can be noisy in practice - a perfectly ordinary
-sentence can land barely above its 0.5 binary decision boundary (e.g. 0.54) even while the *other* loaded
-task (`ag_news`) classifies it with real confidence. If you want to see the classifier's raw confidence for
-a given sentence first, `curl -s -X POST http://127.0.0.1:8765/classify -d '{"text": "..."}'`.
-
-**`min_confidence` (found via live testing)**: a rule in `routes.yaml` may name a minimum confidence its own
-task's result must meet - a label match below it doesn't count, and `resolve_route` keeps checking the
-remaining rules, exactly as if that rule weren't there for this result. Found live: a genuine
-partial-differential-equation problem was short-circuited as spam on a 0.54 `spam` confidence alone, even
-though `ag_news` classified it (as `Sci-Tech`) at 0.79 confidence. The reference `spam` rule's own
-`min_confidence: 0.8` is deliberately the highest bar in this file - short-circuiting is the most
-consequential action available (the problem is discarded outright, with no model call and no chance to
-answer), so it should take the most convincing. A rule with no `min_confidence` (every `ag_news` rule here)
-is unaffected, matching on label alone exactly as before this field existed.
+The hosted equivalent, `classifier-router-agent-hosted` (`harness/reference/router.yaml`), routes by the same catalog
+and hands off to `chatbot-agent-hosted` / `reasoning-agent-hosted` in process. The former `routes.yaml` route map,
+its `routing-rules` connector, this script's `--routing rules` mode and hosted classic rules routers are retired:
+every router routes by the catalog.
 
 ## Demonstration setup: agent and evaluator on different models
 

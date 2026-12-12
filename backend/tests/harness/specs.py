@@ -15,6 +15,7 @@ def reference(name: str) -> dict:
     return yaml.safe_load((REFERENCE_DIR / f"{name}.yaml").read_text())
 
 
+
 def chatbot(name: str = "support-bot", **over) -> dict:
     spec = {
         "apiVersion": "harness/v1",
@@ -108,7 +109,7 @@ def tiered_pipeline(name: str = "tiered-reasoner", **over) -> dict:
 # ------------------------------------------------------------------ add-harness-task-catalog
 def catalog_router(name: str = "catalog-router", *, targets: list[str] | None = None, kind_map: dict | None = None,
                    classifier: str = "@classifier_model/classifier_model", shadow: str | None = None) -> dict:
-    """A router on catalog rules (no connectors, no routing instructions needed)."""
+    """A router (routers route by the shared task catalog; no connectors, no routing instructions needed)."""
     spec = reference("router")
     spec["name"] = name
     spec["connectors"] = []
@@ -116,7 +117,6 @@ def catalog_router(name: str = "catalog-router", *, targets: list[str] | None = 
     driver = spec["driver"]
     driver.pop("routing", None)
     driver["rules"] = {"catalog": "tasks"}
-    driver["handoff_kinds"] = []
     driver["handoff_targets"] = list(targets if targets is not None else ["chat-target", "reasoning-target"])
     driver["kind_map"] = dict(kind_map if kind_map is not None else
                               {"qa": "chatbot", "generation": "chatbot", "classification": "chatbot"})

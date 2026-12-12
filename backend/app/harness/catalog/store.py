@@ -96,7 +96,7 @@ def impact_report(session: Session, cat: TaskCatalog) -> list[dict]:
     for agent, rev in rows:
         spec = AgentSpec.model_validate(rev.spec)
         d = spec.driver
-        if not isinstance(d, RouterDriver) or not d.uses_catalog() or d.rules.catalog != cat.name:  # type: ignore[union-attr]
+        if not isinstance(d, RouterDriver) or d.rules.catalog != cat.name:
             continue
         problems = coverage_issues(cat, d.kind_map, router_target_kinds(session, d.handoff_targets, exclude=agent.name))
         if problems:

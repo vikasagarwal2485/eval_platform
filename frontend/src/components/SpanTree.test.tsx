@@ -115,6 +115,46 @@ describe('SpanTree', () => {
     expect(container.querySelector('.trace-attrs')).toBeTruthy();
   });
 
+  it('shows a string-array attribute as JSON, an empty one as []', async () => {
+    const arrayTrace: TempoTrace = {
+      batches: [
+        {
+          resource: { attributes: [] },
+          scopeSpans: [
+            {
+              scope: { name: 'eval_platform.harness' },
+              spans: [
+                {
+                  traceId: 'xjfjx9KzqckZvNJERZSY1g==',
+                  spanId: 'root==',
+                  name: 'classify',
+                  kind: 'SPAN_KIND_CLIENT',
+                  startTimeUnixNano: '1000000000',
+                  endTimeUnixNano: '2000000000',
+                  attributes: [
+                    {
+                      key: 'harness.classify.unresolved',
+                      value: { arrayValue: { values: [{ stringValue: 'difficulty:below_min_confidence' }] } },
+                    },
+                    { key: 'harness.empty', value: { arrayValue: {} } },
+                  ],
+                  status: { code: 'STATUS_CODE_OK' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    mockApi({ [`GET /traces/${TRACE_ID}`]: arrayTrace });
+    render(<SpanTree traceId={TRACE_ID} />);
+    await userEvent.setup().click(screen.getByText('Trace'));
+    expect(
+      await screen.findByText('harness.classify.unresolved=["difficulty:below_min_confidence"]', { exact: false }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('harness.empty=[]', { exact: false })).toBeInTheDocument();
+  });
+
   it('shows a clear message for a trace that cannot be found', async () => {
     mockApi({
       [`GET /traces/${TRACE_ID}`]: jsonError(404, { code: 'trace_not_found', message: 'no trace' }),

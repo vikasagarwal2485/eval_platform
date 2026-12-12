@@ -9,15 +9,15 @@ afterEach(() => vi.unstubAllGlobals());
 
 const connector = (over = {}) => ({
   id: 1,
-  name: 'routing-rules',
+  name: 'kb-search',
   transport: 'mcp_stdio',
   stdio: {
     interpreter: 'backend',
     command: null,
-    args: ['-m', 'harness.connectors.routing_mcp.server'],
+    args: ['-m', 'harness.connectors.kb_search.server'],
     cwd: '.',
   },
-  tools: ['resolve_route'],
+  tools: ['search'],
   credential_env: {},
   timeout_s: 30,
   enabled: true,
@@ -52,15 +52,15 @@ function setup(routes: Record<string, unknown> = {}) {
 describe('connectors', () => {
   it('lists connectors and their live tools', async () => {
     const { user } = setup({
-      'GET /harness/connectors/routing-rules/tools': {
-        connector: 'routing-rules',
-        tools: [{ name: 'resolve_route', description: 'Resolve a route', allowed: true }],
+      'GET /harness/connectors/kb-search/tools': {
+        connector: 'kb-search',
+        tools: [{ name: 'search', description: 'Search the knowledge base', allowed: true }],
       },
     });
-    expect(await screen.findByRole('heading', { name: 'routing-rules' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'kb-search' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'List tools' }));
-    const tools = await screen.findByRole('list', { name: 'Tools of routing-rules' });
-    expect(within(tools).getByText('resolve_route')).toBeInTheDocument();
+    const tools = await screen.findByRole('list', { name: 'Tools of kb-search' });
+    expect(within(tools).getByText('search')).toBeInTheDocument();
     expect(within(tools).getByText('allowed')).toBeInTheDocument();
   });
 
@@ -85,11 +85,11 @@ describe('connectors', () => {
 
   it('disables a connector and reports a blocked delete', async () => {
     const { user, calls } = setup({
-      'POST /harness/connectors/routing-rules/disable': connector({ enabled: false }),
-      'DELETE /harness/connectors/routing-rules': () =>
+      'POST /harness/connectors/kb-search/disable': connector({ enabled: false }),
+      'DELETE /harness/connectors/kb-search': () =>
         jsonError(409, {
           code: 'connector_in_use',
-          message: "connector 'routing-rules' is used by: router",
+          message: "connector 'kb-search' is used by: router",
         }),
     });
     await user.click(await screen.findByRole('button', { name: 'Disable' }));

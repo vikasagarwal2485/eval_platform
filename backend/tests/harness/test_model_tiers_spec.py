@@ -17,9 +17,7 @@ from tests.harness import specs
 PRE_CHANGE_HASHES = {
     "chatbot": "d5dde917707750c6003506da6b5d2a1dcc0fd873bc3d16cb24ad0c5644250462",
     "reasoning": "7b6e54550bc2b72812dbed060da259f7075df446df3f1823d112cdfd6894fad8",
-    # router: its classifier slot was repointed from the duplicate `@context-classifier/multi-task` registration to
-    # the existing `@classifier_model/classifier_model` (same service); nothing else in it changed.
-    "router": "92f80dcf187590eae87f232463ba8f2a5dd246d1f58c08029a0a3c90503da610",
+    # router is not pinned: it moved from the retired routes.yaml connector onto the shared task catalog
     "classification": "0ccc22c322fa1ab6ad3aa0997d805bf875d93308c86dde45727b914096992a22",
     "qa": "a8e534e46788f346373001c7b7d4f7938152b9a5fb706be477a2774d4345475a",
     "generation": "a65b7ba529654e535a768abd55e635875472317b76465c1047e885215342bca6",
@@ -83,9 +81,6 @@ def test_untiered_reference_specs_hash_exactly_as_before(name):
 
 
 def test_new_fields_are_kept_in_the_normalised_form_once_set():
-    router = specs.reference("router")
-    router["driver"]["emit_difficulty"] = True
-    assert AgentSpec.model_validate(router).normalized()["driver"]["emit_difficulty"] is True
     assert "tiering" in AgentSpec.model_validate({**specs.tiered_chatbot(), "tiering": {}}).normalized()
 
 
@@ -178,7 +173,7 @@ def test_a_tier_model_reference_is_checked_at_its_path():
 
 
 def test_the_router_classifier_cannot_be_tiered():
-    router = specs.reference("router")
+    router = specs.catalog_router()
     router["models"]["classification"] = specs.tiered_slot()
     assert ("models.classification", "tier_classifier") in _rules(router)
 

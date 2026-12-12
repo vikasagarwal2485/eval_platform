@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, field_validator
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, Tag, field_validator, model_validator
 
 from app.schemas import DeclaredModelSpec
 
@@ -102,33 +102,12 @@ class PipelineDriver(_Strict):
 
 
 class RoutingInstructions(_Strict):
-    system_prompt: str = Field(min_length=1, description="The routing contract; always sent, never replaced.")
+    """Optional additions to the catalog's generated routing call."""
+
+    system_prompt: str = Field(min_length=1, description="Appended to the generated routing contract as additional "
+                               "instructions; never replaces it.")
     retry_prompt: str = Field(min_length=1, description="The corrective message sent when no tool call is found.")
     max_attempts: int = Field(default=2, ge=1, le=5)
-
-
-class RouteRule(_Strict):
-    task: str = Field(min_length=1)
-    label: str = Field(min_length=1, description="The label to match, or `*` for any label of that task.")
-    min_confidence: float | None = Field(default=None, ge=0, le=1)
-    action: Literal["short_circuit", "handoff"]
-    response: str | None = None
-    target_kind: str | None = None
-    target_agent: str | None = None
-
-
-class RouteDefault(_Strict):
-    action: Literal["error"] = "error"
-
-
-class InlineRules(_Strict):
-    inline: list[RouteRule] = Field(min_length=1)
-    default: RouteDefault = RouteDefault()
-
-
-class ConnectorRules(_Strict):
-    connector: str = Field(min_length=1)
-    tool: str = Field(default="resolve_route", min_length=1)
 
 
 class CatalogRules(_Strict):
@@ -138,28 +117,23 @@ class CatalogRules(_Strict):
 
 
 class RouterDriver(_Strict):
+    """A router routes by the shared task catalog only (add-harness-task-catalog): classify, complete what the
+    classifier cannot say with one forced routing call, resolve guards -> intent -> band override -> `kind_map`, then
+    short-circuit or hand off with the difficulty, intent and domain."""
+
     type: Literal["router"]
     classifier: str = Field(
-        min_length=1,
-        description="Model slot of the classifier: a custom-kind model, or (with catalog rules) a chat model.",
+        min_length=1, description="Model slot of the classifier: a custom-kind model, or a chat model.",
     )
     routing_model: str = Field(min_length=1, description="Model slot of the routing call.")
-    # Required for inline and connector rules; optional with catalog rules, whose routing contract is generated from
-    # the catalog (a given system_prompt is appended as additional instructions).
+    # The routing contract is generated from the catalog; these only add to it.
     routing: RoutingInstructions | None = Field(default=None, exclude_if=lambda v: v is None)
-    rules: InlineRules | ConnectorRules | CatalogRules
+    rules: CatalogRules
     handoff_targets: list[str] = Field(default=[], description="Registered names of the hosted hand-off targets.")
-    handoff_kinds: list[str] = Field(default=[], description="Agent kinds the router may hand off to.")
     workflow_name: str | None = None
-    # add-tiered-model-routing (design.md D3): ask the routing call for a difficulty score and pass it on the
-    # hand-off. Omitted from the normalised form while false, so existing specs keep their content hash.
-    emit_difficulty: bool = Field(
-        default=False, exclude_if=lambda v: v is False,
-        description="Ask the routing call for a 0-1 difficulty and pass it to the hand-off target.",
-    )
-    # add-harness-task-catalog (design.md D4, D7, D8): with catalog rules, `kind_map` binds a catalog target kind to
-    # one of this router's own kinds (or `error`), and `shadow_classifier` names a slot whose signal is recorded for
-    # comparison but never used. Both are omitted from the normalised form while unset.
+    # add-harness-task-catalog (design.md D4, D7, D8): `kind_map` binds a catalog target kind to one of this router's
+    # own kinds (or `error`), and `shadow_classifier` names a slot whose signal is recorded for comparison but never
+    # used. Both are omitted from the normalised form while unset.
     kind_map: dict[str, str] = Field(
         default_factory=dict, exclude_if=lambda v: not v,
         description="Catalog kind -> this router's kind (or `error`), e.g. {qa: chatbot}.",
@@ -169,8 +143,18 @@ class RouterDriver(_Strict):
         description="A classifier measured alongside, never used for routing: a model reference, or a model slot.",
     )
 
-    def uses_catalog(self) -> bool:
-        return isinstance(self.rules, CatalogRules)
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_defaults(cls, data: Any) -> Any:
+        """Catalog routers stored before classic rules routing was removed carry `handoff_kinds: []` (and possibly
+        `emit_difficulty: false`); those defaults mean nothing now and are dropped. A real value is still rejected."""
+        if isinstance(data, dict):
+            data = dict(data)
+            if data.get("handoff_kinds") == []:
+                data.pop("handoff_kinds")
+            if data.get("emit_difficulty") is False:
+                data.pop("emit_difficulty")
+        return data
 
 
 Driver = Annotated[SingleShotDriver | PipelineDriver | RouterDriver, Field(discriminator="type")]

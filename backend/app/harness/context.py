@@ -261,7 +261,10 @@ class RunContext:
         description: str | None = None,
     ) -> str:
         """Calls `tool` on `connector` through every check, records a tool span (unless the caller records the call
-        as part of its own span, as the router does for its rules lookup), and returns the tool's text result."""
+        as part of its own span, as the router does for its rules lookup), and returns the tool's text result.
+
+        The span is the SDK's (`AgentClient.tool`): tool `<connector>.<tool>` (e.g. `kb-search.search`), type
+        `extension` (an MCP server the runtime calls), with the connector in `control.connector`."""
         declared = {c.name: set(c.tools) for c in self.spec.connectors}
         if connector not in declared or tool not in declared[connector]:
             raise self._refuse(f"tool '{tool}' of connector '{connector}' is not declared by this spec",
@@ -285,14 +288,17 @@ class RunContext:
         except connector_mod.ConnectorError as exc:
             self.meter.after_tool_call()
             if record:
-                self.recorder.tool_call(name=span_name or tool, args=args, error=str(exc), started_at=started,
-                                        ended_at=_now(), description=description)
+                self.recorder.tool_call(name=span_name or f"{connector}.{tool}", args=args, error=str(exc),
+                                        started_at=started, ended_at=_now(), description=description,
+                                        tool_type="extension", connector=connector,
+                                        error_type=type(exc).__name__)
             raise DriverError(str(exc)) from None
         self.meter.after_tool_call()
         result = self.engine.check("post_tool", result) if self.engine.has("post_tool") else result
         if record:
-            self.recorder.tool_call(name=span_name or tool, args=args, result=result, started_at=started,
-                                    ended_at=_now(), description=description)
+            self.recorder.tool_call(name=span_name or f"{connector}.{tool}", args=args, result=result,
+                                    started_at=started, ended_at=_now(), description=description,
+                                    tool_type="extension", connector=connector)
         return result
 
     # ---------------------------------------------------------------- classifier (custom-kind model slot)
@@ -316,11 +322,13 @@ class RunContext:
             raise DriverError(f"the classifier at {base_url} failed: {exc}") from None
 
     # ---------------------------------------------------------------- hand-offs
-    async def handoff(self, kind: str, *, signal: dict | None = None) -> HandoffResult:
+    async def handoff(self, kind: str, *, signal: dict | None = None, trace_parent=None) -> HandoffResult:
+        """Runs the hand-off target of `kind` on this turn's input; `trace_parent` (the hand-off tool span's context)
+        nests the target's turn inside the caller's trace."""
         self.meter.check_handoff_depth(self.depth + 1)
         if self.handoff_fn is None:
             raise HandoffFailed("hand-offs are not available in this context")
-        result = await self.handoff_fn(kind, self.input, signal=signal)
+        result = await self.handoff_fn(kind, self.input, signal=signal, trace_parent=trace_parent)
         if result.run_id:
             self.child_run_ids.append(result.run_id)
         return result

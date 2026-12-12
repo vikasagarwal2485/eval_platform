@@ -57,9 +57,10 @@ def test_every_documented_agent_command_parses(monkeypatch, doc, env, module, ar
     parsed = MODULES[module].build_arg_parser().parse_args(args)
     assert parsed.platform_url
     assert parsed.token, f"{doc}: a {module} example gives no ingest token"
-    if module != "classifier_router_agent" or getattr(parsed, "routing", "rules") == "rules":
+    if module != "classifier_router_agent":  # the router makes no model call of its own: it has no gateway key
         assert parsed.gateway_key, f"{doc}: a {module} example gives no gateway key"
-    for flag in ("--ollama-url", "--model", "--chatbot-agent-ollama-url"):
+    for flag in ("--ollama-url", "--model", "--chatbot-agent-ollama-url", "--routing", "--routing-model-group",
+                 "--classifier-url"):
         assert flag not in args, f"{doc}: {flag} no longer exists"
 
 

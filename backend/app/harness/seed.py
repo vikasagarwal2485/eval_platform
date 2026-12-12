@@ -4,7 +4,6 @@ Registers, if missing:
 - the `classifier_model` custom-kind provider and its `classifier_model` model, which the reference routers'
   classifier slot names (`@classifier_model/classifier_model`; base URL from `EVAL_CLASSIFIER_URL`, default
   http://127.0.0.1:8765 - the router script's own default). An existing registration of that name is reused as is;
-- the `routing-rules` connector: the routing MCP server under `harness/connectors/routing_mcp`;
 - the `kb-search` connector: the reference knowledge base under `harness/connectors/kb_search`;
 - every reference spec under `harness/reference/` as a hosted agent (names end in `-hosted`, so they sit side by
   side with the script agents for comparison), in dependency order (hand-off targets before the router);
@@ -42,11 +41,6 @@ CLASSIFIER_MODEL = "classifier_model"
 ACTOR = "harness-seed"
 
 CONNECTORS = [
-    connectors.ConnectorIn(
-        name="routing-rules", transport="mcp_stdio",
-        stdio={"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
-        tools=["resolve_route"], timeout_s=30,
-    ),
     connectors.ConnectorIn(
         name="kb-search", transport="mcp_stdio",
         stdio={"interpreter": "backend", "args": ["-m", "harness.connectors.kb_search.server"], "cwd": "."},

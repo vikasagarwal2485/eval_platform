@@ -6,8 +6,16 @@
 #   domains     an intent's subject vocabulary; recorded and reported, never picks an agent
 #   difficulty  0-1 in named bands; picks the model tier inside the target agent, not the agent
 #   overrides   the few (intent, band) pairs that go to a different kind
-#   signals     how a custom-kind classifier's heads/labels translate into the above (a chat-model classifier
+#   signals     how a custom-kind classifier's heads and labels translate into the above (a chat-model classifier
 #               returns catalog values directly)
+#
+# Vocabulary:
+#   head            one output of the classifier: a key of its `/classify` `results` (`spam`, `intent`, `label`, ...)
+#   label           the value a head reports (`spam` / `ham`; `qa`, `reasoning`, ...; `World`, `Sports`, ...)
+#   min_confidence  0-1; below it the head's label is not used
+#   target_kind     the kind of agent a request is handed to
+#   short_circuit   finish the turn with a fixed `response`, no model call
+# The catalog maps labels into its own vocabulary - intents, domains, difficulty - and routes on those.
 #
 # Seeded into the platform as version 1 of catalog `tasks` on first start; after that, edit it through the Harness
 # page (Catalog) or `PUT /api/harness/catalog/tasks` - every save is versioned and audited, and applies to every
@@ -25,14 +33,26 @@ guards:
 
 intents:
   chat:
-    description: Greetings, small talk, thanks, opinions and conversational follow-ups.
-    examples: ["hi there", "thanks, that helped", "what do you think about that?"]
+    description: Greetings, small talk, thanks, opinions and conversational follow-ups - nothing to look up, solve or
+      produce. Not a question or problem about the user's account, billing, orders or the product (that is support).
+    examples: ["hi there", "thanks, that helped", "what do you think about that?", "good morning, how's it going?",
+               "haha, fair enough"]
     target_kind: chatbot
+  # A general-knowledge question needs no documents, so a conversational agent answers it; a help-center request goes
+  # to the documents-backed `qa` kind (`support`, split from qa in llms taxonomy v2).
   qa:
-    description: A factual question answered from general knowledge or documents.
-    examples: ["What is the capital of Finland?", "Who won the 2022 World Cup?", "How do I reset my password?"]
+    description: A factual question answered from general knowledge - not about the user's own account or the product.
+    examples: ["What is the capital of Finland?", "Who won the 2022 World Cup?", "Why is the sky blue?",
+               "What does 'ubiquitous' mean?"]
+    target_kind: chatbot
+    domains: [world, sports, business, sci-tech]
+  support:
+    description: A question or problem about the user's account, billing, orders or the product - how to use it, or
+      something that went wrong. Answered from the help-center documents.
+    examples: ["How do I reset my password?", "My order arrived damaged - what should I do?",
+               "Why was my card declined when I upgraded my plan?", "Can I get a refund if I cancel mid-month?"]
     target_kind: qa
-    domains: [world, sports, business, sci-tech, product]
+    domains: [product]
   reasoning:
     description: A problem that needs several steps - maths, logic, code or planning.
     examples: ["What is 17 * 23?", "Solve 2x + 3 = 11", "Plan a 3-city trip under $2000"]
@@ -56,8 +76,8 @@ difficulty:
   - {id: simple, from: 0.0, to: 0.35}
   - {id: moderate, from: 0.35, to: 0.75}
   - {id: complex, from: 0.75, to: 1.0}
-  # Where difficulty comes from, tried in order (design.md D15): a classifier head mapped to a score (none yet - see
-  # `signals`), then a chat model's estimate - used only when it states a confidence of at least 0.6 - then the
+  # Where difficulty comes from, tried in order (design.md D15): the classifier's `difficulty` head (see `signals`),
+  # then a chat model's estimate - used only when it states a confidence of at least 0.6 - then the
   # deterministic heuristic. Every rejected candidate is recorded on the run.
   estimate: [classifier, llm, heuristic]
   llm_min_confidence: 0.6
@@ -67,19 +87,38 @@ overrides:
 - {intent: qa, band: complex, target_kind: reasoning}
 
 signals:
-# The local classifier (llms/classifier_model): an SMS spam head and a news-topic head.
+# The local classifier (llms/classifier_model, routing taxonomy v2 - its ids match this catalog). Each entry reads one
+# head and translates it into exactly one of: a guard (`guard` + the `label` that triggers it), or a label -> value map
+# for `intent`, `domain` or `difficulty`. A label a map does not list (`none`, `spam` on the label head) is recorded as
+# unmapped. Below a map's min_confidence the value is not used, and the routing model's `route_request` fills it in.
+# The min_confidence values come from the llms evaluation on 340 hand-checked requests
+# (llms reports/routing/20261210T200314Z.md, taxonomy v2); at these thresholds:
+#   intent 0.8 -> used for 85% of requests, 93.1% accurate (it never confused qa with support)
+#   label 0.8 -> used for 62% of requests, 92.4% accurate
+#   difficulty 0.7 -> used for 81% of requests, 75.6% accurate (no more accurate at 0.9, which covered only 54%)
+# The routing model (qwen3:8b) scores intent 92.4%, difficulty 78.8% on the same set, at ~2.3 s a request.
 - head: spam
-  guard: spam
-  when: spam
+  description: SMS spam detector (labels spam, ham). Stays the spam guard - the label head's `spam` is not yet
+    reliable enough (F1 0.48) to short-circuit on.
   min_confidence: 0.8
-- head: ag_news
-  domain: {World: world, Sports: sports, Business: business, Sci/Tech: sci-tech}
-  min_confidence: 0.6
-# A difficulty head would map its labels to scores, and comes first in `difficulty.estimate`:
-# - head: difficulty
-#   difficulty: {easy: 0.15, medium: 0.5, hard: 0.85}
-#   min_confidence: 0.7
-# When the local classifier gains an intent head, map it here and every catalog router uses it - no router change:
-# - head: intent
-#   intent: {chat: chat, qa: qa, reasoning: reasoning, generation: generation, classification: classification}
-#   min_confidence: 0.7
+  guard: spam
+  label: spam
+- head: intent
+  description: What a request is asking (labels chat, qa, support, reasoning, generation, classification).
+  min_confidence: 0.8
+  intent: {chat: chat, qa: qa, support: support, reasoning: reasoning, generation: generation,
+           classification: classification}
+# The only domain source: the label head knows every intent's domains. (The ag_news head is no longer mapped - below
+# this threshold it filled news topics into non-news requests, e.g. `sci-tech` for an algebra problem, which hid the
+# gap from the routing model.)
+- head: label
+  description: What a request is about (taxonomy labels; `none` and `spam` are left unmapped).
+  min_confidence: 0.8
+  domain: {world: world, sports: sports, business: business, sci-tech: sci-tech, product: product,
+           arithmetic: arithmetic, algebra: algebra, geometry: geometry, probability: probability, logic: logic,
+           code: code, planning: planning, summarise: summarise, draft: draft, rewrite: rewrite, translate: translate}
+# Scores are the taxonomy's level anchors, so a level means the same score here and in the llms `/route` contract.
+- head: difficulty
+  description: How hard a request is (labels simple, moderate, complex).
+  min_confidence: 0.7
+  difficulty: {simple: 0.15, moderate: 0.55, complex: 0.85}

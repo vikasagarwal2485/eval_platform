@@ -16,7 +16,7 @@ from tests.harness.catalog_fixtures import catalog, shipped
 from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_hosted, runtime, tool_call
 
 CAT = TaskCatalog.model_validate(shipped())
-SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "ag_news": {"label": "Sports", "confidence": 0.9}}
+SPORTS = {"spam": {"label": "ham", "confidence": 0.97}, "label": {"label": "sports", "confidence": 0.9}}
 
 
 @pytest.fixture
@@ -68,8 +68,9 @@ def test_prompts_and_schemas_are_deterministic_and_use_the_catalogs_ids():
     assert route["required"] == ["intent", "difficulty", "confidence"]
     assert route["properties"]["confidence"]["required"] == ["difficulty"]
     text = prompts.classifier_instructions(CAT)
-    assert '- qa: A factual question answered from general knowledge or documents. Examples: "What is the capital of ' \
-           'Finland?"' in text and "Domains: world, sports, business, sci-tech, product." in text
+    assert "- qa: A factual question answered from general knowledge - not about the user's own account or the " \
+           'product. Examples: "What is the capital of Finland?"' in text
+    assert "Domains: world, sports, business, sci-tech." in text and "Domains: product." in text
     assert "Bands: simple [0-0.35), moderate [0.35-0.75), complex [0.75-1)." in text
 
 
@@ -97,7 +98,7 @@ async def test_the_local_classifier_with_routing_call_completion(world, session_
     assert sig["intent"] == {"value": "qa", "confidence": None, "producer": {
         "method": "llm_estimate", "step": "complete", "model": "qwen3:8b", "tool": "route_request"}}
     assert sig["domain"] == {"value": "sports", "confidence": 0.9, "producer": {
-        "method": "classifier_head", "step": "classify", "model": local, "head": "ag_news", "label": "Sports"}}
+        "method": "classifier_head", "step": "classify", "model": local, "head": "label", "label": "sports"}}
     assert sig["difficulty"] == {"value": 0.2, "confidence": 0.8, "band": "simple", "producer": {
         "method": "llm_estimate", "step": "complete", "model": "qwen3:8b", "tool": "route_request"}}
     # the heuristic was a candidate too, but ranks below the accepted LLM estimate
@@ -107,7 +108,7 @@ async def test_the_local_classifier_with_routing_call_completion(world, session_
 
 async def test_a_low_confidence_result_is_completed_instead(world, session_factory):
     gw = _gateway(route_args={"intent": "qa", "domain": "business", "difficulty": 0.3, "confidence": {"difficulty": 0.9}})
-    low = {"spam": {"label": "ham", "confidence": 0.9}, "ag_news": {"label": "Business", "confidence": 0.4}}
+    low = {"spam": {"label": "ham", "confidence": 0.9}, "label": {"label": "business", "confidence": 0.4}}
     result = await _rt(session_factory, gw, low).invoke(world["router"].id, "What do index funds track?")
     assert "domain" in gw.requests[0]["tools"][0]["function"]["parameters"]["properties"]
     sig = _run(session_factory, result.run_id).routing_signal["signal"]
@@ -130,6 +131,62 @@ def test_unmapped_heads_and_guard_floors():
     assert sig["guards"]["spam"]["triggered"] is False  # below the guard's 0.8 floor
     assert sig["unmapped"] == [{"head": "toxicity", "label": "high"}]
     assert signal.from_custom(CAT, {"spam": {"label": "spam", "confidence": 0.95}})["guards"]["spam"]["triggered"]
+
+
+# ------------------------------------------------------------------ the classify span's verdict
+def _heads(**heads):
+    return {"spam": {"label": "ham", "confidence": 0.97},
+            **{h: {"label": label, "confidence": c} for h, (label, c) in heads.items()}}
+
+
+@pytest.mark.parametrize("heads,expected", [
+    # every head over its threshold: nothing is left to the routing call
+    ({"intent": ("qa", 0.99), "label": ("world", 0.99), "difficulty": ("simple", 0.94)}, []),
+    # a chat intent declares no domains, so an unmapped `none` label leaves nothing; only difficulty is under 0.7
+    ({"intent": ("chat", 0.95), "label": ("none", 0.99), "difficulty": ("simple", 0.63)},
+     ["difficulty:below_min_confidence"]),
+    # intent under its threshold, so the domain is asked too - and the label head said `spam`, which is not mapped
+    ({"intent": ("reasoning", 0.70), "label": ("spam", 0.55), "difficulty": ("simple", 0.68)},
+     ["intent:below_min_confidence", "domain:unmapped", "difficulty:below_min_confidence"]),
+    # a domain the classifier did give is asked again while the intent is unknown
+    ({"label": ("sports", 0.9)}, ["intent:no_signal", "domain:intent_unresolved", "difficulty:no_signal"]),
+    ({}, ["intent:no_signal", "domain:no_signal", "difficulty:no_signal"]),
+])
+def test_unresolved_explains_every_field_the_routing_call_is_asked_for(heads, expected):
+    sig = signal.from_custom(CAT, _heads(**heads))
+    assert signal.unresolved(CAT, sig) == expected
+    assert [u.split(":")[0] for u in expected] == signal.missing(CAT, sig)
+
+
+def _classify_span(run) -> dict:
+    return next(sp for sp in run.spans if (sp.get("harness") or {}).get("harness.classify.outcome"))["harness"]
+
+
+async def test_the_classify_span_says_what_it_left_to_the_routing_call(world, session_factory):
+    gw = _gateway(route_args={"intent": "qa", "difficulty": 0.2, "confidence": {"difficulty": 0.8}})
+    result = await _rt(session_factory, gw).invoke(world["router"].id, "Who won the 2022 World Cup?")
+    span = _classify_span(_run(session_factory, result.run_id))
+    assert span == {"harness.classify.outcome": "needs_routing",
+                    "harness.classify.unresolved": ["intent:no_signal", "domain:intent_unresolved",
+                                                    "difficulty:no_signal"]}
+
+
+async def test_the_classify_span_of_a_decided_or_guarded_turn(world, session, session_factory):
+    decided = _heads(intent=("qa", 0.99), label=("sports", 0.95), difficulty=("simple", 0.95))
+    gw = _gateway()
+    result = await _rt(session_factory, gw, decided).invoke(world["router"].id, "Who won the 2022 World Cup?")
+    assert not any(r["model"].endswith("__routing") for r in gw.requests)
+    assert _classify_span(_run(session_factory, result.run_id)) == {
+        "harness.classify.outcome": "decided", "harness.classify.unresolved": []}
+    spam = {"spam": {"label": "spam", "confidence": 0.99}}
+    result = await _rt(session_factory, _gateway(), spam).invoke(world["router"].id, "WINNER!! claim your prize")
+    assert _classify_span(_run(session_factory, result.run_id))["harness.classify.outcome"] == "guarded"
+    # a chat-model classifier's span carries the verdict too
+    router = make_hosted(session, specs.catalog_router("llm-router", classifier="qwen3:8b"))
+    gw = _gateway(classify_args={"intent": "reasoning", "domain": "algebra", "difficulty": 0.85,
+                                 "guards": {"spam": False}, "confidence": {"intent": 0.9, "difficulty": 0.8}})
+    result = await _rt(session_factory, gw).invoke(router.id, "Solve 2x + 3 = 11")
+    assert _classify_span(_run(session_factory, result.run_id))["harness.classify.outcome"] == "decided"
 
 
 # ------------------------------------------------------------------ 4.3 chat-model classifier
@@ -192,8 +249,9 @@ def _sig(intent=None, difficulty=0.2, spam=False, domain=None):
 
 @pytest.mark.parametrize("sig,kind_map,expected", [
     (_sig("qa", 0.9), {}, {"action": "handoff", "catalog_kind": "reasoning", "routed_kind": "reasoning", "band": "complex"}),
-    (_sig("qa", 0.2), {"qa": "chatbot"}, {"action": "handoff", "catalog_kind": "qa", "routed_kind": "chatbot"}),
-    (_sig("qa", 0.2), {"qa": "error"}, {"action": "error", "reason": "kind_mapped_to_error"}),
+    (_sig("support", 0.2), {"qa": "chatbot"}, {"action": "handoff", "catalog_kind": "qa", "routed_kind": "chatbot"}),
+    (_sig("support", 0.2), {"qa": "error"}, {"action": "error", "reason": "kind_mapped_to_error"}),
+    (_sig("qa", 0.2), {}, {"action": "handoff", "catalog_kind": "chatbot", "routed_kind": "chatbot"}),
     (_sig("chat", 0.99), {}, {"action": "handoff", "routed_kind": "chatbot"}),
     (_sig("haiku"), {}, {"action": "error", "reason": "unknown_intent"}),
     (_sig("qa", spam=True), {}, {"action": "short_circuit", "guard": "spam"}),
@@ -205,7 +263,7 @@ def test_resolution(sig, kind_map, expected):
 
 async def test_spam_is_guarded_before_routing(world, session_factory):
     gw = _gateway(route_args={"intent": "chat", "difficulty": 0.1})
-    spam = {"spam": {"label": "spam", "confidence": 0.99}, "ag_news": {"label": "World", "confidence": 0.5}}
+    spam = {"spam": {"label": "spam", "confidence": 0.99}, "label": {"label": "world", "confidence": 0.5}}
     result = await _rt(session_factory, gw, spam).invoke(world["router"].id, "WIN A FREE CRUISE")
     assert result.output == CAT.guards[0].response and not result.child_run_ids
     assert _run(session_factory, result.run_id).spans[-1]["name"] == "short_circuit"
@@ -234,6 +292,56 @@ async def test_the_hand_off_carries_difficulty_intent_and_domain(world, session_
     child = _run(session_factory, result.child_run_ids[0])
     assert (child.difficulty, child.difficulty_source, child.route_intent, child.route_domain) == (
         0.2, "router", "qa", "sports")
+
+
+async def test_the_hand_off_span_follows_the_genai_agent_transfer_convention(world, session_factory):
+    """The router's trace reads: the router (caller) ran a hand-off tool that transferred the request to a named target
+    agent, whose own turn - its model and tool calls - is nested inside that tool span, in the same trace."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    gw = _gateway(route_args={"intent": "qa", "difficulty": 0.2, "confidence": {"difficulty": 0.7}})
+    rt = runtime(session_factory, gw, classifier_transport=classifier_transport(SPORTS), tracer_provider=provider)
+    result = await rt.invoke(world["router"].id, "Who won the 2022 World Cup?")
+    assert result.status == "ok"
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    router_name = world["router"].name
+
+    (router_root,) = [s for s in exporter.get_finished_spans() if s.parent is None]
+    # the router's driver defines its steps in code, so its turn is a workflow invocation
+    assert router_root.name == f"invoke_workflow {router_name}"
+    assert router_root.attributes["gen_ai.operation.name"] == "invoke_workflow"
+    assert router_root.attributes["gen_ai.agent.invocation.root"] is True
+    assert router_root.attributes["gen_ai.agent.id"] == str(world["router"].id)
+
+    handoff = spans["execute_tool handoff_to_chatbot_agent"]
+    a = handoff.attributes
+    assert handoff.kind.name == "INTERNAL" and handoff.parent.span_id == router_root.context.span_id
+    # the caller is the router; the target is named only as the transfer target, never as gen_ai.agent.*
+    assert (a["gen_ai.agent.name"], a["gen_ai.transfer.target.name"], a["gen_ai.transfer.mode"]) == (
+        router_name, "chat-target", "return_to_caller")
+    assert (a["gen_ai.tool.name"], a["gen_ai.tool.type"]) == ("handoff_to_chatbot_agent", "extension")
+    assert "target_agent" not in a["gen_ai.tool.call.arguments"]
+    assert a["gen_ai.tool.call.result"] == result.output
+
+    target_root = spans["invoke_agent chat-target"]
+    assert target_root.context.trace_id == router_root.context.trace_id
+    assert target_root.parent.span_id == handoff.context.span_id
+    assert "gen_ai.agent.invocation.root" not in target_root.attributes  # nested, so not the root invocation
+    target_chat = next(s for s in exporter.get_finished_spans()
+                       if s.parent is not None and s.parent.span_id == target_root.context.span_id)
+    assert target_chat.name.startswith("chat ")
+    # the hand-off span lasts as long as the target's turn
+    assert handoff.start_time <= target_root.start_time and handoff.end_time >= target_root.end_time
+
+    classify = spans["execute_tool classify"].attributes
+    assert classify["gen_ai.request.model"] == "@classifier_model/classifier_model"  # the model, not its URL
+    assert (classify["server.address"], classify["gen_ai.tool.type"]) == ("classifier.local", "extension")
+    assert spans["execute_tool route"].attributes["gen_ai.tool.type"] == "function"
 
 
 # ------------------------------------------------------------------ 6.1 recording
@@ -315,20 +423,21 @@ def test_the_readmes_catalog_example_matches_a_valid_router():
 
     report = validate_document(None, spec)
     assert report.ok, report.as_dict()
-    assert report.spec.driver.uses_catalog() and report.spec.driver.shadow_classifier == "local_classifier"
+    assert report.spec.driver.rules.catalog == "tasks" and report.spec.driver.shadow_classifier == "local_classifier"
 
 
 
 async def test_a_classifier_domain_that_does_not_fit_gives_way_to_the_routing_calls(world, session_factory):
-    """Found live: the news-topic head labels a maths problem `sci-tech`, which `reasoning` does not declare."""
+    """Found live (then with the news-topic head): a maths problem labelled `sci-tech`, which `reasoning` does not
+    declare."""
     gw = _gateway(route_args={"intent": "reasoning", "domain": "algebra", "difficulty": 0.5,
                               "confidence": {"difficulty": 0.7}})
-    sci = {"spam": {"label": "ham", "confidence": 0.94}, "ag_news": {"label": "Sci/Tech", "confidence": 0.73}}
+    sci = {"spam": {"label": "ham", "confidence": 0.94}, "label": {"label": "sci-tech", "confidence": 0.85}}
     result = await _rt(session_factory, gw, sci).invoke(world["router"].id, "Solve 2x + 3 = 11")
     sig = _run(session_factory, result.run_id).routing_signal["signal"]
     assert (sig["domain"]["value"], sig["domain"]["producer"]["method"]) == ("algebra", "llm_estimate")
     assert any((d["dimension"], d["value"], d["reason"], d["confidence"], d["producer"]["head"]) == (
-        "domain", "sci-tech", "not_a_domain_of_intent", 0.73, "ag_news") for d in sig["discarded"])
+        "domain", "sci-tech", "not_a_domain_of_intent", 0.85, "label") for d in sig["discarded"])
     child = _run(session_factory, result.child_run_ids[0])
     assert (child.route_intent, child.route_domain) == ("reasoning", "algebra")
 

@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app import repo
+from app.harness.catalog.prompts import ROUTE_TOOL
 from app.main import create_app
 from app.models import AgentSpecRevision, AgentTurn, HarnessRun, TurnEvaluation
 from app.schemas import CaseIn, SuiteIn
@@ -38,7 +39,7 @@ def chat():
 def client(session_factory, admin, chat):
     app = create_app(settings(), ollama=FakeOllama(), session_factory=session_factory,
                      harness_gateway_transport=chat.transport,
-                     harness_classifier_transport=classifier_transport({"ag_news": {"label": "Sci-Tech", "confidence": 0.9}}))
+                     harness_classifier_transport=classifier_transport({"ag_news": {"label": "Sci/Tech", "confidence": 0.9}}))
     with TestClient(app) as c:
         yield c
 
@@ -389,19 +390,16 @@ def _register_router_world(client, session_factory):
         s.commit()
     reasoning = _register(client, specs.reference("reasoning"))
     chatbot = _register(client, specs.reference("chatbot"))
-    router_spec = specs.reference("router")
-    router_spec["driver"]["rules"] = {"inline": [
-        {"task": "complexity", "label": "reasoning", "action": "handoff", "target_kind": "reasoning"},
-        {"task": "complexity", "label": "simple", "action": "handoff", "target_kind": "chatbot"},
-    ]}
-    router_spec["connectors"] = []
+    router_spec = specs.catalog_router("classifier-router-agent-hosted",
+                                       targets=["reasoning-agent-hosted", "chatbot-agent-hosted"])
     router = _register(client, router_spec)
     return router, reasoning, chatbot
 
 
 def test_a_handoff_chain_is_navigable_both_ways(client, session_factory, chat):
     router, reasoning, _ = _register_router_world(client, session_factory)
-    replies = iter([Reply("", tool_calls=[tool_call("resolve_route", {"classification": {}, "complexity": "reasoning"})]),
+    replies = iter([Reply("", tool_calls=[tool_call(ROUTE_TOOL, {"intent": "reasoning", "difficulty": 0.8,
+                                                                 "confidence": {"intent": 0.9, "difficulty": 0.9}})]),
                     Reply("a"), Reply("b"), Reply("c"), Reply("Final answer: 4")])
     chat.script = lambda body: next(replies)
     res = client.post(f"/api/harness/agents/{router['id']}/invoke", json={"input": "2+2?"}).json()
@@ -515,11 +513,11 @@ def test_a_connector_in_use_cannot_be_deleted(client):
 
 def test_connector_tool_listing(client):
     client.post("/api/harness/connectors", json={
-        "name": "routing-rules", "transport": "mcp_stdio",
-        "stdio": {"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
-        "tools": ["resolve_route"]})
-    tools = client.get("/api/harness/connectors/routing-rules/tools").json()["tools"]
-    assert [(t["name"], t["allowed"]) for t in tools] == [("resolve_route", True)]
+        "name": "kb-search", "transport": "mcp_stdio",
+        "stdio": {"interpreter": "backend", "args": ["-m", "harness.connectors.kb_search.server"], "cwd": "."},
+        "tools": ["search"]})
+    tools = client.get("/api/harness/connectors/kb-search/tools").json()["tools"]
+    assert [(t["name"], t["allowed"]) for t in tools] == [("search", True)]
 
 
 # ------------------------------------------------------------------ org policy routes

@@ -8,7 +8,10 @@ Lets a user register a deployed AI agent with the platform, control how its live
 
 ### Requirement: Register an agent
 The system SHALL let the user register an agent by giving it a unique name, a kind (`chatbot`,
-`reasoning`, or `router`), and one or more models the agent declares it uses, each keyed by the
+`reasoning`, `router`, `classification`, `qa`, or `generation`), a runtime (`external`, the default
+and the only behaviour before `add-config-first-agent-harness`, for an agent the user runs
+themselves; or `hosted`, for an agent the platform runs from a spec - see "Register a hosted agent
+from a spec"), and one or more models the agent declares it uses, each keyed by the
 task it serves (for example `reasoning`, `generation`, or `default` for an agent with a single
 undifferentiated model). A declared model MAY be given as a plain model reference, or as an object
 carrying a model reference plus optional generation-parameter overrides (for example a
@@ -67,6 +70,16 @@ shown to the user exactly once.
 - **THEN** its `kind` remains `reasoning` unless the user explicitly changes it; this change only
   affects what kind a *new* classifier-router registration should use
 
+#### Scenario: Classification, Q&A and generation kinds are accepted
+- **WHEN** the user registers an agent with kind `classification`, `qa` or `generation`
+- **THEN** registration succeeds, and that agent's turns are evaluated against the built-in rubric
+  for its own kind when no custom rubric is configured
+
+#### Scenario: Existing registrations default to the external runtime
+- **WHEN** an agent registered before `add-config-first-agent-harness`, or registered without a
+  runtime, is read
+- **THEN** its runtime is `external`, and every behaviour it had before is unchanged
+
 #### Scenario: A router agent names one or more hand-off targets by name
 - **WHEN** the user registers or updates a `router`-kind agent with `handoff_agent_names` naming
   one or more existing, registered agents of any kind
@@ -97,8 +110,9 @@ shown to the user exactly once.
   recording a hand-off target that could never actually be spawned
 
 #### Scenario: A hand-off target's own kind is unconstrained
-- **WHEN** the user names an existing, registered agent of any kind (`chatbot`, `reasoning`, or
-  `router`) in a `router`-kind agent's `handoff_agent_names`
+- **WHEN** the user names an existing, registered agent of any kind (`chatbot`, `reasoning`,
+  `router`, `classification`, `qa`, or `generation`) in a `router`-kind agent's
+  `handoff_agent_names`
 - **THEN** the request succeeds - a hand-off target's own registered kind is purely descriptive of
   that agent's own registration and is never validated against what spawning it would actually run
   (`agent-playground`)
@@ -226,7 +240,7 @@ ingest token itself, any gateway credential, or any provider secret.
   ingest token, gateway credential or provider secret, which are never returned
 
 ### Requirement: Pause, resume and delete an agent
-The system SHALL let the user pause an agent (rejecting further ingest with a clear status so a well-behaved SDK stops retrying), resume it, and delete it. Deleting an agent SHALL remove its sessions, turns, spans and evaluations.
+The system SHALL let the user pause an agent (rejecting further ingest with a clear status so a well-behaved SDK stops retrying, and, for a hosted agent, rejecting further invocations, including hand-offs to it, without calling any model), resume it, and delete it. Deleting an agent SHALL remove its sessions, turns, spans and evaluations, and, for a hosted agent, its spec revisions, its runs and its gateway model groups (primary and candidate). Deleting a hosted agent that is a hand-off target of another hosted agent's active or staged revision SHALL be rejected, naming the router(s).
 
 #### Scenario: Paused agent's events are rejected
 - **WHEN** an event batch arrives for a paused agent
@@ -236,9 +250,84 @@ The system SHALL let the user pause an agent (rejecting further ingest with a cl
 - **WHEN** the user deletes an agent that has recorded sessions and evaluated turns
 - **THEN** the agent and all of its sessions, turns, spans and evaluations are removed, and its ingest token no longer authenticates
 
+#### Scenario: Pausing a hosted agent is its kill switch
+- **WHEN** the user pauses a hosted agent
+- **THEN** every further invocation and hand-off to it is rejected with a paused status until it is resumed, and turns already running finish
+
+#### Scenario: Deleting a hosted agent removes its harness state
+- **WHEN** the user deletes a hosted agent that no other hosted agent hands off to
+- **THEN** its revisions, runs and gateway groups are removed along with its sessions, turns and evaluations
+
+#### Scenario: A hand-off target in use cannot be deleted
+- **WHEN** the user deletes a hosted agent named as a hand-off target by another hosted agent's active or staged revision
+- **THEN** the deletion is rejected, naming the router agent(s) that depend on it
+
 ### Requirement: Agent liveness is visible
 The system SHALL record when each agent last sent an event and SHALL derive a liveness status (live, idle, offline, paused) from it for display.
 
 #### Scenario: Status reflects recent activity
 - **WHEN** an agent has sent an event within the last minute
 - **THEN** it is shown as live; after a longer period of silence it is shown as idle, then offline, without any event being required to mark it so
+
+### Requirement: Register a hosted agent from a spec
+The system SHALL let the user register a `hosted` agent by submitting an agent spec
+(`agent-harness-spec`) instead of a kind and declared models. The agent's name SHALL be the spec's
+name, its kind the spec's profile, and its declared models and (for a router) hand-off targets
+derived from the spec. The spec SHALL be stored as the agent's first revision and made active,
+subject to the same evaluation gate rules as any promotion (`agent-harness-governance`). For a
+hosted agent, declared models and hand-off targets SHALL NOT be editable directly; they change only
+by promoting or rolling back a revision. Evaluation settings SHALL remain editable as for any agent.
+A hosted agent SHALL NOT be marked playground-eligible, since it has no script to spawn. Its ingest
+token SHALL still be issued, but is not needed for the agent to run.
+
+#### Scenario: Registering from a spec
+- **WHEN** the user registers a hosted agent from a valid reasoning spec
+- **THEN** an agent of kind `reasoning` and runtime `hosted` exists, its declared models equal the
+  spec's model slots, revision 1 is active, and its gateway groups are synced and its scoped key is
+  minted
+
+#### Scenario: An invalid spec registers nothing
+- **WHEN** the user registers a hosted agent from a spec that fails validation
+- **THEN** no agent is created, and every validation error is returned
+
+#### Scenario: Declared models of a hosted agent cannot be edited directly
+- **WHEN** the user tries to update a hosted agent's declared models or hand-off targets directly
+- **THEN** the request is rejected, explaining that these come from the active spec revision
+
+#### Scenario: A hosted agent cannot be made playground-eligible
+- **WHEN** the user tries to mark a hosted agent as playground-eligible
+- **THEN** the request is rejected, pointing to the harness test console instead
+
+### Requirement: An external agent carries its governance settings
+An external agent SHALL have:
+- a data classification (default `internal`);
+- an enforcement mode (`enforce` or `monitor`; default `enforce` for a new registration, never below the org
+  minimum);
+- per declared model, an optional policy fallback model;
+- a connector allowlist (default empty).
+
+Each can be set at registration and changed in the agent's settings. Each policy fallback SHALL be validated like a
+declared model and synced to its own gateway model group. Every change to these settings SHALL be recorded in the
+audit log with the actor, and the values before and after.
+
+#### Scenario: Registering a governed external agent
+- **WHEN** a team registers an external chatbot with classification `internal`, enforcement `enforce`, an Azure
+  `default` model with a local policy fallback, and the `kb-search` connector
+- **THEN** the agent is created with those settings, both models get gateway groups, its gateway credential covers
+  both, and the registration is audited
+
+#### Scenario: Setting an agent below the org minimum is refused
+- **WHEN** the org minimum external enforcement is `enforce` and an operator sets an agent to `monitor`
+- **THEN** the change is refused, naming the org minimum
+
+#### Scenario: Existing external agents are enforced from the start
+- **WHEN** the control plane is introduced on a platform with external agents already registered
+- **THEN** each becomes `internal` and `enforce`, and that change is audited
+
+### Requirement: The agents list shows each agent's governance status
+The agents list and each agent's page SHALL show the agent's governance status, and an agent's page SHALL list its
+control-plane decisions.
+
+#### Scenario: An ungoverned agent stands out
+- **WHEN** an external agent has an `ungoverned` turn this week
+- **THEN** the agents list shows it as `ungoverned`, and its page names the turn and why it was ungoverned

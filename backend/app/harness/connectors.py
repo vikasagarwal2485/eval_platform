@@ -49,7 +49,7 @@ class StdioConfig(BaseModel):
 
     # `agents_venv`: the reference agents' interpreter, resolved exactly like the playground resolves it, so a
     # connector such as an `agents/` script runs with its own dependencies; `backend`: this process's interpreter.
-    # With an interpreter, `args` follow it (e.g. ["-m", "harness.connectors.routing_mcp.server"]); without one,
+    # With an interpreter, `args` follow it (e.g. ["-m", "harness.connectors.kb_search.server"]); without one,
     # `command` is required.
     interpreter: Literal["agents_venv", "backend"] | None = None
     command: str | None = None

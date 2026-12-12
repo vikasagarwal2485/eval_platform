@@ -42,6 +42,7 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor  # noqa: E402
 log = logging.getLogger(__name__)
 
 GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
+GEN_AI_PROVIDER_NAME = "gen_ai.provider.name"
 GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
 GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
 # The portion of GEN_AI_USAGE_OUTPUT_TOKENS spent on reasoning/thinking (e.g. chain-of-thought) -
@@ -64,17 +65,42 @@ GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
 # for `EVAL_KIND` below - the spec genuinely has nothing like that).
 GEN_AI_TOOL_NAME = "gen_ai.tool.name"
 GEN_AI_TOOL_DESCRIPTION = "gen_ai.tool.description"
-GEN_AI_TOOL_TYPE = "gen_ai.tool.type"  # no closed enum in this package; "function" is the conventional value
+# `gen_ai.tool.type`: the semconv's well-known values, by WHO runs the tool (TOOL_TYPE_* below).
+GEN_AI_TOOL_TYPE = "gen_ai.tool.type"
 GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
 GEN_AI_TOOL_CALL_ARGUMENTS = "gen_ai.tool.call.arguments"
 GEN_AI_TOOL_CALL_RESULT = "gen_ai.tool.call.result"
+# "executed on the client-side, where the agent generates parameters for a predefined function, and the client
+# executes the logic" - the default: a local function, e.g. a router's own rule lookup
+TOOL_TYPE_FUNCTION = "function"
+# "executed on the agent-side to directly call external APIs" - a connector (MCP) tool, a classifier service, a
+# hand-off to another agent
+TOOL_TYPE_EXTENSION = "extension"
+# "used by the agent to access and query structured or unstructured external data for retrieval-augmented tasks"
+TOOL_TYPE_DATASTORE = "datastore"
 
-# Agent-identity attributes: also real GenAI semconv, set once on a turn's own root span.
+# Agent-identity attributes: real GenAI semconv. On a turn's root (`invoke_agent` / `invoke_workflow`) span, they
+# name the agent the turn belongs to; `gen_ai.agent.name` is also set on each of its `execute_tool` spans (the agent
+# that called the tool - never the tool, never a hand-off's target).
 GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 GEN_AI_AGENT_ID = "gen_ai.agent.id"
 GEN_AI_AGENT_DESCRIPTION = "gen_ai.agent.description"
+# true on the outermost invocation only; left unset on a nested one (a hand-off target's turn)
+GEN_AI_AGENT_INVOCATION_ROOT = "gen_ai.agent.invocation.root"
+GEN_AI_CONVERSATION_ID = "gen_ai.conversation.id"  # the session id
+# A tool call that transfers work to another agent (semconv `execute_tool` "agent as a tool" refinement): the target
+# agent's name, and `return_to_caller` (the caller waits for the target's answer) or `pass_control`.
+GEN_AI_TRANSFER_TARGET_NAME = "gen_ai.transfer.target.name"
+GEN_AI_TRANSFER_MODE = "gen_ai.transfer.mode"
+GEN_AI_DATA_SOURCE_ID = "gen_ai.data_source.id"  # a retrieval tool's data source (e.g. a knowledge-base connector)
+# OTel core: the low-cardinality class of a failure (`_OTHER` when there is none); the message stays in `eval.error`
+ERROR_TYPE = "error.type"
+SERVER_ADDRESS = "server.address"  # a service a span called, e.g. a classifier endpoint's host
+SERVER_PORT = "server.port"
 
-# Workflow-identity: also real GenAI semconv, also set once on a turn's own root span - but unlike
+# Workflow-identity: this platform's own name (the current semconv registry names a workflow with `gen_ai.agent.name`
+# plus `gen_ai.operation.name = "invoke_workflow"`, both of which are also set); kept for existing queries. Set once on
+# a turn's own root span - but unlike
 # `gen_ai.agent.*` above, only when the caller actually orchestrates a multi-step workflow within
 # one turn (reasoning_agent.py's classify->plan->solve->verify pipeline; classifier_router_agent.py's
 # real LangGraph `StateGraph`). Pairs with `GEN_AI_OPERATION_NAME = "invoke_workflow"` on that same
@@ -96,6 +122,42 @@ EVAL_KIND = "eval.kind"
 # of its own, so this follows the same `eval.*` precedent as EVAL_KIND above. Never set when the
 # reasoning-token attribute itself is absent (nothing to caveat).
 EVAL_REASONING_TOKENS_APPROX = "eval.reasoning_tokens_approx"
+
+
+# Span names (GenAI semconv): "{gen_ai.operation.name} {subject}", the subject being the agent, the model or the tool.
+def root_operation(workflow_name: str | None) -> str:
+    """A turn's root operation: `invoke_workflow` when the code defines the steps, else `invoke_agent`."""
+    return "invoke_workflow" if workflow_name is not None else "invoke_agent"
+
+
+def root_span_name(agent_name: str | None, workflow_name: str | None) -> str:
+    op = root_operation(workflow_name)
+    return f"{op} {agent_name}" if agent_name else op
+
+
+def chat_span_name(model: str | None) -> str:
+    return f"chat {model}" if model else "chat"
+
+
+def tool_span_name(tool: str) -> str:
+    return f"execute_tool {tool}"
+
+
+# `gen_ai.provider.name` from the concrete model the gateway reports (`x-litellm-model-name`): LiteLLM's provider
+# prefix, mapped to the semconv's well-known value. The platform's gateway writes only these prefixes
+# (`app/core/gateway_sync.py`); a model without a known prefix (e.g. a group name a call fell back to) gets none.
+_PROVIDER_BY_LITELLM_PREFIX = {
+    "openai": "openai",
+    "anthropic": "anthropic",
+    "azure": "azure.ai.openai",
+    "ollama_chat": "ollama",
+    "ollama": "ollama",
+}
+
+
+def provider_name(model: str | None) -> str | None:
+    prefix, sep, _ = (model or "").partition("/")
+    return _PROVIDER_BY_LITELLM_PREFIX.get(prefix) if sep else None
 
 
 def setup_tracing(otlp_endpoint: str | None, *, service_name: str = "agent") -> TracerProvider | None:

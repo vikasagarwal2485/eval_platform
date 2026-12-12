@@ -9,6 +9,7 @@ import pytest
 import yaml
 
 from app.harness import templating
+from app.harness.spec import AgentSpec
 from app.harness.validate import validate_document
 from tests.harness import specs
 
@@ -157,17 +158,23 @@ def test_tool_step_must_use_a_declared_connector_and_tool():
     assert validate_document(None, spec).ok
 
 
-def test_inline_route_rules_need_a_response_and_an_allowed_kind():
-    spec = specs.reference("router")
-    spec["driver"]["rules"] = {
-        "inline": [
-            {"task": "spam", "label": "spam", "action": "short_circuit"},
-            {"task": "x", "label": "*", "action": "handoff", "target_kind": "generation"},
-        ]
-    }
-    spec["connectors"] = []
-    msgs = [i["path"] for i in _issues(spec) if i["rule"] == "route_rule"]
-    assert msgs == ["driver.rules.inline[0].response", "driver.rules.inline[1].target_kind"]
+def test_classic_rules_routers_are_rejected():
+    """Routers route by the shared task catalog only; inline rules, a routing connector and the fields that went with
+    them no longer parse."""
+    spec = specs.catalog_router()
+    spec["driver"]["rules"] = {"inline": [{"head": "spam", "routes": [{"label": "spam", "action": "short_circuit"}]}]}
+    assert any(i["path"].startswith("driver.rules") for i in _issues(spec))
+    for field, value in (("handoff_kinds", ["chatbot"]), ("emit_difficulty", True)):
+        spec = specs.catalog_router()
+        spec["driver"][field] = value
+        assert any(i["path"] == f"driver.{field}" for i in _issues(spec)), field
+
+
+def test_a_stored_catalog_router_with_the_retired_defaults_still_loads():
+    spec = specs.catalog_router()
+    spec["driver"].update(handoff_kinds=[], emit_difficulty=False)
+    normalized = AgentSpec.model_validate(spec).normalized()["driver"]
+    assert "handoff_kinds" not in normalized and "emit_difficulty" not in normalized
 
 
 def test_output_schema_policy_needs_something_to_check():

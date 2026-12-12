@@ -36,14 +36,19 @@ from eval_agent_sdk.control import (  # noqa: F401  (re-exported)
 from eval_agent_sdk.tracing import (
     CONTROL_CONNECTOR,
     CONTROL_HEADER_ATTRIBUTES,
+    ERROR_TYPE,
     EVAL_COST,
     EVAL_ERROR,
     EVAL_KIND,
     EVAL_REASONING_TOKENS_APPROX,
     GEN_AI_AGENT_DESCRIPTION,
     GEN_AI_AGENT_ID,
+    GEN_AI_AGENT_INVOCATION_ROOT,
     GEN_AI_AGENT_NAME,
+    GEN_AI_CONVERSATION_ID,
+    GEN_AI_DATA_SOURCE_ID,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_PROVIDER_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_TOOL_CALL_ARGUMENTS,
     GEN_AI_TOOL_CALL_ID,
@@ -51,6 +56,8 @@ from eval_agent_sdk.tracing import (
     GEN_AI_TOOL_DESCRIPTION,
     GEN_AI_TOOL_NAME,
     GEN_AI_TOOL_TYPE,
+    GEN_AI_TRANSFER_MODE,
+    GEN_AI_TRANSFER_TARGET_NAME,
     GEN_AI_USAGE_INPUT_TOKENS,
     GEN_AI_USAGE_OUTPUT_TOKENS,
     GEN_AI_USAGE_REASONING_OUTPUT_TOKENS,
@@ -58,8 +65,13 @@ from eval_agent_sdk.tracing import (
     HARNESS_DATA_CLASSIFICATION,
     HARNESS_DATA_CLASSIFICATION_PII_TYPES,
     HARNESS_DATA_CLASSIFICATION_REASONS,
+    chat_span_name,
     compute_cost,
+    provider_name,
+    root_operation,
+    root_span_name,
     setup_tracing,
+    tool_span_name,
 )
 
 __all__ = ["AgentClient", "Turn", "whoami"]
@@ -151,7 +163,14 @@ class Turn:
         provider = client._tracer_provider
         if provider is not None:
             tracer = provider.get_tracer("eval_agent_sdk")
-            self._root_span = tracer.start_span("agent.turn", start_time=_now_ns(), kind=SpanKind.INTERNAL)
+            # GenAI semconv: an `invoke_agent` (or `invoke_workflow`) span named "{operation} {agent name}". An
+            # SDK turn is always the outermost invocation in its process (a hand-off target runs as its own process).
+            self._root_span = tracer.start_span(
+                root_span_name(client._agent_name, client._workflow_name), start_time=_now_ns(), kind=SpanKind.INTERNAL
+            )
+            self._root_span.set_attribute(GEN_AI_OPERATION_NAME, root_operation(client._workflow_name))
+            self._root_span.set_attribute(GEN_AI_AGENT_INVOCATION_ROOT, True)
+            self._root_span.set_attribute(GEN_AI_CONVERSATION_ID, session_id)
             self._root_span.set_attribute("session.id", session_id)
             self._root_span.set_attribute("turn.id", turn_id)
             # GenAI semconv's agent-identity attributes - set once per turn from whatever the client
@@ -169,7 +188,6 @@ class Turn:
             # classifier_router_agent.py's real LangGraph graph); never fabricated for a turn that's
             # just a single call (chatbot.py never sets this).
             if client._workflow_name is not None:
-                self._root_span.set_attribute(GEN_AI_OPERATION_NAME, "invoke_workflow")
                 self._root_span.set_attribute(GEN_AI_WORKFLOW_NAME, client._workflow_name)
             self._root_ctx = set_span_in_context(self._root_span)
             ctx = self._root_span.get_span_context()
@@ -309,10 +327,12 @@ class Turn:
         if self._root_span is not None:
             tracer = self._client._tracer_provider.get_tracer("eval_agent_sdk")
             span = tracer.start_span(
-                "gen_ai.chat", context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT
+                chat_span_name(model), context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT
             )
             span.set_attribute(GEN_AI_OPERATION_NAME, "chat")
             span.set_attribute(GEN_AI_REQUEST_MODEL, model)
+            if (provider := provider_name(model)) is not None:
+                span.set_attribute(GEN_AI_PROVIDER_NAME, provider)
             if prompt_tokens is not None:
                 span.set_attribute(GEN_AI_USAGE_INPUT_TOKENS, prompt_tokens)
             if completion_tokens is not None:
@@ -328,6 +348,8 @@ class Turn:
                 span.set_attribute(EVAL_KIND, kind)
             for attr, value in control_attrs.items():
                 span.set_attribute(attr, value)
+            if error:
+                span.set_attribute(ERROR_TYPE, "_OTHER")
             span.set_status(_status_for(error))
             span.end(end_time=_iso_to_ns(ended_at))
 
@@ -355,6 +377,10 @@ class Turn:
         call_id: str | None = None,
         tool_type: str = "function",
         control: dict | None = None,
+        transfer_target: str | None = None,
+        transfer_mode: str = "return_to_caller",
+        data_source: str | None = None,
+        error_type: str | None = None,
     ) -> None:
         """Records one tool call. GenAI semconv's own tool-call attributes (name, arguments, result,
         description, call id, type) rather than this SDK's earlier ad hoc `tool.*` names - unlike
@@ -373,16 +399,32 @@ class Turn:
         a closed set of values); pass a different one if a tool genuinely isn't that shape.
 
         `control`: for a connector tool called through the platform (`AgentClient.tool`), its decision -
-        `{"connector", "x-eval-decision", "x-eval-decision-id", ...}` - recorded on the span."""
+        `{"connector", "x-eval-decision", "x-eval-decision-id", ...}` - recorded on the span.
+
+        The span follows the GenAI `execute_tool` convention: named `execute_tool <name>`, kind INTERNAL, with
+        `gen_ai.agent.name` naming the agent that called the tool (this turn's agent). `tool_type`: "function" (a
+        local function), "extension" (an external API: a connector, a service, another agent) or "datastore" (a
+        retrieval source). `transfer_target`: for a tool that hands the request to another agent, that agent's name
+        (`gen_ai.transfer.target.name`, with `transfer_mode`) - the target is never put in `gen_ai.agent.*`, which
+        always means the caller. `data_source`: a retrieval tool's source (`gen_ai.data_source.id`). On a failure,
+        `error.type` is `error_type` or `_OTHER`; the message stays in `eval.error`."""
         if self._root_span is None:
             return
         now = _now_iso()
         started_at, ended_at = started_at or now, ended_at or now
         tracer = self._client._tracer_provider.get_tracer("eval_agent_sdk")
-        span = tracer.start_span(name, context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT)
+        span = tracer.start_span(tool_span_name(name), context=self._root_ctx, start_time=_iso_to_ns(started_at),
+                                 kind=SpanKind.INTERNAL)
         span.set_attribute(GEN_AI_OPERATION_NAME, "execute_tool")
         span.set_attribute(GEN_AI_TOOL_NAME, name)
         span.set_attribute(GEN_AI_TOOL_TYPE, tool_type)
+        if self._client._agent_name is not None:
+            span.set_attribute(GEN_AI_AGENT_NAME, self._client._agent_name)
+        if transfer_target is not None:
+            span.set_attribute(GEN_AI_TRANSFER_TARGET_NAME, transfer_target)
+            span.set_attribute(GEN_AI_TRANSFER_MODE, transfer_mode)
+        if data_source is not None:
+            span.set_attribute(GEN_AI_DATA_SOURCE_ID, data_source)
         if description is not None:
             span.set_attribute(GEN_AI_TOOL_DESCRIPTION, description)
         if call_id is not None:
@@ -393,6 +435,7 @@ class Turn:
             span.set_attribute(GEN_AI_TOOL_CALL_RESULT, result)
         if error:
             span.set_attribute(EVAL_ERROR, error)
+            span.set_attribute(ERROR_TYPE, error_type or "_OTHER")
         if model is not None:
             span.set_attribute(GEN_AI_REQUEST_MODEL, model)
         if control and control.get("connector"):

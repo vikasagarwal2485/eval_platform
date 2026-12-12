@@ -8,8 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import repo
-from app.harness import connectors as connector_mod
-from app.harness.drivers.router import heuristic_complexity, heuristic_difficulty, resolve_difficulty
+from app.harness.drivers.router import heuristic_difficulty
 from app.harness.hashing import content_hash
 from app.harness.runtime import InvokeRejected
 from app.harness.spec import AgentSpec
@@ -18,18 +17,7 @@ from app.main import create_app
 from app.models import AgentSpecRevision, HarnessRun
 from tests.fakes import FakeOllama
 from tests.harness import specs
-from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_hosted, runtime, settings, tool_call
-
-TOPIC = {"ag_news": {"label": "Sci-Tech", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
-WORLD = {"ag_news": {"label": "World", "confidence": 0.81}, "spam": {"label": "ham", "confidence": 0.93}}
-RULES = {
-    "inline": [
-        {"task": "spam", "label": "spam", "min_confidence": 0.8, "action": "short_circuit", "response": "spam"},
-        {"task": "complexity", "label": "simple", "action": "handoff", "target_kind": "chatbot"},
-        {"task": "complexity", "label": "reasoning", "action": "handoff", "target_kind": "reasoning"},
-    ],
-    "default": {"action": "error"},
-}
+from tests.harness.fakes import FakeGateway, Reply, classifier_transport, make_hosted, runtime, settings
 
 
 def _run(session_factory, run_id) -> HarnessRun:
@@ -37,107 +25,14 @@ def _run(session_factory, run_id) -> HarnessRun:
         return s.get(HarnessRun, run_id)
 
 
-def _router(emit=True, **over) -> dict:
-    spec = specs.reference("router")
-    spec["driver"].update(rules=RULES, emit_difficulty=emit,
-                          handoff_targets=["tiered-bot", "reasoning-agent-hosted"])
-    spec["connectors"] = []
-    spec.update(over)
-    return spec
-
-
-@pytest.fixture
-def world(session):
-    repo.create_provider(session, kind="custom", name="classifier_model", key_env=None,
-                         base_url="http://classifier.local", ack_at=None)
-    return {
-        "chatbot": make_hosted(session, specs.tiered_chatbot()),
-        "reasoning": make_hosted(session, specs.reference("reasoning")),
-        "router": make_hosted(session, _router()),
-    }
-
-
-def _route_reply(args: dict) -> Reply:
-    return Reply("", model="ollama_chat/qwen3:8b", tool_calls=[tool_call("resolve_route", args)])
-
-
-def _rt(session_factory, gw, classification=TOPIC):
-    return runtime(session_factory, gw, classifier_transport=classifier_transport(classification))
-
-
-# ------------------------------------------------------------------ 3.1 router emits difficulty
-async def test_the_signal_reaches_the_child(world, session_factory):
-    gw = FakeGateway(lambda b: _route_reply({"classification": TOPIC, "complexity": "simple", "difficulty": 0.62})
-                     if b["model"].endswith("__routing") else Reply("Helsinki.", model="ollama_chat/qwen3:8b"))
-    result = await _rt(session_factory, gw).invoke(world["router"].id, "What is the capital of Finland?")
-    assert result.status == "ok" and result.output == "Helsinki."
-    routing = gw.requests[0]["tools"][0]["function"]["parameters"]
-    assert routing["properties"]["difficulty"]["type"] == "number"
-    assert routing["required"] == ["classification", "complexity"]  # still optional
-    router_run = _run(session_factory, result.run_id)
-    span = [s for s in router_run.spans if s.get("kind") == "routing"][0]
-    assert span["harness"] == {"harness.difficulty": 0.62, "harness.difficulty_source": "routing_llm"}
-    child = _run(session_factory, result.child_run_ids[0])
-    assert (child.difficulty, child.difficulty_source) == (0.62, "router")
-    # the child chose its own tier from that difficulty: 0.35 <= 0.62 < 0.75 -> medium
-    assert gw.requests[-1]["model"] == "tiered-bot__default__medium"
-    assert child.tier_choices[0]["used"] == "medium" and child.tier_choices[0]["source"] == "router"
-
-
-async def test_a_garbled_score_falls_back_to_the_heuristic(world, session_factory):
-    gw = FakeGateway(lambda b: _route_reply({"classification": TOPIC, "complexity": "simple", "difficulty": 7})
-                     if b["model"].endswith("__routing") else Reply("ok"))
-    result = await _rt(session_factory, gw).invoke(world["router"].id, "Hello there")
-    child = _run(session_factory, result.child_run_ids[0])
-    assert child.difficulty == heuristic_difficulty("Hello there") and child.difficulty_source == "router"
-    span = [s for s in _run(session_factory, result.run_id).spans if s.get("kind") == "routing"][0]
-    assert span["harness"]["harness.difficulty_source"] == "heuristic"
-
-
-def test_resolve_difficulty_accepts_only_numbers_in_range():
-    assert resolve_difficulty({"difficulty": 0.4}, "x") == (0.4, "routing_llm")
-    assert resolve_difficulty({"difficulty": "0.7"}, "x") == (0.7, "routing_llm")
-    for bad in (None, -0.1, 1.5, True, "hard", [0.3]):
-        assert resolve_difficulty({"difficulty": bad}, "hi")[1] == "heuristic"
-
-
-async def test_the_routing_connector_never_receives_difficulty(world, session, session_factory, monkeypatch):
-    connector_mod.create(session, connector_mod.ConnectorIn(
-        name="routing-rules", transport="mcp_http", http={"url": "http://rules.local/mcp"}, tools=["resolve_route"]),
-        actor="t")
-    spec = _router(name="connector-router")
-    spec["driver"]["rules"] = {"connector": "routing-rules", "tool": "resolve_route"}
-    spec["connectors"] = [{"name": "routing-rules", "tools": ["resolve_route"]}]
-    router = make_hosted(session, spec)
-    seen = []
-
-    async def fake_call(target, tool, args):
-        seen.append(args)
-        return '{"action": "short_circuit", "response": "no"}'
-
-    monkeypatch.setattr(connector_mod, "call_tool", fake_call)
-    gw = FakeGateway([_route_reply({"classification": TOPIC, "complexity": "simple", "difficulty": 0.3})])
-    result = await _rt(session_factory, gw).invoke(router.id, "hi")
-    assert result.status == "ok"
-    assert seen and all("difficulty" not in a and "difficulty" not in a["classification"] for a in seen)
-
-
-async def test_the_reference_router_does_not_ask_for_difficulty(world, session, session_factory):
-    router = make_hosted(session, _router(emit=False, name="plain-router"))
-    gw = FakeGateway(lambda b: _route_reply({"classification": TOPIC, "complexity": "simple"})
-                     if b["model"].endswith("__routing") else Reply("ok"))
-    result = await _rt(session_factory, gw).invoke(router.id, "hi")
-    assert "difficulty" not in gw.requests[0]["tools"][0]["function"]["parameters"]["properties"]
-    span = [s for s in _run(session_factory, result.run_id).spans if s.get("kind") == "routing"][0]
-    assert "harness" not in span
-    child = _run(session_factory, result.child_run_ids[0])
-    assert child.difficulty is None and child.tier_choices[0]["source"] == "default"
+# A router passing its difficulty to the child (catalog routers always rate it) is covered by the catalog routing
+# tests; classic `emit_difficulty` routers were removed with classic rules routing.
 
 
 # ------------------------------------------------------------------ 3.2 heuristic difficulty
 @pytest.mark.parametrize("text", ["hi", "What is the capital of Finland?", "Tell me a joke", "x" * 280])
 def test_simple_inputs_score_low(text):
-    assert heuristic_complexity(text) == "simple" and 0.1 <= heuristic_difficulty(text) <= 0.4
+    assert 0.1 <= heuristic_difficulty(text) <= 0.4
 
 
 @pytest.mark.parametrize("text", [
@@ -145,7 +40,7 @@ def test_simple_inputs_score_low(text):
     "Calculate 3 + 4 and explain why? And then why again?" + "z" * 300,
 ])
 def test_reasoning_inputs_score_high(text):
-    assert heuristic_complexity(text) == "reasoning" and 0.55 <= heuristic_difficulty(text) <= 0.9
+    assert 0.55 <= heuristic_difficulty(text) <= 0.9
 
 
 def test_more_reasoning_features_score_higher():
@@ -388,7 +283,7 @@ async def test_tier_attributes_reach_the_otel_span(session, session_factory):
     agent = make_hosted(session, specs.tiered_chatbot())
     gw = FakeGateway([Reply("a")])
     await runtime(session_factory, gw, tracer_provider=provider).invoke(agent.id, "q", difficulty=0.9)
-    chat = [s for s in exporter.get_finished_spans() if s.name == "gen_ai.chat"][0]
+    chat = [s for s in exporter.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"][0]
     assert chat.attributes["harness.tier.used"] == "high" and chat.attributes["harness.tier.difficulty"] == 0.9
 
 

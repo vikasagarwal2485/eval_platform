@@ -568,7 +568,7 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
           {agent.kind === 'reasoning' &&
             `python -m agents.reasoning_agent --gateway-key <virtual-key> \\\n  --platform-url <this platform's URL> --token <TOKEN> --problem "..."`}
           {agent.kind === 'router' &&
-            `python -m agents.classifier_router_agent --gateway-key <virtual-key> \\\n  --reasoning-agent-token <token> --reasoning-agent-gateway-key <key> \\\n  --platform-url <this platform's URL> --token <TOKEN> --problem "..."`}
+            `python -m agents.classifier_router_agent \\\n  --reasoning-agent-token <token> --reasoning-agent-gateway-key <key> \\\n  --platform-url <this platform's URL> --token <TOKEN> --problem "..."`}
           {agent.kind === 'chatbot' &&
             (() => {
               const first = Object.values(agent.declared_models)[0];

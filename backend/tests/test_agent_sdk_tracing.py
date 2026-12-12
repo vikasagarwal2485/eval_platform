@@ -119,7 +119,7 @@ def test_llm_call_emits_a_span_with_genai_attributes_and_cost(exporter):
     client.close(timeout_s=2.0)
 
     spans = exp.get_finished_spans()
-    (call_span,) = [s for s in spans if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in spans if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert call_span.attributes["gen_ai.operation.name"] == "chat"
     assert call_span.attributes["gen_ai.request.model"] == "gpt-4o"
     assert call_span.attributes["gen_ai.usage.input_tokens"] == 1000
@@ -142,7 +142,7 @@ def test_llm_call_kind_names_the_calls_role_when_a_turn_makes_more_than_one(expo
         t.finish("b")
     client.close(timeout_s=2.0)
 
-    spans = sorted((s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"), key=lambda s: s.start_time)
+    spans = sorted((s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"), key=lambda s: s.start_time)
     assert [s.attributes["eval.kind"] for s in spans] == ["plan", "solve"]
     assert [s.attributes["gen_ai.operation.name"] for s in spans] == ["chat", "chat"]  # identical either way
 
@@ -155,7 +155,7 @@ def test_llm_call_kind_is_omitted_not_fabricated_when_not_given(exporter):
         t.finish("a")
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert "eval.kind" not in call_span.attributes
 
 
@@ -170,7 +170,7 @@ def test_llm_call_apportions_reasoning_tokens_from_thinking_text_share(exporter)
         t.finish("a" * 10)
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert call_span.attributes["gen_ai.usage.reasoning.output_tokens"] == 200  # round(300 * 20/30)
     assert call_span.attributes["eval.reasoning_tokens_approx"] is True
 
@@ -183,7 +183,7 @@ def test_llm_call_omits_reasoning_tokens_without_thinking_text(exporter):
         t.finish("a")
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert "gen_ai.usage.reasoning.output_tokens" not in call_span.attributes
     assert "eval.reasoning_tokens_approx" not in call_span.attributes
 
@@ -197,7 +197,7 @@ def test_llm_call_omits_reasoning_tokens_without_a_completion_token_count(export
         t.finish("a")
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert "gen_ai.usage.reasoning.output_tokens" not in call_span.attributes
 
 
@@ -209,7 +209,7 @@ def test_llm_call_with_an_error_sets_span_status_to_error(exporter):
         t.finish("")
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert call_span.status.status_code == StatusCode.ERROR
 
 
@@ -221,7 +221,7 @@ def test_an_unpriced_model_gets_no_cost_attribute_at_all(exporter):
         t.finish("")
     client.close(timeout_s=2.0)
 
-    (call_span,) = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    (call_span,) = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert "eval.cost" not in call_span.attributes  # never fabricated as 0
 
 
@@ -239,7 +239,7 @@ def test_tool_call_emits_a_span_with_genai_tool_attributes(exporter):
         t.finish("It's sunny in Paris")
     client.close(timeout_s=2.0)
 
-    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "lookup_weather"]
+    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool lookup_weather"]
     assert tool_span.attributes["gen_ai.operation.name"] == "execute_tool"
     assert tool_span.attributes["gen_ai.tool.name"] == "lookup_weather"
     assert tool_span.attributes["gen_ai.tool.type"] == "function"  # the default
@@ -259,7 +259,7 @@ def test_tool_call_description_and_call_id_are_omitted_not_fabricated_when_not_g
         t.finish("sunny")
     client.close(timeout_s=2.0)
 
-    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "lookup_weather"]
+    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool lookup_weather"]
     assert "gen_ai.tool.description" not in tool_span.attributes
     assert "gen_ai.tool.call.id" not in tool_span.attributes
 
@@ -275,7 +275,7 @@ def test_tool_call_can_name_the_model_or_service_that_answered_it(exporter):
         t.finish("spam")
     client.close(timeout_s=2.0)
 
-    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "classify"]
+    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool classify"]
     assert tool_span.attributes["gen_ai.request.model"] == "http://classifier.local"
 
 
@@ -287,7 +287,7 @@ def test_tool_call_with_an_error_sets_span_status_to_error(exporter):
         t.finish("")
     client.close(timeout_s=2.0)
 
-    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "lookup_weather"]
+    (tool_span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool lookup_weather"]
     assert tool_span.status.status_code == StatusCode.ERROR
     assert tool_span.attributes["eval.error"] == "service unavailable"
 
@@ -326,7 +326,7 @@ def test_agent_identity_is_set_on_the_turns_own_root_span_when_given(exporter):
         t.finish("hello")
     client.close(timeout_s=2.0)
 
-    (root,) = [s for s in exp.get_finished_spans() if s.name == "agent.turn"]
+    (root,) = [s for s in exp.get_finished_spans() if s.parent is None]
     assert root.attributes["gen_ai.agent.name"] == "reasoning-agent"
     assert root.attributes["gen_ai.agent.id"] == "42"
     assert root.attributes["gen_ai.agent.description"] == "Reference multi-step reasoning agent"
@@ -339,7 +339,7 @@ def test_agent_identity_is_omitted_not_fabricated_when_not_given(exporter):
         t.finish("hello")
     client.close(timeout_s=2.0)
 
-    (root,) = [s for s in exp.get_finished_spans() if s.name == "agent.turn"]
+    (root,) = [s for s in exp.get_finished_spans() if s.parent is None]
     assert "gen_ai.agent.name" not in root.attributes
     assert "gen_ai.agent.id" not in root.attributes
     assert "gen_ai.agent.description" not in root.attributes
@@ -361,7 +361,7 @@ def test_workflow_name_is_set_on_the_turns_root_span_with_invoke_workflow_operat
         t.finish("hello")
     client.close(timeout_s=2.0)
 
-    (root,) = [s for s in exp.get_finished_spans() if s.name == "agent.turn"]
+    (root,) = [s for s in exp.get_finished_spans() if s.parent is None]
     assert root.attributes["gen_ai.workflow.name"] == "reasoning-pipeline"
     assert root.attributes["gen_ai.operation.name"] == "invoke_workflow"
 
@@ -374,9 +374,10 @@ def test_workflow_name_is_omitted_not_fabricated_when_not_given(exporter):
         t.finish("hello")
     client.close(timeout_s=2.0)
 
-    (root,) = [s for s in exp.get_finished_spans() if s.name == "agent.turn"]
+    (root,) = [s for s in exp.get_finished_spans() if s.parent is None]
     assert "gen_ai.workflow.name" not in root.attributes
-    assert "gen_ai.operation.name" not in root.attributes
+    # GenAI semconv: a turn without a code-defined workflow is an agent invocation
+    assert root.attributes["gen_ai.operation.name"] == "invoke_agent"
 
 
 # ------------------------------------------------------------------ 6.5: one trace, ordered spans
@@ -400,7 +401,8 @@ def test_multiple_calls_in_one_turn_share_one_trace_with_spans_in_order(exporter
 
     spans = exp.get_finished_spans()
     names_in_order = [s.name for s in sorted(spans, key=lambda s: s.start_time)]
-    assert names_in_order == ["agent.turn", "gen_ai.chat", "search_flights", "gen_ai.chat"]
+    assert [n.split(" ")[0] for n in names_in_order] == ["invoke_agent", "chat", "execute_tool", "chat"]
+    assert names_in_order[2] == "execute_tool search_flights"
 
     trace_ids = {format(s.context.trace_id, "032x") for s in spans}
     assert len(trace_ids) == 1  # one trace for the whole turn
@@ -413,7 +415,7 @@ def test_multiple_calls_in_one_turn_share_one_trace_with_spans_in_order(exporter
     assert end["cost"] == pytest.approx(compute_cost("gpt-4o-mini", 10, 5) + compute_cost("gpt-4o-mini", 20, 8))
 
     # every call span (not the root) is a child of the turn's own root span
-    root = next(s for s in spans if s.name == "agent.turn")
+    root = next(s for s in spans if s.parent is None)
     for s in spans:
         if s is not root:
             assert s.parent.span_id == root.context.span_id

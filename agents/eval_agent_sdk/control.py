@@ -184,7 +184,7 @@ def route(client: httpx.Client, platform_url: str, token: str, text: str, *, tur
 def tool(client: httpx.Client, platform_url: str, token: str, connector: str, name: str, arguments: dict, *,
          turn=None, record: bool = True) -> str:
     """Calls a registered connector's tool through the platform (D10). Raises `ControlDenied` on a refusal. With
-    `turn` (and `record`), the call is recorded on it as an `execute_tool` span named `<connector>.<tool>`, with its
+    `turn` (and `record`), the call is recorded on it as an `execute_tool` span for tool `<connector>.<tool>` (type `extension`), with its
     arguments, result or refusal, and the platform's decision."""
     body: dict[str, Any] = {"arguments": arguments}
     if turn is not None:
@@ -197,13 +197,13 @@ def tool(client: httpx.Client, platform_url: str, token: str, connector: str, na
         code, reason, decision_id, _ = _error_detail(resp)
         if turn is not None and record:
             turn.tool_call(name=span_name, args=arguments, error=f"{code}: {reason}", started_at=started,
-                           control={"connector": connector, "x-eval-decision": "deny",
+                           tool_type="extension", error_type=code or None, control={"connector": connector, "x-eval-decision": "deny",
                                     "x-eval-decision-id": decision_id})
         raise ControlDenied(code, reason, decision_id)
     out = resp.json()
     if turn is not None and record:
         turn.tool_call(name=span_name, args=arguments, result=out["result"], started_at=started,
-                       control={"connector": connector, "x-eval-decision": out.get("decision") or "allow",
+                       tool_type="extension", control={"connector": connector, "x-eval-decision": out.get("decision") or "allow",
                                 "x-eval-decision-id": out.get("decision_id")})
     return out["result"]
 

@@ -176,7 +176,7 @@ def test_reasoning_agent_one_problem_produces_four_spans_under_one_turn(monkeypa
     turn_id = {e["turn_id"] for e in received}
     assert len(turn_id) == 1  # every event belongs to the same turn
     # add-otel-tracing: the four calls are now four real OTel spans, not JSON "span" events
-    call_spans = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    call_spans = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert len(call_spans) == 4
     trace_ids = {format(s.context.trace_id, "032x") for s in call_spans}
     assert len(trace_ids) == 1  # all four under one trace
@@ -354,7 +354,7 @@ def test_reasoning_agent_records_the_concrete_model_not_the_group_alias(monkeypa
     client.close(timeout_s=2.0)
     provider.shutdown()
 
-    call_spans = [s for s in exp.get_finished_spans() if s.name == "gen_ai.chat"]
+    call_spans = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
     assert len(call_spans) == 4
     models = {s.attributes["gen_ai.request.model"] for s in call_spans}
     assert models == {"ollama_chat/qwen3:8b"}

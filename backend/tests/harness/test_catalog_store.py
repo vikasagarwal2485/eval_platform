@@ -116,13 +116,11 @@ def test_existing_reference_specs_still_hash_as_before():
     for name, expected in PRE_CHANGE_HASHES.items():
         normalized = AgentSpec.model_validate(specs.reference(name)).normalized()
         assert content_hash(normalized) == expected, name
-        if name == "router":
-            assert {"kind_map", "shadow_classifier"}.isdisjoint(normalized["driver"])
 
 
 def test_a_catalog_router_parses_without_routing_instructions():
     spec = AgentSpec.model_validate(specs.catalog_router(shadow="qwen2.5:0.5b"))
-    assert spec.driver.uses_catalog() and spec.driver.routing is None
+    assert spec.driver.rules.catalog == "tasks" and spec.driver.routing is None
     assert spec.driver.kind_map["qa"] == "chatbot" and spec.driver.shadow_classifier == "shadow"
     out = spec.normalized()["driver"]
     assert out["rules"] == {"catalog": "tasks"} and "routing" not in out
@@ -163,14 +161,13 @@ def test_the_routing_model_must_be_a_chat_model(session, classifier, targets):
     assert ("models.routing", "routing_slot") in {(e["path"], e["rule"]) for e in _errors(session, spec)}
 
 
-def test_catalog_only_fields_and_routing_are_checked_for_other_rules(session, classifier):
-    spec = specs.reference("router")
-    spec["driver"]["kind_map"] = {"qa": "chatbot"}
-    spec["driver"]["shadow_classifier"] = "routing"
-    del spec["driver"]["routing"]
-    rules = {(e["path"], e["rule"]) for e in _errors(session, spec)}
-    assert {("driver.kind_map", "catalog_only"), ("driver.shadow_classifier", "catalog_only"),
-            ("driver.routing", "routing_required")} <= rules
+def test_a_router_must_route_by_the_catalog(session, classifier):
+    """Classic rules routing (inline rules or a routing connector) was removed: a router names a catalog."""
+    for rules in ({"inline": [{"head": "spam", "routes": [{"label": "spam", "action": "short_circuit"}]}]},
+                  {"connector": "routing-rules", "tool": "resolve_route"}):
+        spec = specs.catalog_router()
+        spec["driver"]["rules"] = rules
+        assert any(e["path"].startswith("driver.rules") for e in _errors(session, spec))
 
 
 def test_a_shadow_that_names_no_slot_is_a_model_reference(session, classifier, targets):

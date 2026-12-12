@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.harness.hashing import content_hash
 
@@ -75,12 +75,16 @@ class Override(_Strict):
 
 
 class SignalMap(_Strict):
-    """One custom-kind classifier head translated into exactly one of: a guard (triggered by the `when` label), an
-    intent (label -> intent id) or a domain (label -> domain id)."""
+    """One custom-kind classifier head translated into exactly one of: a guard (triggered by one `label`), an intent
+    (label -> intent id), a domain (label -> domain id) or a difficulty (label -> score)."""
 
-    head: str = Field(min_length=1)
+    head: str = Field(min_length=1, description="A classifier head: a key of its `/classify` results.")
+    description: str | None = Field(default=None, exclude_if=lambda v: v is None,
+                                    description="What the head tells apart (documentation only).")
     guard: str | None = None
-    when: str | None = None
+    # `when` is the earlier name; stored catalog versions still use it and load unchanged
+    label: str | None = Field(default=None, validation_alias=AliasChoices("label", "when"),
+                              description="For a guard: the head's label that triggers it.")
     intent: dict[str, str] | None = None
     domain: dict[str, str] | None = None
     difficulty: dict[str, float] | None = Field(default=None, exclude_if=lambda v: v is None,
@@ -93,8 +97,10 @@ class SignalMap(_Strict):
         if len(targets) != 1:
             raise ValueError(
                 "a signal map translates a head into exactly one of `guard`, `intent`, `domain` or `difficulty`")
-        if self.guard is not None and not self.when:
-            raise ValueError("a guard signal map needs `when`: the label that triggers the guard")
+        if self.guard is not None and not self.label:
+            raise ValueError("a guard signal map needs `label`: the head's label that triggers the guard")
+        if self.guard is None and self.label is not None:
+            raise ValueError("`label` belongs to a guard signal map; the other maps are keyed by label")
         return self
 
 

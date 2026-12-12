@@ -327,22 +327,20 @@ class HarnessRuntime:
             targets: dict[str, tuple[int, str]] = {}
             catalog, catalog_meta = None, None
             if isinstance(spec.driver, RouterDriver):
-                catalog_mode = spec.driver.uses_catalog()
                 for name in spec.driver.handoff_targets:
                     target = repo.get_agent_by_name(session, name)
-                    # add-harness-task-catalog: a catalog router hands off by whatever kind the catalog resolves to
-                    if target is not None and (catalog_mode or target.kind in spec.driver.handoff_kinds):
+                    # a router hands off by whatever kind the catalog resolves to
+                    if target is not None:
                         targets.setdefault(target.kind, (target.id, target.name))
-                if catalog_mode:
-                    from app.harness.catalog.store import CatalogNotFound
-                    from app.harness.catalog.store import current as current_catalog
+                from app.harness.catalog.store import CatalogNotFound
+                from app.harness.catalog.store import current as current_catalog
 
-                    try:
-                        catalog, row = current_catalog(session, spec.driver.rules.catalog)
-                        catalog_meta = {"name": row.name, "version": row.version, "hash": row.hash}
-                        session.commit()  # the catalog may have just been seeded
-                    except CatalogNotFound:
-                        catalog = None
+                try:
+                    catalog, row = current_catalog(session, spec.driver.rules.catalog)
+                    catalog_meta = {"name": row.name, "version": row.version, "hash": row.hash}
+                    session.commit()  # the catalog may have just been seeded
+                except CatalogNotFound:
+                    catalog = None
             limits = effective_limits(spec.budgets, org.budget_caps)
             return _Plan(
                 agent_id=agent.id,
@@ -389,6 +387,7 @@ class HarnessRuntime:
         route_domain: str | None = None,
         data_classification: str | None = None,
         parent_classification: str | None = None,
+        trace_parent=None,
     ) -> InvokeResult:
         """Runs one turn. `mode` picks the revision (`live`: active, `test`: staged); `traffic` how it is recorded
         (`live` through ingest; `test`/`gate` in the ledger only) - it defaults from `mode`.
@@ -396,7 +395,8 @@ class HarnessRuntime:
         `difficulty` is the signal a difficulty-emitting router passes on a hand-off; `force_tier` /
         `force_difficulty` override tier selection and are accepted only for non-live traffic (design.md D4).
         `difficulty_only` (non-live only) stops a router after its routing call, or a tiered agent after its estimator,
-        and reports the measured difficulty in `difficulty_signal` - how a tier sweep rates each case (D7)."""
+        and reports the measured difficulty in `difficulty_signal` - how a tier sweep rates each case (D7).
+        `trace_parent`: the OTel context of a router's hand-off span; the turn's spans are nested inside it."""
         traffic = traffic or ("test" if mode == "test" else "live")
         if traffic == "live" and (force_tier is not None or force_difficulty is not None or difficulty_only):
             raise InvokeRejected("forced_tier_live", "a forced tier or difficulty is accepted only in test mode")
@@ -424,7 +424,8 @@ class HarnessRuntime:
         try:
             signal = {"difficulty": difficulty, "force_tier": force_tier, "force_difficulty": force_difficulty,
                       "difficulty_only": difficulty_only, "route_intent": route_intent, "route_domain": route_domain,
-                      "data_classification": data_classification, "parent_classification": parent_classification}
+                      "data_classification": data_classification, "parent_classification": parent_classification,
+                      "trace_parent": trace_parent}
             return await self._run(plan, input, sid, reference, traffic, parent_run_id, depth, signal)
         finally:
             self._busy_sessions.discard(key)
@@ -488,6 +489,8 @@ class HarnessRuntime:
         recorder = TurnRecorder(
             session_id=sid, turn_id=turn_ext, input_text=recorded_input, reference=reference,
             system_prompt=system_prompt, agent_name=plan.agent_name,
+            agent_id=str(plan.agent_id), agent_description=spec.description or None,
+            parent_context=(signal or {}).get("trace_parent"),
             workflow_name=getattr(spec.driver, "workflow_name", None),
             emit=self._emitter(plan.agent_id, sink, traffic),
             tracer_provider=self.tracer_provider(),
@@ -510,7 +513,7 @@ class HarnessRuntime:
             timeout_s=float(plan.limits.get("timeout_s") or 600), transport=self.gateway_transport,
         )
 
-        async def handoff_fn(kind: str, text: str, signal: dict | None = None) -> HandoffResult:
+        async def handoff_fn(kind: str, text: str, signal: dict | None = None, trace_parent=None) -> HandoffResult:
             target = plan.handoff_targets.get(kind)
             if target is None:
                 raise HandoffFailed(f"this router has no hosted hand-off target of kind '{kind}'")
@@ -520,7 +523,7 @@ class HarnessRuntime:
                     target_id, text, mode="live", traffic=traffic, parent_run_id=run_id, depth=depth + 1,
                     difficulty=(signal or {}).get("difficulty"),
                     route_intent=(signal or {}).get("intent"), route_domain=(signal or {}).get("domain"),
-                    parent_classification=request_class.level,
+                    parent_classification=request_class.level, trace_parent=trace_parent,
                 )
             except InvokeRejected as exc:
                 err = HandoffFailed(f"hand-off target '{target_name}' could not run: {exc.message}")

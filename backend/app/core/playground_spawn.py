@@ -31,7 +31,7 @@ DEFAULT_SPAWN_TIMEOUT_S = 300.0
 # non-gateway-routed dependency with no fallback-group concept at all).
 _FALLBACK_TASKS_BY_KIND: dict[str, list[str]] = {
     "reasoning": ["classification", "reasoning", "generation"],
-    "router": ["routing"],
+    "router": [],  # the router script makes no model call of its own: the platform routes it by the task catalog
     "chatbot": [],
 }
 

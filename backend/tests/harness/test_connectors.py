@@ -1,5 +1,5 @@
 """`add-config-first-agent-harness` tasks 6.2, 6.4 and 6.5 (plus the kb_search unit tests of 10.2): the MCP connector
-client against real stdio servers - the `harness/connectors/routing_mcp` server, the reference knowledge base and a
+client against real stdio servers - the reference knowledge base and a
 deliberately flaky test server - and the runtime's mediation of tool calls (spec `agent-harness-connectors`)."""
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.harness import connectors
-from app.harness.connectors import ConnectorError, ConnectorTarget, call_tool, list_tools
+from app.harness.connectors import ConnectorError, ConnectorTarget, call_tool
 from app.main import create_app
 from app.models import AgentTurn, HarnessRun
 from tests.fakes import FakeOllama
@@ -24,9 +24,6 @@ sys.path.insert(0, str(ROOT))
 
 from harness.connectors.kb_search import server as kb  # noqa: E402
 
-ROUTING = ConnectorTarget("routing-rules", "mcp_stdio",
-                          {"interpreter": "backend", "args": ["-m", "harness.connectors.routing_mcp.server"], "cwd": "."},
-                          ("resolve_route",), {}, 30.0, True)
 FLAKY_CFG = {"interpreter": "backend", "args": ["-m", "tests.harness.mcp_servers.flaky_server"], "cwd": "backend"}
 FLAKY_TOOLS = ("echo", "slow", "crash", "credential_fingerprint", "env_names")
 
@@ -39,13 +36,6 @@ def flaky(**over) -> ConnectorTarget:
 
 
 # ------------------------------------------------------------------ 6.2 client
-async def test_the_real_routing_server_answers_through_the_connector():
-    tools = await list_tools(ROUTING)
-    assert [t["name"] for t in tools] == ["resolve_route"] and tools[0]["allowed"]
-    text = await call_tool(ROUTING, "resolve_route", {"classification": {"complexity": {"label": "simple"}}})
-    assert json.loads(text) == {"action": "handoff", "target_kind": "chatbot", "target_agent": "chatbot-agent"}
-
-
 async def test_a_slow_tool_times_out():
     with pytest.raises(ConnectorError, match="timed out after 1s"):
         await call_tool(flaky(timeout_s=1.0), "slow", {"seconds": 10})
@@ -110,7 +100,7 @@ async def test_a_tool_step_is_recorded_as_a_tool_span(session, session_factory):
     assert gw.requests[0]["messages"][-1]["content"] == "echo: hello"
     with session_factory() as s:
         spans = s.get(HarnessRun, result.run_id).spans
-    assert spans[0]["name"] == "echo" and spans[0]["args"] == {"text": "hello"} and spans[0]["result"] == "echo: hello"
+    assert spans[0]["name"] == "flaky.echo" and spans[0]["args"] == {"text": "hello"} and spans[0]["result"] == "echo: hello"
     assert result.usage["tool_calls"] == 1
 
 

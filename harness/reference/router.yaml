@@ -1,12 +1,17 @@
-# Hosted equivalent of agents/classifier_router_agent.py (add-config-first-agent-harness, spec
-# `reference-harness-agents`). classify (the custom-kind context classifier) -> one routing call forced onto
-# resolve_route -> short-circuit / hand-off / error. Routing rules come from the harness/connectors/routing_mcp
-# server and its routes.yaml (shared with the script agent), registered as the `routing-rules` connector (make harness-seed). Hand-offs run the
-# hosted chatbot / reasoning agents in-process under their own identity (design.md D10, D12.2).
+# Hosted classifier router (add-config-first-agent-harness, spec `reference-harness-agents`), routing by the shared
+# task catalog (harness/catalog/tasks.yaml, stored on the platform as catalog `tasks`):
+#   classify  the local classifier (@classifier_model/classifier_model): its `spam` head feeds the spam guard and its
+#             `ag_news` head the domains, through the catalog's signal maps
+#   complete  one forced routing call (qwen3:8b) for what the classifier cannot say - the intent and difficulty; its
+#             prompt and tool schema are generated from the catalog
+#   resolve   guards -> intent -> override by difficulty band -> kind_map -> short-circuit, hand-off or error
+# Hand-offs run the hosted chatbot / reasoning agents in-process under their own identity (design.md D10, D12.2). The
+# catalog decides which KIND of agent a request needs; `kind_map` sends the kinds this router has no agent for to the
+# chatbot. Unlike default-router-agent, its targets are the single-model agents, not the tiered ones.
 apiVersion: harness/v1
 kind: AgentSpec
 name: classifier-router-agent-hosted
-description: Classifies, routes via a forced tool call, then short-circuits or hands off (hosted equivalent of agents/classifier_router_agent.py).
+description: Classifies each request and routes it by the shared task catalog to the hosted chatbot or reasoning agent, or short-circuits it.
 profile: router
 models:
   routing: qwen3:8b
@@ -19,33 +24,18 @@ driver:
   workflow_name: classifier-router-graph
   classifier: classification
   routing_model: routing
-  routing:
-    system_prompt: You are a routing assistant for an AI agent platform. You will be given a problem and a context-classifier's
-      result for it, as a JSON object keyed by classifier task. Call the resolve_route tool exactly once, passing
-      that exact JSON object as its `classification` argument, and set its `complexity` argument to 'simple' if
-      the problem is a factual lookup, definition, greeting or short conversational question answerable in one step,
-      or 'reasoning' if it needs math, logic, code, multi-step analysis, planning or comparison. Do not call any
-      other tool, and do not call resolve_route more than once. Do not answer, solve or comment on the problem itself
-      - your only job is to make that one tool call.
-    retry_prompt: You did not call the resolve_route tool. Do not reply with text. Call resolve_route now, passing
-      the classifier result above, unchanged, as its `classification` argument.
-    max_attempts: 2
   rules:
-    connector: routing-rules
-    tool: resolve_route
+    catalog: tasks
   handoff_targets:
   - reasoning-agent-hosted
   - chatbot-agent-hosted
-  handoff_kinds:
-  - reasoning
-  - chatbot
-connectors:
-- name: routing-rules
-  tools:
-  - resolve_route
+  kind_map:
+    qa: chatbot
+    generation: chatbot
+    classification: chatbot
 budgets:
   max_llm_calls: 2
-  max_tool_calls: 1
+  max_tool_calls: 0
   max_handoff_depth: 1
   timeout_s: 900
 governance:

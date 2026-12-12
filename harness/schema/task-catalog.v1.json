@@ -192,12 +192,26 @@
     },
     "SignalMap": {
       "additionalProperties": false,
-      "description": "One custom-kind classifier head translated into exactly one of: a guard (triggered by the `when` label), an\nintent (label -> intent id) or a domain (label -> domain id).",
+      "description": "One custom-kind classifier head translated into exactly one of: a guard (triggered by one `label`), an intent\n(label -> intent id), a domain (label -> domain id) or a difficulty (label -> score).",
       "properties": {
         "head": {
+          "description": "A classifier head: a key of its `/classify` results.",
           "minLength": 1,
           "title": "Head",
           "type": "string"
+        },
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "What the head tells apart (documentation only).",
+          "title": "Description"
         },
         "guard": {
           "anyOf": [
@@ -211,7 +225,7 @@
           "default": null,
           "title": "Guard"
         },
-        "when": {
+        "label": {
           "anyOf": [
             {
               "type": "string"
@@ -221,7 +235,8 @@
             }
           ],
           "default": null,
-          "title": "When"
+          "description": "For a guard: the head's label that triggers it.",
+          "title": "Label"
         },
         "intent": {
           "anyOf": [
