@@ -734,3 +734,149 @@ class ControlTurnUsage(Base):
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost: Mapped[float] = mapped_column(Float, default=0.0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+# ------------------------------------------------------------------ add-classifier-improvement-loop (design.md D5)
+class HarnessImprovementConfig(Base):
+    """A catalog router's classifier improvement loop (spec `classifier-improvement-loop`): its settings and how far
+    collection has read the router's live runs."""
+
+    __tablename__ = "harness_improvement_config"
+
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    schedule_days: Mapped[int] = mapped_column(Integer, default=7)
+    audit_rate: Mapped[float] = mapped_column(Float, default=0.02)
+    max_classification: Mapped[str] = mapped_column(String(20), default="confidential")
+    # design.md D13: the labeller, one of the router's configured evaluators (migration 0029)
+    labeller: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # collection watermark: the last live run compared, by (started_at, id)
+    watermark_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    watermark_run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessLabellerReport(Base):
+    """An uploaded llms `route_eval` report for a labeller model (design.md D9): the gates it met, for one taxonomy."""
+
+    __tablename__ = "harness_labeller_report"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    model: Mapped[str] = mapped_column(String(300), index=True)
+    taxonomy_hash: Mapped[str] = mapped_column(String(100))
+    gates: Mapped[dict] = mapped_column(JSON, default=dict)  # target -> {value, needed, met}
+    passed: Mapped[bool] = mapped_column(Boolean, default=False)
+    report: Mapped[dict] = mapped_column(JSON, default=dict)  # the matched backend's fields, as uploaded
+    uploaded_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessRunLabel(Base):
+    """The loop's labeller's answer for one routed run (design.md D3): its value and confidence per dimension
+    (`{"intent" | "domain" | "band": {"value", "confidence"}}`), the values it gave outside the catalog, or the error
+    that left the run unlabelled."""
+
+    __tablename__ = "harness_run_label"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("harness_run.id", ondelete="CASCADE"), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    model: Mapped[str] = mapped_column(String(300))
+    label: Mapped[dict] = mapped_column(JSON, default=dict)
+    off_catalog: Mapped[list] = mapped_column(JSON, default=list)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessLabelItem(Base):
+    """One compared dimension of one routed run: the classifier's own answer, the labeller's, the outcome and - for a
+    queued item - its review. A training row is an `agreed_unsure` item or a resolved item with destination `train`."""
+
+    __tablename__ = "harness_label_item"
+    __table_args__ = (UniqueConstraint("run_id", "dimension", name="uq_label_item_run_dimension"),
+                      Index("ix_label_item_agent_status", "agent_id", "status"))
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"))
+    run_id: Mapped[str] = mapped_column(ForeignKey("harness_run.id", ondelete="CASCADE"))
+    dimension: Mapped[str] = mapped_column(String(20))  # intent | domain | band
+    outcome: Mapped[str] = mapped_column(String(20))  # agreed_confident | agreed_unsure | disagreed
+    queue_reason: Mapped[str | None] = mapped_column(String(20), nullable=True)  # disagreed | audit
+    # none (nothing to do) | auto (a training row from agreement) | open | resolved | discarded
+    status: Mapped[str] = mapped_column(String(20))
+    classifier_value: Mapped[str] = mapped_column(String(100))
+    classifier_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    classifier_confident: Mapped[bool] = mapped_column(Boolean)
+    labeller_value: Mapped[str] = mapped_column(String(100))
+    labeller_confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    catalog_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    final_value: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    destination: Mapped[str | None] = mapped_column(String(10), nullable=True)  # train | gold
+    resolved_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessGoldTurn(Base):
+    """A routed turn a reviewer sent to the router's fresh gold set, with its resolved labels. A turn here is never
+    training data (spec `classifier-improvement-loop`, "Disagreements and audit samples are reviewed by a person")."""
+
+    __tablename__ = "harness_gold_turn"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    run_id: Mapped[str] = mapped_column(ForeignKey("harness_run.id", ondelete="CASCADE"), unique=True)
+    labels: Mapped[dict] = mapped_column(JSON, default=dict)  # intent / domain / band -> catalog value
+    catalog_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    added_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessClassifierReport(Base):
+    """A classifier health report (spec `classifier-improvement-loop`, "A scheduled health report says where the
+    classifier is weak")."""
+
+    __tablename__ = "harness_classifier_report"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    window_start: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    trigger: Mapped[str] = mapped_column(String(20))  # schedule | manual
+    body: Mapped[dict] = mapped_column(JSON, default=dict)
+    findings: Mapped[list] = mapped_column(JSON, default=list)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HarnessClassifierRelease(Base):
+    """A candidate classifier for a custom-kind classifier provider (spec `classifier-release`): its evaluation
+    against the current one, its gates, recommended thresholds, and - once promoted - what it replaced."""
+
+    __tablename__ = "harness_classifier_release"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)  # whose data
+    provider: Mapped[str] = mapped_column(String(200))  # the production classifier provider it would replace
+    candidate_provider: Mapped[str] = mapped_column(String(200))
+    endpoint: Mapped[str] = mapped_column(String(500))
+    version: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    training_cutoff: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    frozen_gold: Mapped[dict | None] = mapped_column(JSON, nullable=True)  # an attached route_eval report
+    evaluation: Mapped[dict] = mapped_column(JSON, default=dict)
+    gates: Mapped[dict] = mapped_column(JSON, default=dict)
+    recommended: Mapped[dict] = mapped_column(JSON, default=dict)  # signal head -> min_confidence
+    # registered | passed | failed | promoted | superseded | rolled_back
+    status: Mapped[str] = mapped_column(String(20), default="registered")
+    previous_release_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    previous_base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    previous_thresholds: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    catalog_version: Mapped[int | None] = mapped_column(Integer, nullable=True)  # saved on promotion
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    promoted_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

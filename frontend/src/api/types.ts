@@ -678,7 +678,40 @@ export interface AgentEvaluation {
   } | null;
   created_at: string;
   finished_at: string | null;
+  /** For a `no_eligible_evaluator` skip: which model of the turn each evaluator is, and whose steps used it. */
+  excluded?: EvaluatorExclusion[];
 }
+export interface EvaluatorExclusion {
+  evaluator: string;
+  model: string;
+  steps: { agent: string | null; step: string | null }[];
+}
+/** add-classifier-improvement-loop: one dimension of a router turn's routing decision, as the labeller checked it. */
+export interface RoutingCheckDimension {
+  dimension: 'intent' | 'domain' | 'band';
+  classifier_value: string | null;
+  classifier_confidence: number | null;
+  classifier_confident: boolean;
+  labeller_value: string | null;
+  labeller_confidence: number | null;
+  /** null: one side gave no value, so the dimension was not compared */
+  outcome: 'agreed_confident' | 'agreed_unsure' | 'disagreed' | null;
+  status: 'none' | 'auto' | 'open' | 'resolved' | 'discarded' | null;
+  final_value: string | null;
+}
+export type RoutingCheck =
+  | {
+      state: 'checked' | 'failed';
+      labeller: string;
+      error: string | null;
+      off_catalog: { dimension: string; value: string | null }[];
+      latency_ms: number | null;
+      checked_at: string | null;
+      dimensions: RoutingCheckDimension[];
+    }
+  | { state: 'pending'; labeller: string | null }
+  | { state: 'skipped'; reason: string }
+  | { state: 'off' };
 export interface AgentSpan {
   id: number;
   kind: 'llm' | 'tool';
@@ -721,10 +754,15 @@ export interface AgentTurn {
   started_at: string | null;
   ended_at: string | null;
   latest_evaluation: { status: EvaluationStatus; value: number | null } | null;
+  /** Turn lists only: a routed turn's routing check - `checked` when the labeller answered, `disagreed` the
+   * dimensions waiting for review. Absent or null for a turn that was not routed. */
+  routing?: { checked: boolean; disagreed: number } | null;
 }
 export interface AgentTurnDetail extends AgentTurn {
   spans: AgentSpan[];
   evaluations: AgentEvaluation[];
+  /** null for a turn that was not routed by a catalog router */
+  routing_check?: RoutingCheck | null;
 }
 
 export interface AgentSummarySeriesPoint {

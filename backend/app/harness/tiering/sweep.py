@@ -210,13 +210,15 @@ def make_judge(session_factory, router) -> Judge:
     from app.core.eval_resolution import resolve_evaluators
     from app.core.scoring.judge import JudgeCall, run_judge
     from app.core.scoring.judging import aggregate_judgements
+    from app.repo import ollama_provider_names
 
     async def judge(agent_id: int, prompt: str, output: str, models: list[str]) -> float | None:
         with session_factory() as session:
             agent = session.get(Agent, agent_id)
             evaluators = list((agent.eval_config or {}).get("evaluators") or [])
             rubric = resolve_rubric(agent)
-        resolved = resolve_evaluators(router, evaluators, models)
+            local_providers = ollama_provider_names(session)
+        resolved = resolve_evaluators(router, evaluators, models, local_providers=local_providers)
         if not resolved.available:
             return None
         judgements = []

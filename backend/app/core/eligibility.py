@@ -7,7 +7,7 @@ running Ollama or any provider. `same_model`/`same_family` are also used directl
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 
 from app.providers.refs import parse_ref
@@ -34,21 +34,30 @@ def _local_name(ref: str) -> str:
     return ref
 
 
-def _parse(ref: str):
+def _parse(ref: str, local_providers: Collection[str] = ()):
     r = parse_ref(ref)
-    return r if r.is_cloud else parse_ref(_local_name(ref))
+    if not r.is_cloud:
+        return parse_ref(_local_name(ref))
+    # add-ollama-provider-kind: `@ollama-main/gemma4:e4b` is the Ollama model `gemma4:e4b` behind a registered
+    # provider, and the gateway reports its calls as `ollama_chat/gemma4:e4b` - one model, three spellings
+    if r.provider in local_providers and not r.model.startswith("@"):
+        return parse_ref(_local_name(r.model))
+    return r
 
 
-def same_model(a: str, b: str, digest_of: DigestLookup | None = None) -> bool:
+def same_model(
+    a: str, b: str, digest_of: DigestLookup | None = None, *, local_providers: Collection[str] = ()
+) -> bool:
     """True if `a` and `b` refer to the same model.
 
     Two enterprise references match only on (provider, model id) - providers report no digest. Two Ollama names
     match on the normalized reference (ignoring a LiteLLM local-provider prefix such as `ollama_chat/`), or, when
     `digest_of` resolves both to the same non-empty digest, on that (so `qwen3:8b` and `qwen3:latest` count as the
-    same model when they resolve to one download).
+    same model when they resolve to one download). `local_providers`: the registered `ollama`-kind provider names;
+    a reference to one of them is compared as the Ollama name it carries.
     """
     try:
-        ra, rb = _parse(a), _parse(b)
+        ra, rb = _parse(a, local_providers), _parse(b, local_providers)
     except ValueError:
         return a == b
     if ra == rb:
@@ -62,10 +71,10 @@ def same_model(a: str, b: str, digest_of: DigestLookup | None = None) -> bool:
     return False
 
 
-def same_family(a: str, b: str) -> bool:
+def same_family(a: str, b: str, *, local_providers: Collection[str] = ()) -> bool:
     """True if `a` and `b` are different models of the same family/provider (e.g. `qwen3:8b` vs `qwen3:32b`)."""
     try:
-        ra, rb = _parse(a), _parse(b)
+        ra, rb = _parse(a, local_providers), _parse(b, local_providers)
     except ValueError:
         return False
     if ra.provider != rb.provider:
@@ -88,6 +97,7 @@ def plan_turn_evaluators(
     *,
     models_unknown: bool = False,
     digest_of: DigestLookup | None = None,
+    local_providers: Collection[str] = (),
 ) -> EvaluatorPlan:
     """Who may evaluate a turn, given the models that actually produced it.
 
@@ -99,10 +109,10 @@ def plan_turn_evaluators(
     eligible: list[str] = []
     flagged: list[str] = []
     for e in evaluators:
-        if any(same_model(e, m, digest_of) for m in turn_models):
+        if any(same_model(e, m, digest_of, local_providers=local_providers) for m in turn_models):
             continue  # this evaluator produced (part of) the turn: never eligible for it
         eligible.append(e)
-        if any(same_family(e, m) for m in turn_models):
+        if any(same_family(e, m, local_providers=local_providers) for m in turn_models):
             flagged.append(e)
     if not eligible:
         return EvaluatorPlan(skip_reason="no_eligible_evaluator")

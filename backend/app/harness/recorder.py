@@ -315,6 +315,14 @@ class TurnRecorder:
     def models(self) -> list[str]:
         return list(self._models)
 
+    def add_models(self, models: list[str]) -> None:
+        """Models that produced part of this turn's answer without being called by it - a hand-off target's - so the
+        turn's `models` names every model that wrote its answer and live evaluation never lets one judge it. Its own
+        `llm_calls`, tokens and cost are unchanged: those calls are recorded on the target's turn."""
+        for model in models:
+            if model and model not in self._models:
+                self._models.append(model)
+
     def finish(self, *, output: str, error: str | None) -> dict:
         status = "error" if error else "ok"
         if self._root_span is not None:

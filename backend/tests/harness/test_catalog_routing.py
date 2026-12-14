@@ -3,6 +3,8 @@ the hand-off, recording and the shadow classifier (spec `agent-harness-catalog-r
 
 from __future__ import annotations
 
+from datetime import datetime
+
 import httpx
 import pytest
 
@@ -294,6 +296,19 @@ async def test_the_hand_off_carries_difficulty_intent_and_domain(world, session_
         0.2, "router", "qa", "sports")
 
 
+async def test_a_turn_the_classifier_decided_names_the_targets_model(world, session_factory):
+    """The router makes no model call of its own when the classifier decides, but its answer is the target's: the
+    turn names the target's model, so live evaluation can judge it and never lets that model judge it."""
+    from app.models import AgentTurn
+
+    decided = _heads(intent=("qa", 0.99), label=("sports", 0.95), difficulty=("simple", 0.95))
+    result = await _rt(session_factory, _gateway(), decided).invoke(world["router"].id, "Who won the 2022 World Cup?")
+    assert result.status == "ok" and result.usage["llm_calls"] == 0  # the target's calls are counted on its own turn
+    assert result.models == ["ollama_chat/x"]
+    with session_factory() as s:
+        assert s.get(AgentTurn, result.turn_id).models == ["ollama_chat/x"]
+
+
 async def test_the_hand_off_span_follows_the_genai_agent_transfer_convention(world, session_factory):
     """The router's trace reads: the router (caller) ran a hand-off tool that transferred the request to a named target
     agent, whose own turn - its model and tool calls - is nested inside that tool span, in the same trace."""
@@ -448,3 +463,69 @@ async def test_a_chat_model_classifier_with_intent_is_not_asked_again_for_a_doma
                                  "confidence": {"difficulty": 0.8}})
     await _rt(session_factory, gw).invoke(router.id, "What's the boiling point of water?")
     assert not any(r["model"].endswith("__routing") for r in gw.requests)
+
+
+# ------------------------------------------------------------------ add-classifier-improvement-loop 1.1
+async def test_the_routing_record_keeps_the_classifiers_own_answer_even_below_its_threshold(world, session_factory):
+    """The classifier said `qa` at 0.55 (below 0.8); the routing call decided `support`. The improvement loop compares
+    the classifier's own answer, so the record keeps `qa` at 0.55, marked not confident."""
+    heads = _heads(intent=("qa", 0.55), label=("product", 0.95), difficulty=("simple", 0.95))
+    gw = _gateway(route_args={"intent": "support", "difficulty": 0.2, "confidence": {"difficulty": 0.9}})
+    result = await _rt(session_factory, gw, heads).invoke(world["router"].id, "my promo code isnt working")
+    rec = _run(session_factory, result.run_id).routing_signal
+    assert rec["signal"]["intent"]["value"] == "support"  # what routed
+    assert rec["classifier_signal"] == {
+        "intent": {"value": "qa", "confidence": 0.55, "confident": False},
+        "domain": {"value": "product", "confidence": 0.95, "confident": True},
+        "band": {"value": "simple", "confidence": 0.95, "confident": True},
+    }
+
+
+def test_own_view_reads_a_below_threshold_difficulty_as_its_band():
+    sig = signal.from_custom(CAT, _heads(intent=("chat", 0.99), difficulty=("complex", 0.4)))
+    view = signal.own_view(CAT, sig)
+    assert view["band"] == {"value": "complex", "confidence": 0.4, "confident": False}
+    assert view["intent"]["confident"] is True and "domain" not in view
+
+
+# ------------------------------------------------------------------ add-classifier-improvement-loop 1.2
+async def test_the_run_and_the_classify_span_carry_the_classifiers_version(world, session_factory):
+    from app.harness import classifier_versions
+
+    versions = {"spam": "sha256:s", "intent": "sha256:i", "label": "sha256:l", "difficulty": "sha256:d"}
+    heads = _heads(intent=("qa", 0.99), label=("sports", 0.95), difficulty=("simple", 0.95))
+    rt = runtime(session_factory, _gateway(), classifier_transport=classifier_transport(heads, versions=versions))
+    result = await rt.invoke(world["router"].id, "Who won the 2022 World Cup?")
+    run = _run(session_factory, result.run_id)
+    expected = classifier_versions.combined(versions, ["difficulty", "intent", "label", "spam"])
+    assert expected.startswith("sha256:") and run.routing_signal["classifier_version"] == expected
+    assert _classify_span(run)["harness.classifier.version"] == expected
+    # a different bundle for one head is a different classifier
+    assert classifier_versions.combined({**versions, "intent": "sha256:i2"}, list(versions)) != expected
+
+
+async def test_a_classifier_without_versions_is_recorded_without_one(world, session_factory):
+    heads = _heads(intent=("qa", 0.99), label=("sports", 0.95), difficulty=("simple", 0.95))
+    result = await _rt(session_factory, _gateway(), heads).invoke(world["router"].id, "Who won the 2022 World Cup?")
+    run = _run(session_factory, result.run_id)
+    assert run.routing_signal["classifier_version"] is None
+    assert "harness.classifier.version" not in _classify_span(run)
+
+
+# ------------------------------------------------------------------ add-classifier-improvement-loop 1.6
+async def test_a_chat_classify_span_covers_its_call(world, session, session_factory):
+    """The span's start is taken before the call, so a chat classifier's latency is visible in the trace."""
+    router = make_hosted(session, specs.catalog_router("slow-llm-router", classifier="qwen3:8b"))
+
+    def reply(body):
+        tool = ((body.get("tool_choice") or {}).get("function") or {}).get("name")
+        if tool == prompts.CLASSIFY_TOOL:
+            return Reply("", model="ollama_chat/qwen3:8b", delay_s=0.3, tool_calls=[tool_call(
+                prompts.CLASSIFY_TOOL, {"intent": "chat", "difficulty": 0.1, "guards": {"spam": False},
+                                        "confidence": {"difficulty": 0.9}})])
+        return Reply("answer", model="ollama_chat/x")
+
+    result = await _rt(session_factory, FakeGateway(reply)).invoke(router.id, "hi")
+    [span] = [s for s in _run(session_factory, result.run_id).spans if s.get("kind") == "classify"]
+    took = datetime.fromisoformat(span["ended_at"]) - datetime.fromisoformat(span["started_at"])
+    assert took.total_seconds() >= 0.25

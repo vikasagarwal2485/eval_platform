@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render as rtlRender, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
-import { mockApi } from '../../test/utils';
+import { jsonError, mockApi } from '../../test/utils';
 import type { Agent } from '../../api/types';
 import { ConfirmProvider } from '../ConfirmDialog';
 import { ToastProvider } from '../Toast';
@@ -82,5 +82,40 @@ describe('AgentSettingsPanel', () => {
       declared_models: { default: 'qwen3:8b' },
       handoff_agent_names: [],
     });
+  });
+
+  it('confirms a saved change with a toast', async () => {
+    const a = agent();
+    mockApi({
+      'GET /models': [],
+      'GET /agents': [a],
+      'PATCH /agents/1': a,
+      'POST /agents/1/pause': { ...a, status: 'paused' },
+    });
+    render(<AgentSettingsPanel agent={a} />);
+    expect(screen.queryByText(/Settings saved/)).not.toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
+    expect(await screen.findByText('Settings saved for chatbot-agent-hosted.')).toHaveAttribute(
+      'role',
+      'status',
+    );
+    await user.click(screen.getByRole('button', { name: 'Pause' }));
+    expect(await screen.findByText('chatbot-agent-hosted paused.')).toBeInTheDocument();
+  });
+
+  it('shows no success toast when the save is refused', async () => {
+    const a = agent();
+    mockApi({
+      'GET /models': [],
+      'GET /agents': [a],
+      'PATCH /agents/1': () =>
+        jsonError(422, { code: 'invalid_settings', message: 'evaluators are the same model' }),
+    });
+    render(<AgentSettingsPanel agent={a} />);
+    await userEvent.setup().click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
+    expect(await screen.findByText('Could not save settings.')).toBeInTheDocument();
+    expect(screen.queryByText(/Settings saved/)).not.toBeInTheDocument();
   });
 });

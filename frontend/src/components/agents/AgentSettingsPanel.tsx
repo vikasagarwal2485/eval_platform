@@ -12,6 +12,7 @@ import type {
   RubricCriterion,
 } from '../../api/types';
 import { useConfirm } from '../ConfirmDialog';
+import { useToast } from '../Toast';
 import DeclaredModelPicker from './DeclaredModelPicker';
 import EvaluatorPicker from './EvaluatorPicker';
 import { Banner, ErrorBox } from '../ui';
@@ -232,6 +233,7 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
   const { data: allAgents } = useAgents();
   const { update, pause, resume, rotateToken, remove } = useAgentMutations(agent.id);
   const confirm = useConfirm();
+  const toast = useToast();
 
   const [kind, setKind] = useState<AgentKind>(agent.kind);
   const [declaredModelRows, setDeclaredModelRows] = useState<DeclaredModelRow[]>(
@@ -290,7 +292,12 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
         clear_rubric: !useCustomRubric,
         provider_acks: pendingAcks,
       },
-      { onSuccess: (a) => setGatewaySync(a.gateway_sync) },
+      {
+        onSuccess: (a) => {
+          setGatewaySync(a.gateway_sync);
+          toast.success(`Settings saved for ${agent.name}.`);
+        },
+      },
     );
   };
 
@@ -433,11 +440,23 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
         <GatewaySyncStatus result={gatewaySync} />
         <div className="row">
           {agent.status === 'active' ? (
-            <button type="button" onClick={() => pause.mutate()} disabled={pause.isPending}>
+            <button
+              type="button"
+              onClick={() =>
+                pause.mutate(undefined, { onSuccess: () => toast.success(`${agent.name} paused.`) })
+              }
+              disabled={pause.isPending}
+            >
               Pause
             </button>
           ) : (
-            <button type="button" onClick={() => resume.mutate()} disabled={resume.isPending}>
+            <button
+              type="button"
+              onClick={() =>
+                resume.mutate(undefined, { onSuccess: () => toast.success(`${agent.name} resumed.`) })
+              }
+              disabled={resume.isPending}
+            >
               Resume
             </button>
           )}
@@ -445,7 +464,10 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             type="button"
             onClick={() => {
               rotateToken.mutate(undefined, {
-                onSuccess: (a) => setNewToken(a.token ?? null),
+                onSuccess: (a) => {
+                  setNewToken(a.token ?? null);
+                  toast.success('Ingest token rotated. Copy the new token below.');
+                },
               });
             }}
             disabled={rotateToken.isPending}

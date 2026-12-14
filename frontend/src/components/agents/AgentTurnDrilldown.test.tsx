@@ -76,7 +76,22 @@ describe('add-otel-tracing 8.3: agent turn drill-down', () => {
     mockApi({
       [`GET /traces/${traceId}`]: {
         batches: [
-          { scopeSpans: [{ spans: [{ traceId: 'x', spanId: 's1', name: 'gen_ai.chat', startTimeUnixNano: '0', endTimeUnixNano: '1', attributes: [] }] }] },
+          {
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId: 'x',
+                    spanId: 's1',
+                    name: 'gen_ai.chat',
+                    startTimeUnixNano: '0',
+                    endTimeUnixNano: '1',
+                    attributes: [],
+                  },
+                ],
+              },
+            ],
+          },
         ],
       },
     });
@@ -99,5 +114,115 @@ describe('add-otel-tracing 8.3: agent turn drill-down', () => {
     await user.click(screen.getByText('Trace'));
     expect(screen.getByText(/no trace recorded/i)).toBeInTheDocument();
     expect(screen.getByText('hello there')).toBeInTheDocument(); // the turn's own output, unaffected
+  });
+});
+
+describe('add-classifier-improvement-loop: a routed turn is judged twice', () => {
+  const skipped = {
+    id: 9,
+    attempt_no: 1,
+    status: 'skipped' as const,
+    skip_reason: 'no_eligible_evaluator',
+    evaluators: ['@ollama-main/gemma4:e4b'],
+    rubric: [],
+    value: null,
+    detail: {},
+    reference_result: null,
+    created_at: '2026-12-14T08:00:00Z',
+    finished_at: '2026-12-14T08:00:20Z',
+    excluded: [
+      {
+        evaluator: '@ollama-main/gemma4:e4b',
+        model: 'ollama_chat/gemma4:e4b',
+        steps: [{ agent: 'reasoning-agent-hosted', step: 'solve' }],
+      },
+    ],
+  };
+
+  it('says which model and step kept each evaluator from scoring the answer, and shows the routing check', () => {
+    mockApi({});
+    render(
+      <AgentTurnDrilldown
+        agentId={8}
+        turn={turn({
+          evaluations: [skipped],
+          routing_check: {
+            state: 'checked',
+            labeller: '@ollama-main/gemma4:e4b',
+            error: null,
+            off_catalog: [],
+            latency_ms: 9179,
+            checked_at: '2026-12-14T08:06:28Z',
+            dimensions: [
+              {
+                dimension: 'intent',
+                classifier_value: 'reasoning',
+                classifier_confidence: 0.9999,
+                classifier_confident: true,
+                labeller_value: 'reasoning',
+                labeller_confidence: 1,
+                outcome: 'agreed_confident',
+                status: 'none',
+                final_value: null,
+              },
+              {
+                dimension: 'band',
+                classifier_value: 'moderate',
+                classifier_confidence: 0.556,
+                classifier_confident: false,
+                labeller_value: 'simple',
+                labeller_confidence: 1,
+                outcome: 'disagreed',
+                status: 'open',
+                final_value: null,
+              },
+            ],
+          },
+        })}
+      />,
+    );
+    expect(screen.queryByText(/every one produced/)).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Answer not scored: every configured evaluator wrote part/),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/used by reasoning-agent-hosted's solve step/)).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Answer' })).toBeInTheDocument();
+    const check = screen.getByRole('region', { name: 'Routing decision' });
+    expect(check).toHaveTextContent('Checked by @ollama-main/gemma4:e4b against the classifier');
+    expect(
+      screen.getByRole('row', { name: /Intent reasoning \(1.00\) reasoning \(1.00\) Agreed/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('row', {
+        name: /Difficulty moderate \(0.56\) simple \(1.00\) Disagreed · waiting for review/,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('says why a routing decision was not checked', () => {
+    mockApi({});
+    const { rerender } = render(
+      <AgentTurnDrilldown agentId={8} turn={turn({ routing_check: { state: 'off' } })} />,
+    );
+    expect(
+      screen.getByText(/the improvement loop is not enabled for this router/),
+    ).toBeInTheDocument();
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    rerender(
+      <QueryClientProvider client={qc}>
+        <AgentTurnDrilldown
+          agentId={8}
+          turn={turn({ routing_check: { state: 'skipped', reason: 'guarded' } })}
+        />
+      </QueryClientProvider>,
+    );
+    expect(screen.getByText(/a guard answered it directly/)).toBeInTheDocument();
+  });
+
+  it('shows no routing section for a turn that was not routed', () => {
+    mockApi({});
+    render(<AgentTurnDrilldown agentId={1} turn={turn({ routing_check: null })} />);
+    expect(screen.queryByRole('region', { name: 'Routing decision' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Answer' })).not.toBeInTheDocument();
   });
 });

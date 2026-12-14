@@ -82,3 +82,21 @@ def test_same_family_ignores_a_litellm_local_provider_prefix():
 def test_a_gateway_routed_turn_excludes_its_own_local_model_as_evaluator():
     plan = plan_turn_evaluators(["qwen3:8b", "gemma4:e4b"], ["ollama_chat/qwen3:8b"])
     assert plan.eligible == ["gemma4:e4b"]
+
+
+# add-ollama-provider-kind: `@ollama-main/<model>` is the Ollama model `<model>` behind a registered provider
+def test_a_reference_to_an_ollama_kind_provider_is_its_ollama_model():
+    local = {"ollama-main"}
+    assert same_model("@ollama-main/gemma4:e4b", "gemma4:e4b", local_providers=local)
+    assert same_model("@ollama-main/gemma4:e4b", "ollama_chat/gemma4:e4b", local_providers=local)
+    assert not same_model("@ollama-main/gemma4:e4b", "qwen3:8b", local_providers=local)
+    assert same_family("@ollama-main/qwen3:32b", "ollama_chat/qwen3:8b", local_providers=local)
+    # only for a provider registered as `ollama`: an enterprise provider's model of the same name is a different model
+    assert not same_model("@ollama-main/gemma4:e4b", "gemma4:e4b")
+    assert not same_model("@openai-main/gpt-4o", "ollama_chat/gpt-4o", local_providers=local)
+
+
+def test_an_ollama_provider_evaluator_never_judges_its_own_models_turn():
+    plan = plan_turn_evaluators(["@ollama-main/gemma4:e4b", "@ollama-main/qwen3:8b"], ["ollama_chat/gemma4:e4b"],
+                                local_providers={"ollama-main"})
+    assert plan.eligible == ["@ollama-main/qwen3:8b"]

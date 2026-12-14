@@ -90,7 +90,7 @@ def route_tool(cat: TaskCatalog, missing: list[str]) -> dict:
     }}
 
 
-def _catalog_text(cat: TaskCatalog, fields: list[str], *, guards: bool) -> str:
+def _catalog_text(cat: TaskCatalog, fields: list[str], *, guards: bool, floor: bool = True) -> str:
     lines: list[str] = []
     if guards and cat.guards:
         lines.append("Guards (true only when the request clearly matches):")
@@ -112,7 +112,7 @@ def _catalog_text(cat: TaskCatalog, fields: list[str], *, guards: bool) -> str:
                      f"or analysis). Bands: {bands}.")
     lines.append("")
     line = "Confidence: give your confidence (0 to 1) in each answer in `confidence`."
-    if "difficulty" in fields and cat.difficulty.llm_min_confidence is not None:
+    if floor and "difficulty" in fields and cat.difficulty.llm_min_confidence is not None:
         line += (f" A difficulty with a confidence below {cat.difficulty.llm_min_confidence:g}, or none, is not used - "
                  "say how sure you really are.")
     lines.append(line)
@@ -125,6 +125,35 @@ def classifier_instructions(cat: TaskCatalog) -> str:
         f"You classify requests for an AI agent platform. Call the {CLASSIFY_TOOL} tool exactly once with your "
         "classification. Use only the values listed. Do not answer, solve or comment on the request itself.\n\n"
         + _catalog_text(cat, fields, guards=True)
+    )
+
+
+# add-classifier-improvement-loop (design.md D3): the improvement loop's labeller - the router's evaluator, asked after
+# the turn through the gateway - answers with a JSON object the gateway constrains to this schema. It always gives a
+# difficulty and a confidence per answer; it is never asked about guards and never routes, so no confidence floor.
+LABELLER_RETRY_PROMPT = ("Your answer was not one JSON object with the fields asked for. Answer again with only that "
+                         "JSON object.")
+
+
+def labeller_fields(cat: TaskCatalog) -> list[str]:
+    return (["intent", "domain"] if cat.all_domains() else ["intent"]) + ["difficulty"]
+
+
+def labeller_schema(cat: TaskCatalog) -> dict:
+    fields = labeller_fields(cat)
+    props = _properties(cat, fields)
+    props["confidence"] = {"type": "object", "required": fields,
+                           "properties": {f: {"type": "number", "minimum": 0, "maximum": 1} for f in fields}}
+    return {"type": "object", "properties": props, "required": [*fields, "confidence"]}
+
+
+def labeller_instructions(cat: TaskCatalog) -> str:
+    fields = labeller_fields(cat)
+    names = ", ".join(f"`{f}`" for f in fields)
+    return (
+        f"You label requests for an AI agent platform. Answer with one JSON object: {names}, and `confidence` with "
+        "your confidence in each. Use only the values listed. Do not answer, solve or comment on the request itself."
+        "\n\n" + _catalog_text(cat, fields, guards=False, floor=False)
     )
 
 

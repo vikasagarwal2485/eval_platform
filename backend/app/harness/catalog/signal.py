@@ -288,6 +288,35 @@ def finalize(cat: TaskCatalog, sig: dict[str, Any], heuristic) -> dict[str, Any]
     return out
 
 
+def own_view(cat: TaskCatalog, sig: dict[str, Any]) -> dict[str, dict]:
+    """The classifier's own answer per dimension, as it gave it - including a value below its `min_confidence`, which
+    `from_custom` keeps only as `discarded` (add-classifier-improvement-loop design.md D2). For the improvement loop's
+    comparison: `{"intent" | "domain" | "band": {"value", "confidence", "confident"}}`, a dimension the classifier gave
+    no value for left out. `confident` is whether the value cleared its threshold; difficulty is compared by band."""
+    out: dict[str, dict] = {}
+
+    def put(dim: str, value, confidence, confident: bool) -> None:
+        if value is not None and dim not in out:
+            out[dim] = {"value": value, "confidence": confidence, "confident": confident}
+
+    for dim in ("intent", "domain"):
+        entry = sig.get(dim)
+        if entry:
+            put(dim, entry.get("value"), entry.get("confidence"), True)
+    for cand in sig.get("difficulty_candidates") or []:
+        if _num(cand.get("value")) is not None:
+            put("band", cat.band_of(float(cand["value"])), cand.get("confidence"), True)
+    for d in sig.get("discarded") or []:
+        if d.get("reason") != "below_min_confidence":
+            continue
+        dim = d.get("dimension")
+        if dim in ("intent", "domain"):
+            put(dim, d.get("value"), d.get("confidence"), False)
+        elif dim == "difficulty" and _num(d.get("value")) is not None:
+            put("band", cat.band_of(float(d["value"])), d.get("confidence"), False)
+    return out
+
+
 def finalize_shadow(cat: TaskCatalog, sig: dict[str, Any]) -> dict[str, Any]:
     """A shadow classifier's signal as the classifier alone produced it - nothing completed, no heuristic - so the
     agreement report measures the classifier itself (design.md D8)."""

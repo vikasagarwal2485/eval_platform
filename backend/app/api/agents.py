@@ -24,6 +24,7 @@ from app.core.playground_spawn import AgentBusy, SpawnError, spawn_agent
 from app.core.secrets import encrypt
 from app.harness import audit as harness_audit
 from app.harness import governance
+from app.harness.improvement import turn_view
 from app.models import Agent, AgentSpan, AgentTurn, TurnEvaluation, TurnJudgement, utcnow
 from app.schemas import (
     AgentCreate,
@@ -130,7 +131,7 @@ def _judgement_out(j: TurnJudgement) -> dict:
 
 
 def _evaluation_out(session: Session, ev: TurnEvaluation) -> dict:
-    return {
+    out = {
         "id": ev.id,
         "attempt_no": ev.attempt_no,
         "status": ev.status,
@@ -144,6 +145,10 @@ def _evaluation_out(session: Session, ev: TurnEvaluation) -> dict:
         "created_at": _iso(ev.created_at),
         "finished_at": _iso(ev.finished_at),
     }
+    if ev.skip_reason == "no_eligible_evaluator":
+        # which model of the turn - and whose step - each evaluator is, so the page can say why
+        out["excluded"] = turn_view.evaluator_exclusions(session, ev.turn, ev.evaluators or [])
+    return out
 
 
 def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dict:
@@ -177,6 +182,8 @@ def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dic
         evals = repo.list_turn_evaluations(session, turn.id)
         out["evaluations"] = [_evaluation_out(session, e) for e in evals]
         out["latest_evaluation"] = out["evaluations"][-1] if out["evaluations"] else None
+        # add-classifier-improvement-loop: a router turn's routing decision, as the loop's labeller checked it
+        out["routing_check"] = turn_view.routing_check(session, turn)
     else:
         latest = repo.latest_turn_evaluation(session, turn.id)
         out["latest_evaluation"] = {"status": latest.status, "value": latest.value} if latest else None
@@ -507,7 +514,10 @@ def list_turns(
     turns = repo.list_turns(
         session, agent_id, session_external_id=session_id, status=status, limit=limit, offset=offset
     )
-    return [_turn_out(session, t) for t in turns]
+    # add-classifier-improvement-loop: whether each routed turn's routing decision was checked, so the list can tell
+    # a turn judged only on its routing ("partially evaluated") from one not judged at all
+    routing = turn_view.routing_summaries(session, agent_id, [t.external_id for t in turns])
+    return [{**_turn_out(session, t), "routing": routing.get(t.external_id)} for t in turns]
 
 
 @router.get("/{agent_id}/turns/{turn_id}")

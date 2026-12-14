@@ -55,6 +55,9 @@ class Settings:
     # made with a gateway key that identifies no agent: `deny` (the default) or `monitor` (allowed and recorded).
     control_token: str | None = None
     control_unmanaged_keys: str = "deny"
+    # add-classifier-improvement-loop (design.md D4): how often the improvement worker compares new routed runs and
+    # produces due reports
+    improvement_tick_s: float = 300.0
 
     @property
     def db_url(self) -> str:
@@ -89,4 +92,5 @@ def load_settings(env: dict | None = None) -> Settings:
         harness_max_concurrency=int(env.get("EVAL_HARNESS_MAX_CONCURRENCY", defaults.harness_max_concurrency)),
         control_token=env.get("EVAL_CONTROL_TOKEN", defaults.control_token) or None,
         control_unmanaged_keys=env.get("EVAL_CONTROL_UNMANAGED_KEYS", defaults.control_unmanaged_keys),
+        improvement_tick_s=float(env.get("EVAL_IMPROVEMENT_TICK_S", defaults.improvement_tick_s)),
     )

@@ -84,8 +84,15 @@ Window = Literal["1h", "24h", "7d", "30d", "90d", "all"]
 
 @router.get("/agents/{agent_id}/routing/agreement")
 def agreement(agent_id: int, window: Window = "7d", session: Session = Depends(get_session)):
+    from app.harness.runtime import active_revision
+
     repo.get_agent(session, agent_id)
-    return report.agreement(session, agent_id, window=window)
+    rev = active_revision(session, agent_id)
+    driver = ((rev.spec or {}).get("driver") or {}) if rev is not None else {}
+    # add-classifier-improvement-loop: a router checked by the loop has no shadow; the page shows agreement only for a
+    # router whose active revision still runs one
+    return {**report.agreement(session, agent_id, window=window),
+            "shadow_configured": bool(driver.get("shadow_classifier"))}
 
 
 Method = Literal["any", "classifier_head", "llm_classification", "llm_estimate", "heuristic"]

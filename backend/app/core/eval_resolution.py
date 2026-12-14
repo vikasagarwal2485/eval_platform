@@ -9,7 +9,7 @@ fails the other evaluators in the same panel (spec `live-evaluation`).
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
 from app.core.eligibility import DigestLookup, plan_turn_evaluators
@@ -33,8 +33,10 @@ def resolve_evaluators(
     models_unknown: bool = False,
     digest_of: DigestLookup | None = None,
     installed_local: Iterable[str] | None = None,
+    local_providers: Collection[str] = (),
 ) -> ResolvedEvaluators:
-    plan = plan_turn_evaluators(evaluators, turn_models, models_unknown=models_unknown, digest_of=digest_of)
+    plan = plan_turn_evaluators(evaluators, turn_models, models_unknown=models_unknown, digest_of=digest_of,
+                                local_providers=local_providers)
     if plan.skip_reason:
         return ResolvedEvaluators(skip_reason=plan.skip_reason)
 

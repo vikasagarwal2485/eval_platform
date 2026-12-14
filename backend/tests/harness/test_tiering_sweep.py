@@ -288,3 +288,15 @@ def test_a_sweep_without_any_difficulty_source_is_rejected(client, session, sess
     assert "difficulty" in r.json()["detail"]["message"] and "tiering.estimator" in r.json()["detail"]["message"]
     with session_factory() as s:
         assert s.scalar(select(func.count()).select_from(HarnessTierSweepCase)) == 0
+
+
+async def test_the_sweep_judge_never_lets_a_model_judge_its_own_output(session, session_factory):
+    """`make_judge` applies the live evaluator rules: `@ollama-main/gemma4:e4b` is the model that wrote the output."""
+    from app.harness.tiering.sweep import make_judge
+
+    repo.create_provider(session, kind="ollama", name="ollama-main", key_env=None, base_url=None, ack_at=None)
+    agent = make_hosted(session, specs.tiered_chatbot())
+    agent.eval_config = {**agent.eval_config, "evaluators": ["@ollama-main/gemma4:e4b"]}
+    session.commit()
+    judge = make_judge(session_factory, router=None)  # never reached: no evaluator is eligible
+    assert await judge(agent.id, "q", "a", ["ollama_chat/gemma4:e4b"]) is None

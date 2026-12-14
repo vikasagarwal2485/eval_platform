@@ -60,6 +60,7 @@ class HandoffResult:
     output: str
     run_id: str | None
     status: str
+    models: list[str] = field(default_factory=list)  # the models that wrote the target's answer
 
 
 @dataclass
@@ -84,6 +85,8 @@ class RunContext:
     handoff_fn: Callable[..., Awaitable[HandoffResult]] | None = None
     handoff_targets: dict[str, str] = field(default_factory=dict)  # kind -> registered name
     classifier_transport: httpx.AsyncBaseTransport | None = None
+    # add-classifier-improvement-loop (design.md D10): the routing classifier's combined bundle version, when reported
+    classifier_version: str | None = None
     child_run_ids: list[str] = field(default_factory=list)
     # add-tiered-model-routing (design.md D4): the run's difficulty and where it came from (`router`, `estimator`,
     # `forced`, or None), a forced tier (test mode only), and the signal a difficulty-emitting router passes on.
@@ -331,6 +334,9 @@ class RunContext:
         result = await self.handoff_fn(kind, self.input, signal=signal, trace_parent=trace_parent)
         if result.run_id:
             self.child_run_ids.append(result.run_id)
+        # the target wrote this turn's answer: its models are this turn's too, so an evaluator that is one of them is
+        # never allowed to judge it, and a turn the classifier routed without a model call is still evaluated
+        self.recorder.add_models(result.models)
         return result
 
 

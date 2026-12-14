@@ -12,9 +12,35 @@ function TurnBadge({ turn }: { turn: AgentTurn }) {
   if (!ev) return <span className="badge">not sampled</span>;
   if (ev.status === 'pending' || ev.status === 'running')
     return <span className="badge info">evaluating…</span>;
-  if (ev.status === 'skipped') return <span className="badge warn">not evaluated</span>;
+  if (ev.status === 'skipped')
+    // the answer was not scored, but a routed turn's routing decision may still have been checked
+    return turn.routing?.checked ? (
+      <span className="badge warn">partially evaluated</span>
+    ) : (
+      <span className="badge warn">not evaluated</span>
+    );
   if (ev.status === 'error') return <span className="badge bad">evaluation failed</span>;
   return <span className="badge good">evaluated {fmtPct(ev.value)}</span>;
+}
+
+/** The line under a turn's input: what was and was not judged, when the badge alone does not say it. */
+function TurnNote({ turn }: { turn: AgentTurn }) {
+  if (turn.status !== 'ok') return null;
+  const skipped = turn.latest_evaluation?.status === 'skipped';
+  const routing = turn.routing;
+  const parts: string[] = [];
+  if (skipped)
+    parts.push(
+      routing?.checked
+        ? 'answer not scored · routing decision checked'
+        : 'not evaluated - open for the reason',
+    );
+  if (routing?.disagreed)
+    parts.push(
+      `routing: ${routing.disagreed} disagreement${routing.disagreed > 1 ? 's' : ''} waiting for review`,
+    );
+  if (!parts.length) return null;
+  return <span className="muted small">{parts.join(' · ')}</span>;
 }
 
 function TurnRow({
@@ -39,9 +65,7 @@ function TurnRow({
           <span className="muted small">{fmtDate(turn.ended_at)}</span>
         </span>
         <span className="small">{turn.input.slice(0, 100) || '(empty)'}</span>
-        {turn.status === 'ok' && turn.latest_evaluation?.status === 'skipped' && (
-          <span className="muted small">not evaluated - open for the reason</span>
-        )}
+        <TurnNote turn={turn} />
       </button>
     </li>
   );

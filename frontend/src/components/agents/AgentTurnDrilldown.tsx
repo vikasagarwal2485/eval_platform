@@ -1,10 +1,16 @@
 import { useState } from 'react';
-import type { AgentEvaluation, AgentJudgement, AgentTurnDetail } from '../../api/types';
+import type {
+  AgentEvaluation,
+  AgentJudgement,
+  AgentTurnDetail,
+  EvaluatorExclusion,
+} from '../../api/types';
 import { useAgent, useEvaluateTurn } from '../../api/hooks';
 import { useTurnRun } from '../../api/harness';
 import { RunDetail } from '../harness/RunLedger';
 import { fmtDate, fmtMs, fmtPct } from '../../lib/format';
 import SpanTree from '../SpanTree';
+import RoutingCheck from './RoutingCheck';
 import { OutcomeBadge } from '../ui';
 
 function CriteriaList({
@@ -44,22 +50,54 @@ function HostedRunLink({ agentId, turnId }: { agentId: number; turnId: number })
 
 const SKIP_REASON_TEXT: Record<string, string> = {
   no_eligible_evaluator:
-    'No configured evaluator is eligible - every one produced (part of) this turn.',
-  agent_model_unknown: "The turn's model could not be determined, so it was not evaluated.",
-  backlog: 'Skipped: the evaluation backlog exceeded its limit.',
+    'every configured evaluator wrote part of this answer, and a model never scores its own work.',
+  agent_model_unknown: "the turn's model could not be determined.",
+  provider_not_allowed:
+    "the org baseline does not allow any of the configured evaluators' providers for this turn's data classification.",
+  backlog: 'the evaluation backlog exceeded its limit.',
 };
+
+function stepText(steps: EvaluatorExclusion['steps']): string {
+  const named = steps
+    .filter((s) => s.agent)
+    .map((s) => (s.step ? `${s.agent}'s ${s.step} step` : `${s.agent}`));
+  return [...new Set(named)].join(', ');
+}
+
+/** Why no evaluator could score the answer: each one is a model that wrote part of it, and where. */
+function SkippedEvaluation({ evaluation }: { evaluation: AgentEvaluation }) {
+  const excluded = evaluation.excluded ?? [];
+  return (
+    <div className="muted small">
+      Answer not scored: {SKIP_REASON_TEXT[evaluation.skip_reason ?? ''] ?? evaluation.skip_reason}
+      {excluded.length > 0 && (
+        <ul className="list-tight">
+          {excluded.map((x) => {
+            const where = stepText(x.steps);
+            return (
+              <li key={x.evaluator}>
+                <code>{x.evaluator}</code> is <code>{x.model}</code>
+                {where ? `, used by ${where}` : ', one of the models that wrote this turn'}.
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {evaluation.skip_reason === 'no_eligible_evaluator' && (
+        <div>
+          To score answers like this one, add an evaluator that is none of this turn&apos;s models.
+        </div>
+      )}
+    </div>
+  );
+}
 
 /** One evaluation attempt: overall score, and each evaluator's own criteria and reasons (per-judge breakdown,
  * matching the style of the benchmark-run drill-down's cross-model judge block). */
 function EvaluationBlock({ evaluation, open }: { evaluation: AgentEvaluation; open?: boolean }) {
   if (evaluation.status === 'pending' || evaluation.status === 'running')
     return <div className="muted">Evaluation {evaluation.status}…</div>;
-  if (evaluation.status === 'skipped')
-    return (
-      <div className="muted">
-        Not evaluated: {SKIP_REASON_TEXT[evaluation.skip_reason ?? ''] ?? evaluation.skip_reason}
-      </div>
-    );
+  if (evaluation.status === 'skipped') return <SkippedEvaluation evaluation={evaluation} />;
 
   const judgements = evaluation.detail.judgements ?? [];
   const ok = judgements.filter((j) => j.outcome === 'judged').length;
@@ -162,6 +200,9 @@ export default function AgentTurnDrilldown({
       <HostedRunLink agentId={agentId} turnId={turn.id} />
 
       <h2 className="eval-heading">Evaluation</h2>
+      {/* a routed turn is judged twice, separately: the answer by live evaluation, the routing decision by the
+          improvement loop - an evaluator excluded from one can still do the other */}
+      {turn.routing_check && <h3 className="mb-xs">Answer</h3>}
       {evaluations.length === 0 && <div className="muted">Not evaluated yet.</div>}
       {evaluations.map((e, i) => (
         <EvaluationBlock key={e.id} evaluation={e} open={i === 0} />
@@ -195,6 +236,8 @@ export default function AgentTurnDrilldown({
           </button>
         </div>
       )}
+
+      {turn.routing_check && <RoutingCheck check={turn.routing_check} />}
     </div>
   );
 }

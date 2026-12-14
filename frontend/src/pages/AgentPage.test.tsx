@@ -237,7 +237,9 @@ describe('live tab', () => {
         // merging it over baseRoutes; simulate the server recomputing liveness as "live" once this
         // agent's last_seen_at moves forward (touch_agent_liveness), which only a real ingest event
         // - here, the spawn's own turn.start - would actually cause.
-        return fetchCount === 1 ? { ...AGENT, liveness: 'offline' } : { ...AGENT, liveness: 'live' };
+        return fetchCount === 1
+          ? { ...AGENT, liveness: 'offline' }
+          : { ...AGENT, liveness: 'live' };
       },
     });
     expect(await screen.findByRole('heading', { level: 1 })).toHaveTextContent('offline');
@@ -253,7 +255,13 @@ describe('live tab', () => {
 
   it('shows a new turn as soon as it starts, not only once it finishes (add-agent-playground)', async () => {
     let fetchCount = 0;
-    const NEW_TURN = { ...TURN, id: 6, input: 'a brand new task', status: 'open', latest_evaluation: null };
+    const NEW_TURN = {
+      ...TURN,
+      id: 6,
+      input: 'a brand new task',
+      status: 'open',
+      latest_evaluation: null,
+    };
     setup({
       'GET /agents/1/turns': () => {
         fetchCount += 1;
@@ -520,5 +528,32 @@ describe('settings tab', () => {
     await user.click(await screen.findByRole('tab', { name: 'Settings' }));
     await user.click(await screen.findByRole('button', { name: 'Rotate ingest token' }));
     expect(await screen.findByText('NEW-RAW-TOKEN')).toBeInTheDocument();
+  });
+});
+
+describe('add-classifier-improvement-loop: improvement tab', () => {
+  it('is a tab of its own on a hosted router, and absent elsewhere', async () => {
+    const { user } = setup({
+      'GET /agents/1': { ...AGENT, kind: 'router', runtime: 'hosted' },
+      'GET /harness/agents/1/improvement': {
+        enabled: false,
+        unmet: [],
+        classifier: '@classifier_model/classifier_model',
+        labeller: '@ollama-main/gemma4:e4b',
+        evaluators: ['@ollama-main/gemma4:e4b'],
+        routing: 'qwen3.5:4b',
+        taxonomy_hash: 'sha256:tax',
+      },
+    });
+    await user.click(await screen.findByRole('tab', { name: 'Improvement' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Classifier improvement loop' }),
+    ).toBeInTheDocument();
+  });
+
+  it('is not offered to a hosted agent that does not route', async () => {
+    setup({ 'GET /agents/1': { ...AGENT, runtime: 'hosted' } });
+    expect(await screen.findByRole('tab', { name: 'Tiering' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Improvement' })).not.toBeInTheDocument();
   });
 });

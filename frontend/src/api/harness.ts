@@ -818,6 +818,8 @@ export interface AgreementReport {
   classifier: string | null;
   shadow: string | null;
   dimensions: Record<string, AgreementDimension>;
+  /** Whether the router's active revision runs a `shadow_classifier`; a router the improvement loop checks has none. */
+  shadow_configured?: boolean;
 }
 
 export const useCatalog = (name = 'tasks') =>
@@ -880,3 +882,252 @@ export interface ClassificationReasons {
   /** The caller's label as sent, whether it raised the level, matched it or was ignored. */
   declared?: DataClassification;
 }
+
+// ------------------------------------------------------------------ add-classifier-improvement-loop
+export interface UnmetCondition {
+  condition: string;
+  message: string;
+  report_id?: number;
+}
+
+export interface ImprovementLoop {
+  enabled: boolean;
+  schedule_days?: number;
+  audit_rate?: number;
+  max_classification?: DataClassification;
+  updated_by?: string;
+  last_report_at?: string | null;
+  /** Conditions that stop the loop from being enabled (empty when it may be). */
+  unmet: UnmetCondition[];
+  classifier?: string | null;
+  /** The loop's labeller: one of the router's evaluators (when enabled, the one in use; otherwise the one that would
+   * be chosen). */
+  labeller?: string | null;
+  /** The router's configured evaluators, among which the labeller is chosen. */
+  evaluators?: string[];
+  routing?: string | null;
+  taxonomy_hash?: string | null;
+  labeller_report_id?: number;
+}
+
+export interface LoopSettings {
+  enabled: boolean;
+  /** One of the router's evaluators; omitted: the first with a passing labeller report. */
+  labeller?: string;
+  schedule_days?: number;
+  audit_rate?: number;
+  max_classification?: DataClassification;
+}
+
+export interface LabellerReport {
+  id: number;
+  model: string;
+  taxonomy_hash: string;
+  gates: Record<string, { value: number | null; needed: number; met: boolean }>;
+  passed: boolean;
+  uploaded_by: string;
+  created_at: string;
+}
+
+export interface ReviewItem {
+  id: number;
+  run_id: string;
+  dimension: 'intent' | 'domain' | 'band';
+  outcome: 'agreed_confident' | 'agreed_unsure' | 'disagreed';
+  queue_reason: 'disagreed' | 'audit' | null;
+  status: string;
+  text: string | null;
+  classifier: { value: string; confidence: number | null; confident: boolean };
+  labeller: { value: string; confidence: number | null };
+  catalog_version: number | null;
+  final_value: string | null;
+  destination: 'train' | 'gold' | null;
+}
+
+export interface ResolveBody {
+  action: 'accept_classifier' | 'accept_labeller' | 'choose' | 'discard';
+  value?: string;
+  destination?: 'train' | 'gold';
+}
+
+export interface HealthFinding {
+  type: 'low_agreement' | 'recall_drop' | 'calibration_gap' | 'uncovered';
+  message: string;
+  dimension?: string;
+  cells: { intent: string | null; label: string | null; level: string | null }[];
+}
+
+export interface HealthReport {
+  id: number;
+  trigger: 'schedule' | 'manual';
+  window_start: string | null;
+  window_end: string;
+  body: {
+    runs: number;
+    decided_share: Record<string, { turns: number; decided: number; share: number | null }>;
+    queue: { open: number; resolved_in_window: number; classifier_right: number; labeller_right: number };
+    suggested_build: string | null;
+  } & Record<string, unknown>;
+  findings: HealthFinding[];
+  created_at: string;
+}
+
+export interface ImprovementExport {
+  cutoff: string;
+  train: { csv: string; rows: number; by_origin: Record<string, number> };
+  gold: { csv: string; rows: number; by_origin: Record<string, number> };
+  excluded: Record<string, number>;
+  catalog: { name: string; version: number };
+  taxonomy_hash: string | null;
+}
+
+export type ReleaseStatus =
+  | 'registered'
+  | 'passed'
+  | 'failed'
+  | 'insufficient'
+  | 'promoted'
+  | 'superseded'
+  | 'rolled_back';
+
+export interface ReleaseGate {
+  result: 'met' | 'missed' | 'insufficient';
+  candidate?: number;
+  current?: number;
+  tolerance?: number;
+  rows?: number;
+  reason?: string;
+}
+
+export interface ClassifierRelease {
+  id: number;
+  provider: string;
+  candidate_provider: string;
+  endpoint: string;
+  version: string | null;
+  training_cutoff: string;
+  status: ReleaseStatus;
+  gates: Record<string, ReleaseGate>;
+  recommended: Record<string, number>;
+  catalog_version: number | null;
+  has_frozen_gold: boolean;
+  created_by: string;
+  promoted_by: string | null;
+  affected_routers?: string[];
+}
+
+export const ikeys = {
+  loop: (id: number) => ['improvement-loop', id] as const,
+  queue: (id: number) => ['improvement-queue', id] as const,
+  reports: (id: number) => ['improvement-reports', id] as const,
+  releases: (id: number) => ['classifier-releases', id] as const,
+  labellerReports: ['labeller-reports'] as const,
+};
+
+export const useImprovementLoop = (id: number) =>
+  useQuery({
+    queryKey: ikeys.loop(id),
+    queryFn: () => api.get<ImprovementLoop>(`/harness/agents/${id}/improvement`),
+  });
+
+export const useSetImprovementLoop = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: LoopSettings) =>
+      api.put<ImprovementLoop>(`/harness/agents/${id}/improvement`, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ikeys.loop(id) }),
+  });
+};
+
+export const useLabellerReports = () =>
+  useQuery({
+    queryKey: ikeys.labellerReports,
+    queryFn: () => api.get<LabellerReport[]>(`/harness/improvement/labeller-reports`),
+  });
+
+export const useUploadLabellerReport = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { report: unknown; model?: string }) =>
+      api.post<LabellerReport>(`/harness/improvement/labeller-reports`, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ikeys.labellerReports });
+      qc.invalidateQueries({ queryKey: ['improvement-loop'] });
+    },
+  });
+};
+
+export const useReviewQueue = (id: number) =>
+  useQuery({
+    queryKey: ikeys.queue(id),
+    queryFn: () => api.get<ReviewItem[]>(`/harness/agents/${id}/improvement/queue`),
+  });
+
+export const useResolveItem = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ itemId, ...body }: ResolveBody & { itemId: number }) =>
+      api.post<ReviewItem>(`/harness/agents/${id}/improvement/queue/${itemId}`, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ikeys.queue(id) }),
+  });
+};
+
+export const useHealthReports = (id: number) =>
+  useQuery({
+    queryKey: ikeys.reports(id),
+    queryFn: () => api.get<HealthReport[]>(`/harness/agents/${id}/improvement/reports`),
+  });
+
+export const useRunHealthReport = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<HealthReport>(`/harness/agents/${id}/improvement/reports`, {}),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ikeys.reports(id) }),
+  });
+};
+
+export const useImprovementExport = (id: number) =>
+  useMutation({
+    mutationFn: () => api.get<ImprovementExport>(`/harness/agents/${id}/improvement/export`),
+  });
+
+export const useReleases = (id: number) =>
+  useQuery({
+    queryKey: ikeys.releases(id),
+    queryFn: () => api.get<ClassifierRelease[]>(`/harness/agents/${id}/releases`),
+  });
+
+function useReleaseMutation<T, R>(id: number, fn: (body: T) => Promise<R>) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: fn,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ikeys.releases(id) });
+      qc.invalidateQueries({ queryKey: ['harness-catalog'] });
+      qc.invalidateQueries({ queryKey: ['harness-audit'] });
+    },
+  });
+}
+
+export const useRegisterRelease = (id: number) =>
+  useReleaseMutation(id, (body: { candidate_provider: string; training_cutoff: string }) =>
+    api.post<ClassifierRelease>(`/harness/agents/${id}/releases`, body),
+  );
+
+export const useEvaluateRelease = (id: number) =>
+  useReleaseMutation(id, (releaseId: number) =>
+    api.post<ClassifierRelease>(`/harness/agents/${id}/releases/${releaseId}/evaluate`, {}),
+  );
+
+export const usePromoteRelease = (id: number) =>
+  useReleaseMutation(
+    id,
+    ({ releaseId, thresholds }: { releaseId: number; thresholds: Record<string, number> }) =>
+      api.post<ClassifierRelease & { routers: string[] }>(
+        `/harness/agents/${id}/releases/${releaseId}/promote`,
+        { thresholds },
+      ),
+  );
+
+export const useRollbackRelease = (id: number) =>
+  useReleaseMutation(id, () => api.post<unknown>(`/harness/agents/${id}/releases/rollback`, {}));

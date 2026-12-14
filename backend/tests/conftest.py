@@ -46,3 +46,14 @@ def file_session_factory(tmp_path):
     Base.metadata.create_all(eng)
     yield make_session_factory(eng)
     eng.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_classifier_versions():
+    """The classifier-version lookup caches per endpoint URL for the process; tests share fake URLs, so each starts
+    from an empty cache (add-classifier-improvement-loop design.md D10)."""
+    from app.harness import classifier_versions
+
+    classifier_versions.clear_cache()
+    yield
+    classifier_versions.clear_cache()

@@ -100,8 +100,19 @@ class FakeGateway:
         return httpx.MockTransport(self.handler)
 
 
-def classifier_transport(results: dict | Callable[[str], dict], calls: list | None = None) -> httpx.MockTransport:
+def classifier_transport(results: dict | Callable[[str], dict], calls: list | None = None,
+                         versions: dict[str, str] | None = None, taxonomy: str | None = None) -> httpx.MockTransport:
+    """A fake classifier server: `POST /classify` answers `results`; `GET /tasks` lists `versions` (head -> bundle
+    version), or answers 404 like a server from before versions existed; `GET /taxonomy` reports `taxonomy` as its
+    hash (404 when None)."""
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/taxonomy"):
+            return httpx.Response(200, json={"version": 2, "hash": taxonomy}) if taxonomy else httpx.Response(404)
+        if request.method == "GET" and request.url.path.endswith("/tasks"):
+            if versions is None:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"tasks": [{"task": h, "labels": [], "version": v}
+                                                       for h, v in versions.items()]})
         text = json.loads(request.content)["text"]
         if calls is not None:
             calls.append((str(request.url), text))

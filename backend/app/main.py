@@ -17,6 +17,7 @@ from app.api import (
     export,
     harness,
     harness_catalog,
+    harness_improvement,
     harness_tiering,
     health,
     ingest,
@@ -67,9 +68,11 @@ def create_app(
         await asyncio.to_thread(entities.warm)
         await app.state.runner.start()
         await app.state.eval_worker.start()
+        await app.state.improvement_worker.start()
         yield
         await app.state.harness.aclose()
         await app.state.eval_worker.stop()
+        await app.state.improvement_worker.stop()
         await app.state.runner.stop()
         await app.state.router.aclose()  # closes enterprise backends and the Ollama client
         if app.state.tempo is not None:
@@ -103,6 +106,13 @@ def create_app(
     async def _publish_eval_event(agent_id: int, type_: str, data: dict) -> None:
         app.state.hub.publish(agent_channel(agent_id), type_, data)
 
+    from app.harness.improvement.worker import ImprovementWorker
+
+    # add-classifier-improvement-loop (design.md D3): the labeller is asked through the gateway like a judge
+    _redactor = getattr(app.state.router, "redactor", None)
+    app.state.improvement_worker = ImprovementWorker(
+        session_factory, settings=settings, tick_interval_s=settings.improvement_tick_s,
+        gateway_transport=eval_gateway_transport, redact=_redactor.redact if _redactor is not None else None)
     app.state.eval_worker = EvaluationWorker(
         session_factory,
         app.state.router,
@@ -150,6 +160,7 @@ def create_app(
     app.include_router(agents.router)
     app.include_router(harness.router)
     app.include_router(harness_tiering.router)
+    app.include_router(harness_improvement.router)
     app.include_router(harness_catalog.router)
     app.include_router(traces.router)
     control.install(app)  # add-shared-control-plane

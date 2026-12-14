@@ -65,6 +65,8 @@ HARNESS_ROUTE_DIFFICULTY = "harness.route.difficulty"
 # (`needs_routing`) or triggered a guard (`guarded`), and each left dimension as `dimension:reason`.
 HARNESS_CLASSIFY_OUTCOME = "harness.classify.outcome"
 HARNESS_CLASSIFY_UNRESOLVED = "harness.classify.unresolved"
+# add-classifier-improvement-loop (design.md D10): the combined bundle version of the custom-kind classifier's heads
+HARNESS_CLASSIFIER_VERSION = "harness.classifier.version"
 # add-classification-aware-model-routing (design.md D8)
 HARNESS_DATA_CLASSIFICATION = "harness.data_classification"
 HARNESS_DATA_CLASSIFICATION_REASONS = "harness.data_classification.reasons"  # e.g. "agent,caller,policy:pii-confidential"

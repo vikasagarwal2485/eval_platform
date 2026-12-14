@@ -16,6 +16,7 @@ import json
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
+from app.harness import classifier_versions
 from app.harness import telemetry as T
 from app.harness.budgets import BudgetExceeded
 from app.harness.catalog import prompts, signal
@@ -86,16 +87,23 @@ async def classify_with(ctx: RunContext, slot: str, *, span_kind: str) -> dict:
         results, endpoint = await ctx.classify(slot, ctx.input)
         model = _model_ref(ctx, slot)
         sig = signal.from_custom(cat, results, model=model)
+        version = classifier_versions.combined(
+            await classifier_versions.head_versions(endpoint, transport=ctx.classifier_transport),
+            sorted({m.head for m in cat.signals}))
+        if span_kind == "classify":
+            ctx.classifier_version = version
         # the classifier service is an external API (`extension`); `gen_ai.request.model` names its model, and the
         # endpoint it answered from is `server.address` / `server.port`
         ctx.recorder.tool_call(name=span_kind, args={"text": ctx.input}, result=json.dumps(results),
                                model=model or endpoint, description=CLASSIFY_DESCRIPTION, started_at=started,
                                tool_type=T.TOOL_TYPE_EXTENSION, span_attributes=_server_attributes(endpoint),
-                               attributes=_classify_attributes(cat, sig, span_kind))
+                               attributes={T.HARNESS_CLASSIFIER_VERSION: version,
+                                           **_classify_attributes(cat, sig, span_kind)})
         return sig
     messages = [{"role": "system", "content": prompts.classifier_instructions(cat)},
                 {"role": "user", "content": f"Request:\n{ctx.input}"}]
     tool = prompts.classify_tool(cat)
+    started = datetime.now(UTC).isoformat()  # the span covers the call (and its retry), so its latency is visible
     result, call, usage = await _forced_call(
         ctx, slot, messages, tool, attempts=2,
         retry_prompt=prompts.DEFAULT_RETRY_PROMPT.format(tool=prompts.CLASSIFY_TOOL))
@@ -105,7 +113,7 @@ async def classify_with(ctx: RunContext, slot: str, *, span_kind: str) -> dict:
     attrs = {**(result.harness_attributes or {}), **_classify_attributes(cat, sig, span_kind)}
     ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
                           prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                          kind=span_kind, attributes=attrs or None)
+                          kind=span_kind, attributes=attrs or None, started_at=started)
     return sig
 
 
@@ -144,11 +152,12 @@ async def _complete(ctx: RunContext, driver: RouterDriver, sig: dict) -> dict:
     attempts = driver.routing.max_attempts if driver.routing else 2
     retry = (driver.routing.retry_prompt if driver.routing
              else prompts.DEFAULT_RETRY_PROMPT.format(tool=prompts.ROUTE_TOOL))
+    started = datetime.now(UTC).isoformat()
     result, call, usage = await _forced_call(ctx, driver.routing_model, messages, tool, attempts=attempts,
                                              retry_prompt=retry)
     ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
                           prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                          kind="routing", attributes=result.harness_attributes or None)
+                          kind="routing", attributes=result.harness_attributes or None, started_at=started)
     if call is None:
         if "intent" in missing:
             snippet = (result.content or "").strip()[:300]
@@ -205,6 +214,7 @@ async def run_catalog(ctx: RunContext) -> str:
     meta = dict(ctx.catalog_meta or {})
 
     raw = await classify_with(ctx, driver.classifier, span_kind="classify")
+    own = signal.own_view(cat, raw)  # before completion can fill or rewrite anything
     # A guard the classifier already triggered short-circuits regardless of intent, so no routing call is spent on it.
     guarded = any(g.get("triggered") for g in raw["guards"].values())
     completed = raw if guarded else await _complete(ctx, driver, raw)
@@ -217,15 +227,21 @@ async def run_catalog(ctx: RunContext) -> str:
                         "intent": decision.get("intent"), "domain": decision.get("domain")}
     if ctx.difficulty_only:
         ctx.routing_record = {"signal": final, "decision": decision, "catalog": meta,
-                              "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
+                              "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier),
+                              "classifier_signal": own, "classifier_version": ctx.classifier_version}
         return ""
     # a local rule lookup over the catalog: a `function` tool
     ctx.recorder.tool_call(name="route", args=final, result=json.dumps(decision), description=ROUTE_DESCRIPTION,
                            tool_type=T.TOOL_TYPE_FUNCTION, attributes=_route_attributes(decision, meta, final))
     shadow = await _shadow(ctx, driver)
     ctx.routing_record = {"signal": final, "shadow": shadow, "decision": decision, "catalog": meta,
-                          "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier)}
+                          "prompt_hash": prompts.prompt_hash(cat), "classifier": _model_ref(ctx, driver.classifier),
+                          "classifier_signal": own, "classifier_version": ctx.classifier_version}
+    return await _act(ctx, decision, meta)
 
+
+async def _act(ctx: RunContext, decision: dict, meta: dict) -> str:
+    """Short-circuit, hand off, or fail with the catalog default."""
     if decision["action"] == "short_circuit":
         ctx.recorder.tool_call(name="short_circuit", args=decision, result=decision["response"],
                                description=SHORT_CIRCUIT_DESCRIPTION)

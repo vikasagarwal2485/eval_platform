@@ -103,6 +103,9 @@ class InvokeResult:
     # add-tiered-model-routing: the difficulty this run measured - a router's emitted signal, or an estimator's
     # score - as {"difficulty", "source"}; read by tier sweeps (design.md D7). Not part of the API response.
     difficulty_signal: dict | None = None
+    # every model that wrote this run's answer, its hand-off targets' included (the turn's `models`). Not part of the
+    # API response.
+    models: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -535,7 +538,7 @@ class HarnessRuntime:
                 )
                 err.target_name = target_name  # type: ignore[attr-defined]
                 raise err
-            return HandoffResult(target_name, child.output, child.run_id, child.status)
+            return HandoffResult(target_name, child.output, child.run_id, child.status, models=list(child.models))
 
         ctx = RunContext(
             spec=spec, agent_id=plan.agent_id, agent_name=plan.agent_name, run_id=run_id, input=input_hook.text,
@@ -641,4 +644,5 @@ class HarnessRuntime:
                 else {"difficulty": ctx.difficulty, "source": ctx.difficulty_source} if ctx.difficulty is not None
                 else None
             ),
+            models=recorder.models,
         )

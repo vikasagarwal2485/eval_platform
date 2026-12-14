@@ -66,7 +66,8 @@ def agreement(session: Session, agent_id: int, *, window: str = "7d") -> dict:
             if value is None:
                 continue
             d = dims.setdefault(dim, {"compared": 0, "agreed": 0, "not_covered": 0, "confusion": {},
-                                      "methods": Counter(), "shadow_methods": Counter()})
+                                      "methods": Counter(), "shadow_methods": Counter(),
+                                      "split": {k: Counter() for k in ("confident", "deferred", "unknown")}})
             if methods[0].get(dim):
                 d["methods"][methods[0][dim]] += 1
             if methods[1].get(dim):
@@ -77,6 +78,11 @@ def agreement(session: Session, agent_id: int, *, window: str = "7d") -> dict:
                 continue
             d["compared"] += 1
             d["agreed"] += other == value
+            # add-classifier-improvement-loop: did the classifier settle this dimension itself, or defer it?
+            own = (rec.get("classifier_signal") or {}).get(dim) if "classifier_signal" in rec else None
+            bucket = "unknown" if own is None else ("confident" if own.get("confident") else "deferred")
+            d["split"][bucket]["compared"] += 1
+            d["split"][bucket]["agreed"] += other == value
             row = d["confusion"].setdefault(str(value), Counter())
             row[str(other)] += 1
     out = {}
@@ -88,6 +94,11 @@ def agreement(session: Session, agent_id: int, *, window: str = "7d") -> dict:
             "confusion": {k: dict(v) for k, v in sorted(d["confusion"].items())},
             # how each side's labels were produced (design.md D15), e.g. {"llm_classification": 200}
             "methods": dict(d["methods"]), "shadow_methods": dict(d["shadow_methods"]),
+            # agreement where the classifier was confident vs where it deferred (unknown: runs recorded before the
+            # classifier's own answer was kept, or a dimension it gave no value for)
+            "by_confidence": {k: {"compared": c["compared"], "agreed": c["agreed"],
+                                  "agreement": round(c["agreed"] / c["compared"], 4) if c["compared"] else None}
+                              for k, c in d["split"].items()},
         }
     classifiers = {"classifier": None, "shadow": None}
     if runs:
@@ -141,8 +152,26 @@ def export_lines(session: Session, agent_id: int, *, window: str = "30d", method
         if not labels:
             continue
         lines.append({"text": turn.input, **labels, "producers": producers, "confidences": confidences,
+                      # add-classifier-improvement-loop: both opinions next to the label that was used
+                      "classifier": rec.get("classifier_signal") or {},
+                      "shadow": _shadow_view(rec.get("shadow")),
+                      "classifier_version": rec.get("classifier_version"),
                       "catalog_version": (rec.get("catalog") or {}).get("version"), "run_id": run.id})
     return lines
+
+
+def _shadow_view(shadow: dict | None) -> dict:
+    """The shadow's value and confidence per dimension (intent, domain, band), or {} when no shadow signal ran."""
+    sig = (shadow or {}).get("signal")
+    if not sig:
+        return {}
+    out = {}
+    for dim, key in (("intent", "intent"), ("domain", "domain"), ("band", "difficulty")):
+        entry = sig.get(key) or {}
+        value = entry.get("band") if dim == "band" else entry.get("value")
+        if value is not None:
+            out[dim] = {"value": value, "confidence": entry.get("confidence")}
+    return out
 
 
 def to_jsonl(lines: list[dict]) -> str:

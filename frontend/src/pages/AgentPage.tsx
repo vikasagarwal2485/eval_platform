@@ -11,6 +11,7 @@ import Breadcrumb from '../components/Breadcrumb';
 import HarnessPanel from '../components/harness/HarnessPanel';
 import RunLedger from '../components/harness/RunLedger';
 import TestConsole from '../components/harness/TestConsole';
+import ImprovementPanel from '../components/harness/Improvement';
 import TieringPanel from '../components/harness/Tiering';
 import RuntimeBadge from '../components/harness/RuntimeBadge';
 import { ErrorBox, Spinner } from '../components/ui';
@@ -39,8 +40,11 @@ const HOSTED_TABS = [
   'console',
   'runs',
   'tiering',
+  'improvement',
   'settings',
 ] as const;
+// add-classifier-improvement-loop: the loop checks a catalog router's routing decisions, so only a hosted router has it
+const ROUTER_ONLY_TABS: readonly string[] = ['improvement'];
 type Tab = (typeof EXTERNAL_TABS)[number] | (typeof HOSTED_TABS)[number];
 const TAB_LABEL: Record<Tab, string> = {
   live: 'Live',
@@ -51,6 +55,7 @@ const TAB_LABEL: Record<Tab, string> = {
   console: 'Test console',
   runs: 'Runs',
   tiering: 'Tiering',
+  improvement: 'Improvement',
   governance: 'Governance',
   settings: 'Settings',
 };
@@ -65,7 +70,9 @@ export default function AgentPage() {
   if (error) return <ErrorBox error={error} title="Could not load this agent." />;
   if (!agent) return null;
   const hosted = agent.runtime === 'hosted';
-  const TABS: readonly Tab[] = hosted ? HOSTED_TABS : EXTERNAL_TABS;
+  const TABS: readonly Tab[] = hosted
+    ? HOSTED_TABS.filter((t) => agent.kind === 'router' || !ROUTER_ONLY_TABS.includes(t))
+    : EXTERNAL_TABS;
 
   return (
     <>
@@ -125,6 +132,7 @@ export default function AgentPage() {
               {t === 'console' && <TestConsole agentId={agent.id} />}
               {t === 'runs' && <RunLedger agentId={agent.id} />}
               {t === 'tiering' && <TieringPanel agentId={agent.id} />}
+              {t === 'improvement' && <ImprovementPanel agentId={agent.id} />}
               {t === 'governance' && <GovernancePanel agent={agent} />}
               {t === 'settings' && <AgentSettingsPanel agent={agent} />}
             </div>

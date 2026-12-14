@@ -333,6 +333,9 @@ export function AgreementPanel({ agentId }: { agentId: number }) {
   const [method, setMethod] = useState('llm_classification');
   const [model, setModel] = useState('');
   const { data, isLoading, error } = useRoutingAgreement(agentId, window);
+  // add-classifier-improvement-loop: without a shadow there is nothing to compare here - the router's Improvement tab
+  // checks its routing decisions instead, and exports reviewed training data
+  if (data?.shadow_configured === false) return null;
   return (
     <section className="card stack" aria-labelledby="agreement-h">
       <div className="card-head">

@@ -121,3 +121,26 @@ def test_delete_agent_cascades(session):
     session.commit()
     with pytest.raises(repo.NotFound):
         repo.get_agent(session, agent.id)
+
+
+def _ollama_provider(session, name="ollama-main"):
+    repo.create_provider(session, kind="ollama", name=name, key_env=None, base_url="http://ollama.local", ack_at=None)
+    session.flush()
+
+
+def test_the_same_model_twice_is_not_two_evaluators(session):
+    _ollama_provider(session)
+    with pytest.raises(ValueError, match="same model"):
+        _create(session, evaluators=["gemma4:e4b", "@ollama-main/gemma4:e4b"])
+    agent, _ = _create(session, evaluators=["@ollama-main/gemma4:e4b"])
+    with pytest.raises(ValueError, match="same model"):
+        repo.update_agent_settings(session, agent.id, AgentSettingsUpdate(
+            eval_config=EvalConfigIn(evaluators=["@ollama-main/gemma4:e4b", "gemma4:e4b"])))
+    repo.update_agent_settings(session, agent.id, AgentSettingsUpdate(
+        eval_config=EvalConfigIn(evaluators=["@ollama-main/gemma4:e4b", "@ollama-main/qwen3:32b"])))
+
+
+def test_an_ollama_provider_evaluator_is_its_declared_model(session):
+    _ollama_provider(session)
+    with pytest.raises(ValueError, match="own declared models"):
+        _create(session, evaluators=["@ollama-main/qwen3:8b"], declared="qwen3:8b")

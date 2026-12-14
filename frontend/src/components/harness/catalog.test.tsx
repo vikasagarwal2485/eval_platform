@@ -296,4 +296,23 @@ describe('agreement panel', () => {
     renderApp(<AgreementPanel agentId={9} />);
     expect(await screen.findByText('No shadowed runs yet')).toBeInTheDocument();
   });
+
+  it('is not shown for a router without a shadow (the improvement loop checks it instead)', async () => {
+    const api = mockApi({
+      'GET /harness/agents/9/routing/agreement': {
+        window: '7d',
+        runs: 0,
+        classifier: null,
+        shadow: null,
+        dimensions: {},
+        shadow_configured: false,
+      },
+    });
+    renderApp(<AgreementPanel agentId={9} />);
+    await waitFor(() => expect(api.calls.length).toBe(1));
+    await waitFor(() =>
+      expect(screen.queryByRole('heading', { name: 'Classifier agreement' })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByText('No shadowed runs yet')).not.toBeInTheDocument();
+  });
 });

@@ -451,7 +451,8 @@ Harness page → **Task catalog**, or `PUT /api/harness/catalog/tasks`.
 1. Run a router with a strong classifier and the local classifier as its `shadow_classifier`.
    `reference/default-router-llm.yaml` does exactly this with Azure OpenAI.
 2. The router's **Tiering** tab shows **classifier agreement** per dimension, with the disagreements. A dimension the
-   local classifier does not produce shows as *not covered*.
+   local classifier does not produce shows as *not covered*. The section appears only while the router's active
+   revision runs a `shadow_classifier`; a router without one is checked by the improvement loop instead.
 3. **Export the labelled dataset** (JSONL: text, `intent`, `domain`, band, each with its producer and confidence).
    - Filter by method and model, for example `method=llm_classification&model=@azure-openai/o3-mini`, so the
      labels come only from the strong classifier and not from estimates.
@@ -460,6 +461,187 @@ Harness page → **Task catalog**, or `PUT /api/harness/catalog/tasks`.
 4. Retrain the heads in the `llms` repository (its routing taxonomy, `tasks/routing/taxonomy.yaml`, uses the
    catalog's ids) and map them in the catalog's `signals`. Pick each `min_confidence` from the llms evaluation's
    coverage and accuracy table. Every catalog router uses the new heads from its next turn, with no router change.
+
+### The classifier improvement loop
+
+The steps above, run continuously and with a person in charge: a router that routes with the local classifier
+gets an independent label on every turn from one of its own evaluators (`gemma4:e4b` on
+`classifier-router-agent-hosted`), and the platform turns disagreement into reviewed data. The labeller is asked
+after the turn, by a background worker, so routing, the answer's latency and the router's budgets are unchanged, and
+the router's spec needs nothing extra. Open it on the router's **Improvement** tab. Each turn's page shows the
+routing check next to the answer's score.
+
+1. **Qualify the labeller.** Run the llms routing evaluation for the evaluator's model and upload its JSON report
+   (`POST /api/harness/improvement/labeller-reports`, body `{"report": ...}`):
+
+   ```bash
+   cd ../llms && .myenv/bin/python -m classifier_model.route_eval --gold datasets/routing/gold.csv \
+     --backend "llm:http://localhost:11434#gemma4:e4b"
+   ```
+
+   The platform recomputes the gates from the measured values - intent macro-F1 0.85, label 0.80, difficulty exact
+   0.70, within one level 0.95 - for the taxonomy the router's classifier serves.
+2. **Enable the loop** (`PUT /api/harness/agents/{id}/improvement`, optionally with `"labeller": "<evaluator>"`).
+   The labeller is one of the router's evaluators: the one named, or else the first with a passing report. Enabling
+   is refused, naming each reason, without a custom-kind classifier, without an evaluator, with a labeller that is
+   not one of the router's evaluators, or without a passing labeller report. Settings: report schedule (7 days), audit
+   rate (0.02), and the strictest data classification it may use (`confidential`).
+3. **Labelling and comparison.** A background worker takes each new finished live routed turn once (at most 50 a
+   tick) and asks the labeller to classify its recorded input. The call goes through the gateway on the evaluator's
+   group with the platform evaluator key, like a judge call, and only for turns whose classification the org
+   baseline allows on the labeller's provider. The answer must follow the catalog's labeller schema (a JSON-schema
+   `response_format`, which Ollama enforces); an invalid one is asked again once. The label is stored with the run,
+   then compared per intent, domain and difficulty band with the classifier's own answer (kept even below its
+   `min_confidence`):
+   - agreed, classifier unsure: a training row with that value;
+   - disagreed: a review item;
+   - agreed, classifier confident: nothing, except a deterministic audit sample.
+
+   Guarded, denied and withheld turns, turns above the classification limit, and answers still invalid after the
+   retry are skipped. A gateway outage stops the pass at that turn and resumes it on a later tick, so no turn is lost.
+   A turn still running holds the pass until it finishes. The classifier's own prediction never becomes a label on
+   its own.
+
+   **Which model does what.** The labeller must not be the model that writes the classifier's teacher data. If it
+   were, it would share the classifier's learned mistakes and agree with them, so they would never reach review. The
+   platform already keeps an evaluator out of the router's own models.
+
+   | Role | Model | Why |
+   |---|---|---|
+   | Teacher (llms `--teacher`/`--checker`) | qwen3:8b, thinking off | cheap bulk generation |
+   | Routing model (`router.yaml`) | qwen3:8b, thinking off | on the answer path for deferred turns: about 2.5 s a call, where gemma4:e4b takes about 9 s; its answers are never labels |
+   | Evaluator and labeller | the router's evaluator (gemma4:e4b on the hosted router) | independent of the teacher; asked after the turn |
+   | Gold | people | never model-labelled |
+4. **Review.** Confident disagreements come first. A reviewer accepts the classifier, accepts the labeller, picks
+   another catalog value or discards, and sends the turn to training data or to the router's fresh gold set - never
+   both.
+5. **Health report**, on schedule and on demand: how much each head decided on its own, agreement split by confident
+   and deferred turns, accuracy against reviewed labels by confidence band, the queue, and findings
+   (`low_agreement`, `recall_drop`, `calibration_gap`, `uncovered`) that name taxonomy cells, with a suggested
+   `--extra-batches` command for the llms build. A scheduled report covers the time since the previous scheduled
+   one; *Report now* covers the last schedule's length (7 days by default) up to now and does not move the
+   schedule. Every report is kept, and the panel can open any of them.
+6. **Export and retrain.** The export gives a training CSV and a gold CSV in the llms columns. Build with it:
+   `prepare_routing.py ... --platform-rows platform-train.csv`, then train the heads. The platform's gold stays here,
+   as the release test set.
+7. **Release.** Serve the retrained heads on their own port (`python -m classifier_model.server --port 8766
+   --artifacts artifacts-candidate`), register that endpoint as a custom-kind provider, then register it as a
+   candidate with its training cut-off (`POST /api/harness/agents/{id}/releases`). Evaluating it classifies fresh
+   gold and the rows labelled after the cut-off with both the candidate and the current classifier:
+   - it **passes** when no head's fresh-gold accuracy is more than 0.01 below the current one's (and, with an attached
+     llms report, no head's frozen-gold macro-F1 is more than 0.02 below);
+   - a head with fewer than 30 rows is *insufficient*, and a release none of whose gates could be judged cannot be
+     promoted.
+8. **Promote or roll back** - always a person's decision. Promotion points the production classifier provider at the
+   candidate and saves a catalog version with the recommended `min_confidence` values (editable before confirming),
+   in one audited step, after listing every router that uses that classifier. Rollback restores the previous
+   endpoint and thresholds in one step.
+
+Nothing changes routing automatically, and the taxonomy never changes automatically: an `uncovered` finding is a
+proposal for a person.
+
+#### The Improvement tab: what each section is for, and what you do
+
+The tab's three working sections form one cycle. **Classifier health** finds where the classifier is weak. The
+**Review queue** turns the disputed turns into labels a person checked. **Classifier releases** safely puts a
+classifier retrained on them into production.
+
+```
+live turns --> labeller checks each one --> agreements: nothing to do (a training row if the classifier was unsure)
+                                        --> disagreements --> Review queue --> training data / fresh gold
+Classifier health (weekly): where is it weak?  -->  retrain in llms  -->  Classifier releases: test, promote, roll back
+```
+
+The example below follows one problem through all three: the router keeps sending billing questions to the chat
+agent.
+
+##### Classifier health: where is the classifier weak?
+
+A report, every schedule period (7 days by default) or on demand with **Report now**, that sums up the period and
+names weak spots precisely enough to build targeted training data. Every report is kept; pick an earlier one from
+the **Report** list.
+
+Example: *120 routed runs; the classifier decided intent on its own in 85%*, with these findings:
+
+| Finding | Meaning |
+|---|---|
+| `low_agreement`: intent, 12 of 30 in support/product | the classifier and the labeller often disagree on support questions |
+| `recall_drop`: support 0.90 → 0.60 | against reviewed labels, the classifier recognises support requests less often than at the previous report |
+| `calibration_gap`: confidence 0.9-1.0, accuracy 0.17 | the classifier says it is over 90% sure but is mostly wrong there, so that confidence cannot be trusted |
+| `uncovered`: intent `billing` × 6 | the labeller found requests no catalog intent fits - possibly a new intent |
+
+It ends with a suggested build option, such as `--extra-batches product=2`.
+
+**What you do:**
+1. Read the findings and decide whether they are worth acting on. A low agreement over a handful of turns may be
+   noise.
+2. To retrain, click **Export training and gold data** in the Review queue section and download the training CSV.
+3. Retrain in the llms repository with that CSV and the suggested `--extra-batches` option.
+4. For an `uncovered` finding, decide whether the catalog needs a new intent. The platform never changes the catalog
+   on its own.
+
+##### Review queue: settle the disputed turns
+
+The labeller is a second opinion, not the truth. When it disagrees with the classifier, a person decides who is
+right, and only that decision becomes a label the platform trusts.
+
+Example: for *"I was charged twice, how do I get my money back?"* the classifier said intent `chat` at 0.97
+(confident) and the labeller said `support`. The disagreement is queued; confident disagreements come first, since
+they are the likeliest misroutes. The queue also holds a small **audit** sample of agreements (2% by default),
+because two models can be wrong together.
+
+**What you do:** read the input, then for each item:
+1. **Decide the value:** **Classifier right**, **Labeller right**, choose another catalog value and **Set**, or
+   **Discard** an input that is junk. Here: **Labeller right** (`support`).
+2. **Choose where it goes:**
+   - `train`, the usual choice: it teaches the next classifier;
+   - `gold`, for a clear, representative example you want in the test set every future classifier is measured on.
+
+   A turn never goes to both.
+
+A few minutes a few times a week is enough. Agreements need nothing from you: one where the classifier was unsure
+becomes a training row on its own. An empty queue means every labelled turn agreed with the classifier and none was
+sampled for audit.
+
+##### Classifier releases: put a retrained classifier into production safely
+
+A retrained classifier can fix support questions and quietly break another intent. A release must show it is at
+least as good before it serves live traffic, and it can be undone.
+
+Example: you retrain with last month's reviewed rows plus extra support batches, and serve the candidate on its own
+port (`python -m classifier_model.server --port 8766 --artifacts artifacts-candidate`).
+
+**What you do:**
+1. **Register** the candidate: its endpoint as a custom-kind provider (**Candidate provider**), and its **Training
+   cut-off**, so that only rows it never trained on are used to test it. Attach its llms `route_eval` report on the
+   frozen gold set if you have it.
+2. **Evaluate.** The platform classifies the router's fresh gold, and the rows labelled after the cut-off, with both
+   the candidate and the current classifier. The candidate is never served live while this happens. It passes when:
+   - no head's fresh-gold accuracy is more than 0.01 below the current classifier's;
+   - with an attached report, no head's frozen-gold macro-F1 is more than 0.02 below.
+
+   A head with fewer than 30 rows is *insufficient*; a release none of whose gates could be judged cannot be
+   promoted.
+3. **Promote...** a passed release. You see every router that will switch, and the `min_confidence` values measured
+   for the candidate, which you can edit. **Confirm promotion** moves the classifier endpoint and saves those
+   thresholds as a new catalog version in one audited step, because thresholds only make sense for the model they
+   were measured on.
+4. Watch the next health report: in the example, support recall should recover.
+5. **Roll back** if anything is off. One step restores the previous classifier and its thresholds.
+
+Nothing is promoted automatically.
+
+##### Your part, in short
+
+| When | Where | You |
+|---|---|---|
+| Weekly | Classifier health | read the findings; decide whether to retrain, and about catalog changes for `uncovered` |
+| A few times a week | Review queue | settle disagreements and audit items, sending each to `train` or `gold` |
+| When retraining | llms repository | build with the exported training CSV and the suggested batches |
+| After retraining | Classifier releases | register, evaluate, promote with reviewed thresholds - or roll back |
+
+Everything else runs on its own: labelling each turn, sorting agreements from disagreements, recording training
+rows for unsure agreements, and the scheduled report.
 
 ## Data classification and allowed providers
 

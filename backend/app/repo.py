@@ -644,7 +644,15 @@ def find_registered(
 
 
 # ------------------------------------------------------------------ agents (design D4, D5, D11)
-def _check_no_self_evaluator(declared_models: dict[str, object], evaluators: list[str]) -> None:
+def ollama_provider_names(session: Session) -> frozenset[str]:
+    """The registered `ollama`-kind provider names: a reference `@<name>/<model>` to one of them is the Ollama model
+    `<model>`, so evaluator identity checks (`app.core.eligibility.same_model`) compare it as that name."""
+    return frozenset(session.scalars(select(Provider.name).where(Provider.kind == "ollama")))
+
+
+def _check_no_self_evaluator(
+    declared_models: dict[str, object], evaluators: list[str], local_providers: frozenset[str] = frozenset()
+) -> None:
     """Rejects an evaluator matching *any* of the agent's declared models (spec `agent-registry`, "A multi-model
     agent is checked against all of its declared models, not just one") - the same pattern
     `plan_turn_evaluators` already uses for a turn's actual `turn_models`. A declared model's value is either a
@@ -652,8 +660,17 @@ def _check_no_self_evaluator(declared_models: dict[str, object], evaluators: lis
     `declared_model_ref` extracts the reference either way."""
     for e in evaluators:
         for entry in declared_models.values():
-            if same_model(e, declared_model_ref(entry)):
+            if same_model(e, declared_model_ref(entry), local_providers=local_providers):
                 raise ValueError(f"'{e}' cannot evaluate this agent: it is one of the agent's own declared models")
+
+
+def _check_distinct_evaluators(evaluators: list[str], local_providers: frozenset[str]) -> None:
+    """Rejects two evaluators that are the same model - `gemma4:e4b` and `@ollama-main/gemma4:e4b` among them - which
+    would judge every turn twice with one model and count it twice in the panel mean."""
+    for i, e in enumerate(evaluators):
+        for earlier in evaluators[:i]:
+            if same_model(e, earlier, local_providers=local_providers):
+                raise ValueError(f"evaluators '{earlier}' and '{e}' are the same model; keep one of them")
 
 
 def _merge_acks(existing: dict, new_provider_names: list[str]) -> dict:
@@ -773,7 +790,9 @@ def create_agent(
     """Returns (agent, raw_token). The raw token is generated here and never stored - only its hash is kept."""
     if session.scalar(select(Agent).where(Agent.name == name)):
         raise Conflict(f"An agent named '{name}' already exists")
-    _check_no_self_evaluator(declared_models, eval_config.evaluators)
+    local = ollama_provider_names(session)
+    _check_no_self_evaluator(declared_models, eval_config.evaluators, local)
+    _check_distinct_evaluators(eval_config.evaluators, local)
     handoff_names = handoff_agent_names or []
     _check_handoff_agent_names(session, own_name=name, kind=kind, handoff_agent_names=handoff_names)
     acks = _merge_acks({}, provider_acks or [])
@@ -824,7 +843,10 @@ def update_agent_settings(session: Session, agent_id: int, body: AgentSettingsUp
     declared = body.declared_models if body.declared_models is not None else agent.declared_models
     eval_cfg = body.eval_config.model_dump() if body.eval_config is not None else dict(agent.eval_config or {})
     evaluators = eval_cfg.get("evaluators", [])
-    _check_no_self_evaluator(declared, evaluators)
+    local = ollama_provider_names(session)
+    _check_no_self_evaluator(declared, evaluators, local)
+    if body.eval_config is not None:  # a save that leaves eval_config alone never trips over an older duplicate
+        _check_distinct_evaluators(evaluators, local)
     handoff_agent_names = (
         body.handoff_agent_names if body.handoff_agent_names is not None else agent.handoff_agent_names
     )

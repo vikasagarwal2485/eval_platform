@@ -174,6 +174,7 @@ class EvaluationWorker:
         tasks: list[_Task] = []
         touched_ids: list[int] = []
         order: list[str] = []
+        local_providers = repo.ollama_provider_names(session)
         for ev in ready:
             turn = ev.turn
             repo.set_evaluation_status(session, ev.id, "running")
@@ -192,6 +193,7 @@ class EvaluationWorker:
                 models_unknown=turn.models_unknown,
                 digest_of=digests.get,
                 installed_local=installed,
+                local_providers=local_providers,
             )
             if resolved.skip_reason:
                 repo.set_evaluation_status(session, ev.id, "skipped", skip_reason=resolved.skip_reason)
