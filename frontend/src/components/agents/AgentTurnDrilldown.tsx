@@ -9,25 +9,126 @@ import { useAgent, useEvaluateTurn } from '../../api/hooks';
 import { useTurnRun } from '../../api/harness';
 import { RunDetail } from '../harness/RunLedger';
 import { fmtDate, fmtMs, fmtPct } from '../../lib/format';
-import SpanTree from '../SpanTree';
+import TraceView from '../TraceView';
+import { Trunc } from '../DetailParts';
 import RoutingCheck from './RoutingCheck';
+import { OutputFindings } from './OutputFindings';
 import { OutcomeBadge } from '../ui';
 
-function CriteriaList({
+function scoreBadge(value: number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  return value >= 0.7 ? 'good' : value >= 0.4 ? 'warn' : 'bad';
+}
+
+/** One evaluator's criteria: fixed columns, the reason cut to one line (full on hover, or click to wrap). */
+function CriteriaTable({
   criteria,
+  judge,
 }: {
-  criteria: Record<string, { score: number; reason: string }> | undefined;
+  criteria: Record<string, { score: number; reason: string }>;
+  judge: string;
 }) {
-  const entries = Object.entries(criteria ?? {});
-  if (!entries.length) return null;
   return (
-    <ul className="list-tight">
-      {entries.map(([name, c]) => (
-        <li key={name}>
-          <strong>{name}</strong> {c.score}/5 <span className="muted">{c.reason}</span>
-        </li>
-      ))}
-    </ul>
+    <table className="detail-table" aria-label={`Criteria from ${judge}`}>
+      <colgroup>
+        <col className="w-25" />
+        <col className="w-10" />
+        <col />
+      </colgroup>
+      <thead>
+        <tr>
+          <th>Criterion</th>
+          <th className="num">Score</th>
+          <th>Reason</th>
+        </tr>
+      </thead>
+      <tbody>
+        {Object.entries(criteria).map(([name, c]) => (
+          <CriterionRow key={name} name={name} score={c.score} reason={c.reason} />
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function CriterionRow({ name, score, reason }: { name: string; score: number; reason: string }) {
+  const [full, setFull] = useState(false);
+  return (
+    <tr>
+      <td>
+        <Trunc text={name} />
+      </td>
+      <td className="num">
+        <span className={`badge ${scoreBadge(score / 5)}`}>{score}/5</span>
+      </td>
+      <td
+        className={`muted clickable${full ? ' kv-full' : ''}`}
+        onClick={() => setFull((f) => !f)}
+        title={full ? undefined : reason}
+      >
+        <span className={full ? 'wrap' : 'trunc'}>{reason || '—'}</span>
+      </td>
+    </tr>
+  );
+}
+
+/** One evaluator's row in an attempt: model, score, outcome; opens its criteria. */
+function JudgementRow({ j, defaultOpen }: { j: AgentJudgement; defaultOpen: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
+  const criteria = j.criteria ?? {};
+  const expandable = Object.keys(criteria).length > 0 || !!j.error;
+  return (
+    <>
+      <tr
+        className={`detail-row${open ? ' selected' : ''}`}
+        onClick={expandable ? () => setOpen((o) => !o) : undefined}
+      >
+        <td>
+          {expandable ? (
+            <button
+              type="button"
+              className="link detail-row-toggle trunc"
+              aria-expanded={open}
+              title={j.judge_model}
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpen((o) => !o);
+              }}
+            >
+              <span aria-hidden="true">{open ? '▾' : '▸'} </span>
+              {j.judge_model}
+            </button>
+          ) : (
+            <Trunc text={j.judge_model} />
+          )}
+        </td>
+        <td className="num">
+          {j.outcome === 'judged' ? (
+            <span className={`badge ${scoreBadge(j.value)}`}>{fmtPct(j.value)}</span>
+          ) : (
+            '—'
+          )}
+        </td>
+        <td>
+          {j.outcome === 'judged' ? (
+            <span className="badge good">judged</span>
+          ) : (
+            <span className="badge bad">failed</span>
+          )}
+        </td>
+        <td className="num muted">{Object.keys(criteria).length || '—'}</td>
+      </tr>
+      {open && (
+        <tr className="detail-expanded">
+          <td colSpan={4}>
+            {j.error && <div className="field-error">{j.error}</div>}
+            {Object.keys(criteria).length > 0 && (
+              <CriteriaTable criteria={criteria} judge={j.judge_model} />
+            )}
+          </td>
+        </tr>
+      )}
+    </>
   );
 }
 
@@ -38,10 +139,12 @@ function HostedRunLink({ agentId, turnId }: { agentId: number; turnId: number })
   const { data: run } = useTurnRun(agentId, turnId, hosted);
   if (!hosted || !run) return null;
   return (
-    <details className="mt-sm">
+    <details className="mt-sm small detail-section">
       <summary>
-        Hosted run {run.id.slice(0, 8)} · revision {run.revision} ·{' '}
+        Hosted run <code>{run.id.slice(0, 8)}</code> · revision {run.revision} ·{' '}
         <code>{run.spec_hash.slice(0, 12)}</code>
+        {run.children.length > 0 &&
+          ` · ${run.children.length} hand-off${run.children.length > 1 ? 's' : ''}`}
       </summary>
       <RunDetail run={run} />
     </details>
@@ -102,25 +205,43 @@ function EvaluationBlock({ evaluation, open }: { evaluation: AgentEvaluation; op
   const judgements = evaluation.detail.judgements ?? [];
   const ok = judgements.filter((j) => j.outcome === 'judged').length;
   return (
-    <details open={open || evaluation.status === 'error'}>
+    <details open={open || evaluation.status === 'error'} className="small detail-section">
       <summary>
         Attempt {evaluation.attempt_no}:{' '}
-        {evaluation.status === 'done' ? fmtPct(evaluation.value) : 'all evaluators failed'}
+        {evaluation.status === 'done' ? (
+          <span className={`badge ${scoreBadge(evaluation.value)}`}>
+            {fmtPct(evaluation.value)}
+          </span>
+        ) : (
+          <span className="badge bad">all evaluators failed</span>
+        )}
         {judgements.length > 1 ? ` · ${ok} of ${judgements.length} evaluators judged` : ''}
         {evaluation.detail.self_judged ? ' · self-judged' : ''}
+        {evaluation.finished_at ? ` · ${fmtDate(evaluation.finished_at)}` : ''}
       </summary>
-      <ul className="list-tight" aria-label="By evaluator">
-        {judgements.map((j: AgentJudgement) => (
-          <li key={j.judge_model}>
-            <strong>{j.judge_model}</strong>{' '}
-            {j.outcome === 'judged' ? fmtPct(j.value) : <span className="badge bad">failed</span>}{' '}
-            {j.outcome === 'error' && <span className="muted">{j.error}</span>}
-            <CriteriaList criteria={j.criteria} />
-          </li>
-        ))}
-      </ul>
+      <table className="detail-table" aria-label="By evaluator">
+        <colgroup>
+          <col />
+          <col className="w-15" />
+          <col className="w-15" />
+          <col className="w-15" />
+        </colgroup>
+        <thead>
+          <tr>
+            <th>Evaluator</th>
+            <th className="num">Score</th>
+            <th>Outcome</th>
+            <th className="num">Criteria</th>
+          </tr>
+        </thead>
+        <tbody>
+          {judgements.map((j: AgentJudgement) => (
+            <JudgementRow key={j.judge_model} j={j} defaultOpen={!!open} />
+          ))}
+        </tbody>
+      </table>
       {evaluation.reference_result && (
-        <div className="small">
+        <div className="small mt-sm">
           Reference correctness: <OutcomeBadge outcome={evaluation.reference_result.outcome} />
         </div>
       )}
@@ -160,10 +281,16 @@ export default function AgentTurnDrilldown({
       </div>
       <div className="small">
         <strong>Output</strong>
+        {turn.traffic === 'test' && <span className="badge info ml-sm">test traffic</span>}
+        {turn.governance_revision != null && (
+          <span className="badge ml-sm">governance revision {turn.governance_revision}</span>
+        )}
         <pre className="output">
           {turn.output || (turn.status === 'error' ? '(no output)' : '(empty)')}
         </pre>
       </div>
+      {/* add-external-agent-policy-specs: audit-only `output` policy findings */}
+      <OutputFindings detail={turn.governance_detail} />
       {turn.error && <div className="field-error">Error: {turn.error}</div>}
       {turn.reference && (
         <div className="small">
@@ -171,7 +298,7 @@ export default function AgentTurnDrilldown({
         </div>
       )}
 
-      <SpanTree traceId={turn.trace_id} />
+      <TraceView key={turn.id} traceId={turn.trace_id} defaultOpen />
       {!turn.trace_id && turn.spans.length > 0 && (
         // A turn from before this capability existed: no trace_id, but its calls were still recorded
         // locally at the time (the retired `span` event type) - shown as a fallback, not lost.

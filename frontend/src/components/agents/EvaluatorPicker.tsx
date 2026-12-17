@@ -36,8 +36,41 @@ export default function EvaluatorPicker({
   if (error) return <ErrorBox error={error} title="Could not load models." />;
   if (!models || models.length === 0) return <Empty title="No models available to evaluate with" />;
 
+  // A configured evaluator no longer in the model list (a renamed or removed model, e.g. a bare name from before
+  // gateway-qualified `@group/model` names) is still used by the evaluation worker - so it must stay visible here,
+  // where it can be removed, instead of being kept silently by the form.
+  const known = new Set(models.map((m) => m.name));
+  const unlisted = selected.filter((n) => !known.has(n));
+
   return (
     <div className="stack" role="group" aria-label="Evaluators">
+      {unlisted.length > 0 && (
+        <fieldset className="m-0">
+          <legend>Configured, not in the model list</legend>
+          <div className="model-list">
+            {unlisted.map((name) => (
+              <div key={name} className="model-card selected">
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    aria-label={name}
+                    aria-describedby={`evaluator-reason-${name}`}
+                    checked
+                    onChange={() => toggle(name)}
+                  />
+                  <span>{name}</span>
+                </label>
+                <div className="row mt-sm">
+                  <span className="badge warn">not in the model list</span>
+                </div>
+                <div id={`evaluator-reason-${name}`} className="small muted mt-xs">
+                  Still used for evaluation. Untick and save to remove it.
+                </div>
+              </div>
+            ))}
+          </div>
+        </fieldset>
+      )}
       {groupModels(models).map((g) => (
         <fieldset key={g.key} className="m-0">
           <legend>{g.title}</legend>

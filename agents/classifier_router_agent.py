@@ -5,7 +5,7 @@ Per turn: (1) **route** - the router asks the platform for a route (`client.rout
 The platform classifies the request and makes the routing call on the router's behalf, under the control plane, with
 the same catalog, guards, intents and kind binding the hosted catalog routers use; the decision names the action, the
 hand-off kind and the request's data classification. (2) **act** - either finish the turn with the decision's fixed
-response (`short_circuit`), or hand the problem off (`handoff`) to `reasoning_agent.py` or `chatbot.py`, each spawned
+response (`short_circuit`), or hand the problem off (`handoff`) to `reasoning_agent.py` or `chatbot.py` (a `chatbot` or `qa` target), each spawned
 as its own subprocess under its own agent identity, with the router's data classification and the route id, so the
 child is classified at least as strictly. A request the catalog has no route for, or a decision that wants a kind this
 run has no credentials for, ends the turn in a visible error rather than a guess.
@@ -16,7 +16,7 @@ makes no model call of its own, so it needs no gateway key; its targets answer t
 Hand-off targets receive their credentials through the environment (`EVAL_AGENT_TOKEN`, `EVAL_GATEWAY_KEY`), never as
 command-line arguments; the router's own and its targets' credentials can come from the environment too
 (`EVAL_AGENT_TOKEN`, `EVAL_REASONING_AGENT_TOKEN`, `EVAL_REASONING_AGENT_GATEWAY_KEY`, `EVAL_CHATBOT_AGENT_TOKEN`,
-`EVAL_CHATBOT_AGENT_GATEWAY_KEY`). Either target is optional - a run that never needs a given kind need not supply
+`EVAL_CHATBOT_AGENT_GATEWAY_KEY`, `EVAL_QA_AGENT_TOKEN`, `EVAL_QA_AGENT_GATEWAY_KEY`). Every target is optional - a run that never needs a given kind need not supply
 its credentials. This router's own turn records each step as an `execute_tool` span (`route`, `short_circuit`,
 `handoff_to_<kind>_agent`, the last naming its target in `gen_ai.transfer.target.name`), never the sub-agent's own LLM
 spans (the sub-agent runs as its own process and records its own trace).
@@ -25,6 +25,7 @@ Usage:
     EVAL_AGENT_TOKEN=<router-token> \
     EVAL_REASONING_AGENT_TOKEN=<token> EVAL_REASONING_AGENT_GATEWAY_KEY=<key> \
     EVAL_CHATBOT_AGENT_TOKEN=<token> EVAL_CHATBOT_AGENT_GATEWAY_KEY=<key> \
+    EVAL_QA_AGENT_TOKEN=<token> EVAL_QA_AGENT_GATEWAY_KEY=<key> \
         python -m classifier_router_agent --platform-url http://localhost:8000 \
         --problem "Apple stock surged today after a strong earnings report."
 """
@@ -65,12 +66,24 @@ def _handoff_flags(data_classification: str | None, route_id) -> list[str]:
     return flags
 
 
-def _child_env(token: str, gateway_key: str | None) -> dict[str, str]:
+TEST_GRANT_ENV = "EVAL_TEST_GRANT"
+# add-external-test-run-ledger (D5): the grant the platform issued for each hand-off target kind of a Test console run
+HANDOFF_TEST_GRANT_ENV = {kind: f"EVAL_{kind.upper()}_AGENT_TEST_GRANT" for kind in ("reasoning", "chatbot", "qa")}
+
+
+def _child_env(token: str, gateway_key: str | None, target_kind: str = "reasoning") -> dict[str, str]:
     """A hand-off child's credentials, through its environment - never on its command line (add-shared-control-
-    plane, spec `reference-agents`)."""
+    plane, spec `reference-agents`). Under a Test console run the child gets the grant issued for its own kind and
+    never this router's (add-external-test-run-ledger); with none issued it gets no grant, as from a terminal."""
     env = {**os.environ, "EVAL_AGENT_TOKEN": token}
     if gateway_key:
         env["EVAL_GATEWAY_KEY"] = gateway_key
+    child_grant = os.environ.get(HANDOFF_TEST_GRANT_ENV.get(target_kind, ""))
+    env.pop(TEST_GRANT_ENV, None)
+    for var in HANDOFF_TEST_GRANT_ENV.values():
+        env.pop(var, None)
+    if child_grant:
+        env[TEST_GRANT_ENV] = child_grant
     return env
 
 
@@ -96,7 +109,7 @@ def spawn_reasoning_agent(
     if otel_endpoint:
         cmd += ["--otel-endpoint", otel_endpoint]
     result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout,
-                            env=_child_env(reasoning_agent_token, reasoning_agent_gateway_key))
+                            env=_child_env(reasoning_agent_token, reasoning_agent_gateway_key, "reasoning"))
     if result.returncode != 0:
         raise RuntimeError(f"reasoning_agent exited with {result.returncode}: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -113,6 +126,7 @@ def spawn_chatbot_agent(
     data_classification: str | None = None,
     route_id=None,
     timeout: float = 600.0,
+    target_kind: str = "chatbot",
 ) -> str:
     """Spawns `agents/chatbot.py` as its own subprocess, like `spawn_reasoning_agent()`: its own credentials
     through its environment, its own turn. The chatbot answers through the gateway on its own declared model
@@ -122,7 +136,7 @@ def spawn_chatbot_agent(
     if otel_endpoint:
         cmd += ["--otel-endpoint", otel_endpoint]
     result = subprocess.run(cmd, cwd=str(AGENTS_DIR), capture_output=True, text=True, timeout=timeout,
-                            env=_child_env(chatbot_agent_token, chatbot_agent_gateway_key))
+                            env=_child_env(chatbot_agent_token, chatbot_agent_gateway_key, target_kind))
     if result.returncode != 0:
         raise RuntimeError(f"chatbot exited with {result.returncode}: {result.stderr.strip()}")
     return result.stdout.strip()
@@ -138,6 +152,8 @@ class RouterState(TypedDict, total=False):
     reasoning_agent_gateway_key: str | None
     chatbot_agent_token: str | None  # add-chatbot-handoff
     chatbot_agent_gateway_key: str | None  # add-shared-control-plane: the chatbot answers through the gateway
+    qa_agent_token: str | None  # a `qa` target: the chatbot script, registered as kind qa (support / knowledge base)
+    qa_agent_gateway_key: str | None
     client: Any  # the router's AgentClient: the platform resolves its route
     handoff_otel_endpoint: str | None  # forwarded as-is to whichever hand-off subprocess is spawned
     classification: dict
@@ -149,8 +165,13 @@ def _catalog_route_node(state: RouterState) -> dict:
     """add-shared-control-plane (D8): the platform resolves the route from the shared task catalog."""
     t = state["turn"]
     decision = state["client"].route(state["problem"], turn=t)
+    from eval_agent_sdk.tracing import redactions_header
+
     t.tool_call(name="route", args={"text": state["problem"]}, result=json.dumps(decision), tool_type="extension",
-                description="The shared task catalog's route for this problem, decided by the platform")
+                description="The shared task catalog's route for this problem, decided by the platform",
+                control={"x-eval-decision-id": decision.get("route_id"),
+                         "x-eval-policy-redactions": redactions_header(decision.get("redactions")),
+                         "x-eval-governance-revision": decision.get("governance_revision")})
     if decision.get("action") == "handoff" and not decision.get("target_kind"):
         decision["action"] = "no_match"
     return {"decision": decision, "classification": {"catalog": decision.get("catalog"),
@@ -176,9 +197,8 @@ def _short_circuit_node(state: RouterState) -> dict:
 
 
 def _missing_handoff_credentials_error(target_kind: str) -> RuntimeError:
-    flag = "--reasoning-agent-token/--reasoning-agent-gateway-key" if target_kind == "reasoning" else (
-        "--chatbot-agent-token"
-    )
+    flag = {"reasoning": "--reasoning-agent-token/--reasoning-agent-gateway-key",
+            "qa": "--qa-agent-token/--qa-agent-gateway-key"}.get(target_kind, "--chatbot-agent-token")
     return RuntimeError(
         f"the routing decision wants a '{target_kind}' hand-off target, but {flag} "
         f"was not given to this run"
@@ -193,8 +213,8 @@ def _handoff_node(state: RouterState) -> dict:
         token, gateway_key = state.get("reasoning_agent_token"), state.get("reasoning_agent_gateway_key")
         if not token or not gateway_key:
             raise _missing_handoff_credentials_error(target_kind)
-    elif target_kind == "chatbot":
-        token = state.get("chatbot_agent_token")
+    elif target_kind in ("chatbot", "qa"):
+        token, gateway_key = state.get(f"{target_kind}_agent_token"), state.get(f"{target_kind}_agent_gateway_key")
         if not token:
             raise _missing_handoff_credentials_error(target_kind)
     else:
@@ -232,8 +252,9 @@ def _handoff_node(state: RouterState) -> dict:
                 platform_url=state["platform_url"],
                 chatbot_agent_token=token,
                 gateway_url=state["gateway_url"],
-                chatbot_agent_gateway_key=state.get("chatbot_agent_gateway_key"),
+                chatbot_agent_gateway_key=gateway_key,
                 otel_endpoint=state.get("handoff_otel_endpoint"),
+                target_kind=target_kind,
                 **handoff,
             )
     except Exception as exc:
@@ -276,6 +297,8 @@ def solve_one(
     reasoning_agent_gateway_key: str | None = None,
     chatbot_agent_token: str | None = None,
     chatbot_agent_gateway_key: str | None = None,
+    qa_agent_token: str | None = None,
+    qa_agent_gateway_key: str | None = None,
     handoff_otel_endpoint: str | None = None,
     reference: str | None = None,
     system_prompt: str | None = None,
@@ -293,6 +316,8 @@ def solve_one(
                 "reasoning_agent_gateway_key": reasoning_agent_gateway_key,
                 "chatbot_agent_token": chatbot_agent_token,
                 "chatbot_agent_gateway_key": chatbot_agent_gateway_key,
+                "qa_agent_token": qa_agent_token,
+                "qa_agent_gateway_key": qa_agent_gateway_key,
                 "handoff_otel_endpoint": handoff_otel_endpoint,
             }
         )
@@ -334,6 +359,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=env("EVAL_CHATBOT_AGENT_GATEWAY_KEY"),
         help="The chatbot hand-off target's own gateway virtual key: it answers through the gateway "
         "(add-shared-control-plane).",
+    )
+    p.add_argument(
+        "--qa-agent-token",
+        default=env("EVAL_QA_AGENT_TOKEN"),
+        help="The qa hand-off target's own ingest token: an agent of kind qa running the chatbot script, for support "
+        "and knowledge-base questions. Required only if a route can resolve to target_kind 'qa'.",
+    )
+    p.add_argument(
+        "--qa-agent-gateway-key",
+        default=env("EVAL_QA_AGENT_GATEWAY_KEY"),
+        help="The qa hand-off target's own gateway virtual key. See --qa-agent-token.",
     )
     # add-otel-tracing: unset (the default, or EVAL_OTEL_ENDPOINT also unset) is a graceful no-op.
     # Also forwarded to the spawned reasoning-agent subprocess on a handoff, so both agents' spans
@@ -383,6 +419,8 @@ def run_once(
     reasoning_agent_gateway_key: str | None = None,
     chatbot_agent_token: str | None = None,
     chatbot_agent_gateway_key: str | None = None,
+    qa_agent_token: str | None = None,
+    qa_agent_gateway_key: str | None = None,
     handoff_otel_endpoint: str | None = None,
     system_prompt: str | None = None,
 ) -> None:
@@ -399,6 +437,8 @@ def run_once(
             reasoning_agent_gateway_key=reasoning_agent_gateway_key,
             chatbot_agent_token=chatbot_agent_token,
             chatbot_agent_gateway_key=chatbot_agent_gateway_key,
+            qa_agent_token=qa_agent_token,
+            qa_agent_gateway_key=qa_agent_gateway_key,
             handoff_otel_endpoint=handoff_otel_endpoint,
             system_prompt=system_prompt,
         )
@@ -470,6 +510,8 @@ def main(argv: list[str] | None = None) -> None:
             reasoning_agent_gateway_key=args.reasoning_agent_gateway_key,
             chatbot_agent_token=args.chatbot_agent_token,
             chatbot_agent_gateway_key=args.chatbot_agent_gateway_key,
+            qa_agent_token=args.qa_agent_token,
+            qa_agent_gateway_key=args.qa_agent_gateway_key,
             handoff_otel_endpoint=args.otel_endpoint,
             system_prompt=system_prompt,
         )

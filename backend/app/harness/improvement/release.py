@@ -9,7 +9,7 @@ because thresholds only make sense with the model they were measured on. Nothing
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 
 import httpx
 from sqlalchemy import select
@@ -26,7 +26,7 @@ from app.harness.improvement.compare import DIMENSIONS
 from app.harness.improvement.labeller import _values as frozen_values
 from app.harness.improvement.review import _turn_text
 from app.harness.improvement.router import router_models
-from app.models import Agent, HarnessClassifierRelease, HarnessGoldTurn, HarnessLabelItem, utcnow
+from app.models import Agent, HarnessClassifierRelease, HarnessGoldTurn, HarnessLabelItem, iso_utc, utcnow
 
 THRESHOLDS = [round(0.5 + 0.05 * i, 2) for i in range(10)]  # 0.5 .. 0.95
 FRESH_GOLD_TOLERANCE, FROZEN_GOLD_TOLERANCE, MIN_ROWS = 0.01, 0.02, 30
@@ -38,6 +38,12 @@ class ReleaseRejected(ValueError):
     def __init__(self, code: str, message: str, status: int = 422):
         super().__init__(message)
         self.code, self.message, self.status = code, message, status
+
+
+def _utc(dt: datetime) -> datetime:
+    """A cut-off given with any offset (`+05:30` from IST), stored as UTC: SQLite keeps the wall-clock time and drops
+    the offset, and every comparison reads it back as UTC. A cut-off without an offset is taken as UTC."""
+    return dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _provider_name(ref: str | None) -> str | None:
@@ -109,7 +115,7 @@ async def register(session: Session, agent: Agent, cat: TaskCatalog, *, candidat
                        heads)
     row = HarnessClassifierRelease(
         agent_id=agent.id, provider=production, candidate_provider=candidate_provider, endpoint=provider.base_url,
-        version=version, training_cutoff=training_cutoff,
+        version=version, training_cutoff=_utc(training_cutoff),
         frozen_gold={"candidate": frozen_gold, "baseline": baseline_frozen_gold} if frozen_gold else None,
         evaluation={}, gates={}, recommended={}, status="registered", created_by=actor)
     session.add(row)
@@ -181,10 +187,37 @@ def _accuracy_at(table: list[dict], threshold: float) -> float | None:
     return best["accuracy"] if best else None
 
 
+BASES = ("fresh_gold", "frozen_gold", "both")
+
+
+def attach_frozen_gold(release: HarnessClassifierRelease, frozen_gold: dict,
+                       baseline_frozen_gold: dict | None) -> None:
+    """Attach llms `route_eval` reports on the frozen gold set to a registered release: the candidate's, and the current
+    classifier's unless a promoted release already holds one. Each must carry the classifier backend's macro-F1."""
+    for name, report in (("candidate", frozen_gold), ("current classifier", baseline_frozen_gold)):
+        if report is None:
+            continue
+        values = frozen_values(_classifier_backend(report))
+        if not any(values[f] is not None for f in FROZEN_FIELD.values()):
+            raise ReleaseRejected("invalid_report", f"the {name} report has no `classifier` backend with intent or "
+                                                    "label macro-F1 - run route_eval with `--backend classifier`")
+    if release.status in ("promoted", "superseded", "rolled_back"):
+        raise ReleaseRejected("already_promoted", f"release {release.id} is {release.status}", 409)
+    kept = (release.frozen_gold or {}).get("baseline")
+    release.frozen_gold = {"candidate": frozen_gold, "baseline": baseline_frozen_gold or kept}
+
+
 async def evaluate(session: Session, release: HarnessClassifierRelease, cat: TaskCatalog, *, current_endpoint: str,
-                   transport=None) -> HarnessClassifierRelease:
+                   transport=None, basis: str = "both") -> HarnessClassifierRelease:
+    """`basis` picks the gates that decide the release: `fresh_gold` (the router's reviewed gold turns),
+    `frozen_gold` (the attached llms reports) or `both`. The rows are classified either way, for the recommended
+    thresholds."""
+    if basis not in BASES:
+        raise ReleaseRejected("invalid_basis", f"basis must be one of {', '.join(BASES)}")
+    if basis == "frozen_gold" and not (release.frozen_gold or {}).get("candidate"):
+        raise ReleaseRejected("no_frozen_gold", "attach the candidate's frozen-gold report before evaluating on it")
     sets = evaluation_rows(session, release)
-    evaluation: dict = {"sets": {}, "current_endpoint": current_endpoint}
+    evaluation: dict = {"sets": {}, "current_endpoint": current_endpoint, "basis": basis}
     combined_rows: list[dict] = []
     views: dict[str, list] = {"candidate": [], "current": []}
     for name, rows in sets.items():
@@ -216,14 +249,15 @@ async def evaluate(session: Session, release: HarnessClassifierRelease, cat: Tas
             recommended[head] = pick
     evaluation["notes"] = notes
     release.evaluation, release.recommended = evaluation, recommended
-    release.gates, release.status = _gates(session, release, evaluation)
+    release.gates, release.status = _gates(session, release, evaluation, basis)
     return release
 
 
-def _gates(session: Session, release: HarnessClassifierRelease, evaluation: dict) -> tuple[dict, str]:
+def _gates(session: Session, release: HarnessClassifierRelease, evaluation: dict,
+           basis: str = "both") -> tuple[dict, str]:
     gates: dict[str, dict] = {}
     fresh = evaluation["sets"].get("fresh_gold", {})
-    for dim in DIMENSIONS:
+    for dim in (DIMENSIONS if basis in ("fresh_gold", "both") else ()):
         m = fresh.get(dim)
         if not m or m["candidate"]["rows"] < MIN_ROWS:
             gates[f"fresh_gold:{dim}"] = {"result": "insufficient", "rows": (m or {}).get("candidate", {}).get("rows", 0)}
@@ -234,7 +268,7 @@ def _gates(session: Session, release: HarnessClassifierRelease, evaluation: dict
                                       "tolerance": FRESH_GOLD_TOLERANCE}
     frozen = release.frozen_gold or {}
     baseline = frozen.get("baseline") or _promoted_frozen(session, release.provider)
-    for dim, field in FROZEN_FIELD.items():
+    for dim, field in (FROZEN_FIELD.items() if basis in ("frozen_gold", "both") else ()):
         if not frozen.get("candidate"):
             continue
         if not baseline:
@@ -266,7 +300,7 @@ def _promoted_frozen(session: Session, provider: str) -> dict | None:
 # ------------------------------------------------------------------ promotion and rollback
 def affected_routers(session: Session, provider: str) -> list[str]:
     out = []
-    for agent in session.scalars(select(Agent).where(Agent.runtime == "hosted")):
+    for agent in session.scalars(select(Agent)):  # hosted and external routers alike
         models = router_models(session, agent)
         if models is not None and _provider_name(models.classifier) == provider:
             out.append(agent.name)
@@ -352,7 +386,9 @@ def rollback(session: Session, provider_name: str, cat: TaskCatalog, catalog_nam
 def out(row: HarnessClassifierRelease) -> dict:
     return {"id": row.id, "agent_id": row.agent_id, "provider": row.provider,
             "candidate_provider": row.candidate_provider, "endpoint": row.endpoint, "version": row.version,
-            "training_cutoff": row.training_cutoff.isoformat(), "status": row.status, "gates": row.gates,
+            "training_cutoff": iso_utc(row.training_cutoff), "status": row.status, "gates": row.gates,
             "evaluation": row.evaluation, "recommended": row.recommended, "catalog_version": row.catalog_version,
-            "has_frozen_gold": bool(row.frozen_gold), "created_by": row.created_by,
-            "promoted_by": row.promoted_by, "promoted_at": row.promoted_at.isoformat() if row.promoted_at else None}
+            "has_frozen_gold": bool((row.frozen_gold or {}).get("candidate")),
+            "has_frozen_baseline": bool((row.frozen_gold or {}).get("baseline")),
+            "basis": (row.evaluation or {}).get("basis"), "created_by": row.created_by,
+            "promoted_by": row.promoted_by, "promoted_at": iso_utc(row.promoted_at)}

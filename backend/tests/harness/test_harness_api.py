@@ -538,3 +538,23 @@ def test_the_audit_log_has_no_write_routes(client):
     paths = client.app.openapi()["paths"]
     audit_methods = {m.upper() for p, ops in paths.items() if p.startswith("/api/harness/audit") for m in ops}
     assert audit_methods == {"GET"}
+
+
+# ------------------------------------------------------------------ Test console: system prompt and skills
+def test_the_test_console_can_try_another_system_prompt_and_skills_as_test_traffic(client, chat, session_factory):
+    aid = _register(client, specs.chatbot())["id"]
+    assert client.post("/api/skills", json={"name": "terse", "instructions": "Answer in one line."}).status_code == 201
+    r = client.post(f"/api/harness/agents/{aid}/invoke",
+                    json={"input": "hi", "system_prompt": "You are a pirate.", "skills": ["terse"]})
+    assert r.status_code == 200, r.text
+    res = r.json()
+    # the active revision, but as test traffic: in the run ledger only, never a live (evaluated) turn
+    assert res["traffic"] == "test" and res["revision"] == 1 and res["turn_id"] is None
+    system = chat.requests[-1]["messages"][0]
+    assert system["role"] == "system" and system["content"] == "Answer in one line.\n\nYou are a pirate."
+    with session_factory() as s:
+        assert s.scalar(select(AgentTurn).where(AgentTurn.agent_id == aid)) is None
+        run = s.get(HarnessRun, res["run_id"])
+        assert run.traffic == "test"
+    r = client.post(f"/api/harness/agents/{aid}/invoke", json={"input": "hi", "skills": ["nope"]})
+    assert (r.status_code, r.json()["detail"]["code"]) == (422, "unknown_skill")

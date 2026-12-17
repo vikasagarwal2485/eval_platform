@@ -39,21 +39,28 @@ def test_new_registrations_default_to_enforced_internal(settings, file_session_f
 
 
 def test_setting_an_agent_below_the_org_minimum_is_refused(settings, file_session_factory):
+    from tests.control.helpers import promote_governance
+
     with new_client(settings, file_session_factory, FakeOllama()) as c:
         agent = c.post("/api/agents", json={"name": "a", "kind": "chatbot",
                                             "declared_models": {"default": "qwen3:8b"}}).json()
+        # add-external-agent-policy-specs: governance is no longer changed through settings
         r = c.patch(f"/api/agents/{agent['id']}", json={"enforcement_mode": "monitor"})
-        assert r.status_code == 422 and r.json()["detail"]["code"] == "below_org_minimum"
-        assert "enforce" in r.json()["detail"]["message"]
-        # with the floor lowered, the change is allowed and audited with before and after
+        assert r.status_code == 409 and r.json()["detail"]["code"] == "governance_in_spec"
+        r = promote_governance(c, agent["id"], enforcement_mode="monitor")
+        assert r.status_code == 422 and r.json()["detail"]["code"] == "invalid_spec"
+        assert r.json()["detail"]["errors"][0]["rule"] == "below_org_minimum"
+        assert "enforce" in r.json()["detail"]["errors"][0]["message"]
+        # with the floor lowered, the revision is accepted and its promotion audited
         policy = c.get("/api/harness/org-policy").json()["policy"]
         policy["min_external_enforcement"] = "monitor"
         assert c.put("/api/harness/org-policy", json={"policy": json.dumps(policy)}).status_code == 200
-        r = c.patch(f"/api/agents/{agent['id']}", json={"enforcement_mode": "monitor"}, headers={"X-Actor": "ops"})
-        assert r.status_code == 200 and r.json()["governance"]["enforcement_mode"] == "monitor"
-        update = [e for e in _audit(c) if not e["details"]["created"]][0]
-        assert update["details"]["before"] == {"enforcement_mode": "enforce"}
-        assert update["details"]["after"] == {"enforcement_mode": "monitor"}
+        r = promote_governance(c, agent["id"], enforcement_mode="monitor")
+        assert r.status_code == 200, r.text
+        assert c.get(f"/api/agents/{agent['id']}").json()["governance"]["enforcement_mode"] == "monitor"
+        events = c.get("/api/harness/audit", params={"target_type": "agent"}).json()
+        actions = [e["action"] for e in (events if isinstance(events, list) else events.get("events", []))]
+        assert "revision.promote" in actions
 
 
 def test_invalid_governance_is_refused_before_anything_is_written(settings, file_session_factory):
@@ -98,7 +105,7 @@ def test_raising_the_floor_shows_its_impact_first_and_enforces_agents_left_below
         assert r.json()["detail"]["impact"] == [{"agent_id": a["id"], "agent": "watched", "would_deny": 1}]
         r = c.put("/api/harness/org-policy", json={"policy": json.dumps(policy), "accept_impact": True})
         assert r.status_code == 200
-        # the agent stays `monitor` in its settings, but the control plane now enforces it
+        # the agent stays `monitor` in its governance, but the control plane now enforces it
         from app.control.governance import effective_mode
         from app.harness.org_policy import current_baseline
         from app.models import Agent

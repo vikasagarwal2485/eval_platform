@@ -262,6 +262,62 @@ describe('classifier releases', () => {
   });
 });
 
+describe('evaluating a release on fresh or frozen gold', () => {
+  it('evaluates on the chosen basis, frozen gold only once a report is attached', async () => {
+    const { calls } = mockApi(
+      routes({
+        'GET /harness/agents/8/releases': [
+          release({ status: 'registered', has_frozen_gold: false }),
+        ],
+        'POST /harness/agents/8/releases/3/evaluate': release({ status: 'insufficient' }),
+      }),
+    );
+    renderApp(<ImprovementPanel agentId={8} />);
+    const basis = await screen.findByLabelText('Evaluate on');
+    expect(basis).toHaveValue('fresh_gold');
+    expect(within(basis).getByRole('option', { name: /Frozen gold/ })).toBeDisabled();
+    await userEvent.selectOptions(basis, 'both');
+    await userEvent.click(screen.getByRole('button', { name: 'Evaluate' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.path.endsWith('/evaluate'))?.body).toEqual({ basis: 'both' }),
+    );
+  });
+
+  it('attaches the candidate and current classifier reports from JSON files', async () => {
+    const { calls } = mockApi(
+      routes({
+        'GET /harness/agents/8/releases': [
+          release({ status: 'registered', has_frozen_gold: false }),
+        ],
+        'PUT /harness/agents/8/releases/3/frozen-gold': release({ has_frozen_gold: true }),
+      }),
+    );
+    renderApp(<ImprovementPanel agentId={8} />);
+    const cand = new File([JSON.stringify({ backends: { classifier: { x: 1 } } })], 'cand.json', {
+      type: 'application/json',
+    });
+    const base = new File([JSON.stringify({ backends: { classifier: { x: 2 } } })], 'base.json', {
+      type: 'application/json',
+    });
+    await userEvent.upload(await screen.findByLabelText('Candidate report'), cand);
+    await userEvent.upload(screen.getByLabelText('Current classifier report'), base);
+    await userEvent.click(screen.getByRole('button', { name: 'Attach reports' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({
+        frozen_gold: { backends: { classifier: { x: 1 } } },
+        baseline_frozen_gold: { backends: { classifier: { x: 2 } } },
+      }),
+    );
+  });
+
+  it('names the time zone the training cut-off is entered in', async () => {
+    mockApi(routes({}));
+    renderApp(<ImprovementPanel agentId={8} />);
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    expect(await screen.findByLabelText(`Training cut-off (${tz})`)).toBeInTheDocument();
+  });
+});
+
 describe('section order', () => {
   it('shows classifier health before the review queue, then releases (as harness/README.md describes them)', async () => {
     mockApi(routes({}));

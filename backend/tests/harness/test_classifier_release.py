@@ -140,6 +140,15 @@ def test_too_little_data_is_insufficient_not_a_pass(client, session, router):
     assert _evaluate(client, router, _register(client, router).json()["id"])["status"] == "insufficient"
 
 
+def test_the_cut_off_is_stored_in_utc_and_returned_with_its_offset(client, router):
+    """21:40 in India is 16:10 UTC: the cut-off keeps that instant, and the API says it is UTC, so a browser shows it in
+    its own zone (a time without an offset would be read as local, and shown 5.5 hours early)."""
+    body = _register(client, router, training_cutoff="2026-12-15T21:40:00+05:30").json()
+    assert body["training_cutoff"] == "2026-12-15T16:10:00+00:00"
+    listed = client.get(f"/api/harness/agents/{router.id}/releases").json()[0]
+    assert listed["training_cutoff"] == "2026-12-15T16:10:00+00:00"
+
+
 def test_rows_from_before_the_training_cut_off_are_excluded(session, router):
     from app.harness.improvement import release as release_mod
     from app.models import HarnessClassifierRelease, HarnessLabelItem
@@ -172,6 +181,44 @@ def test_the_frozen_gold_gate_compares_with_the_current_classifiers_report(clien
     assert release["gates"]["frozen_gold:domain"] == {"result": "missed", "candidate": 0.74, "current": 0.77,
                                                       "tolerance": 0.02}
     assert release["status"] == "failed"
+
+
+def _report(intent, label):
+    return {"backends": {"classifier": {"fields": {"intent": {"macro_f1": intent}, "label": {"macro_f1": label}},
+                                        "difficulty": {"exact": 0.7, "within_one": 0.97}}}}
+
+
+def test_reports_attached_after_registration_let_the_release_be_judged_on_frozen_gold_alone(client, router):
+    """No fresh gold yet: a frozen-gold evaluation still decides the release, and fresh gold is not part of it."""
+    rid = _register(client, router).json()["id"]
+    r = client.post(f"/api/harness/agents/{router.id}/releases/{rid}/evaluate", json={"basis": "frozen_gold"},
+                    headers=ACTOR)
+    assert r.status_code == 422 and r.json()["detail"]["code"] == "no_frozen_gold"
+
+    bad = client.put(f"/api/harness/agents/{router.id}/releases/{rid}/frozen-gold",
+                     json={"frozen_gold": {"backends": {"llm": {}}}}, headers=ACTOR)
+    assert bad.status_code == 422 and bad.json()["detail"]["code"] == "invalid_report"
+    r = client.put(f"/api/harness/agents/{router.id}/releases/{rid}/frozen-gold",
+                   json={"frozen_gold": _report(0.86, 0.80), "baseline_frozen_gold": _report(0.85, 0.79)},
+                   headers=ACTOR)
+    assert r.status_code == 200 and r.json()["has_frozen_gold"] and r.json()["has_frozen_baseline"]
+
+    r = client.post(f"/api/harness/agents/{router.id}/releases/{rid}/evaluate", json={"basis": "frozen_gold"},
+                    headers=ACTOR)
+    release = r.json()
+    assert set(release["gates"]) == {"frozen_gold:intent", "frozen_gold:domain"}
+    assert release["status"] == "passed" and release["basis"] == "frozen_gold"
+
+
+def test_a_fresh_gold_evaluation_ignores_an_attached_report(client, session, router):
+    _gold(session, router, 30)
+    rid = _register(client, router, frozen_gold=_report(0.5, 0.5), baseline_frozen_gold=_report(0.9, 0.9)).json()["id"]
+    r = client.post(f"/api/harness/agents/{router.id}/releases/{rid}/evaluate", json={"basis": "fresh_gold"},
+                    headers=ACTOR)
+    release = r.json()
+    assert all(g.startswith("fresh_gold:") for g in release["gates"]) and release["status"] == "passed"
+    # both (the default) still lets the frozen-gold regression fail it
+    assert _evaluate(client, router, rid)["status"] == "failed"
 
 
 # ------------------------------------------------------------------ 5.4 promotion and rollback

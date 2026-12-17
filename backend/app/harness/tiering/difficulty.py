@@ -36,6 +36,6 @@ async def estimate_difficulty(ctx, slot: str) -> float | None:
     ctx.recorder.llm_call(
         model=result.model, output=result.content, prompt_tokens=result.prompt_tokens,
         completion_tokens=result.completion_tokens, started_at=result.started_at, ended_at=result.ended_at,
-        kind="estimate_difficulty",
+        kind="estimate_difficulty", input_messages=result.sent_messages,
     )
     return parse_difficulty(result.content)

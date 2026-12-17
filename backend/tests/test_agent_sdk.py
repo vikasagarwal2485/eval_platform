@@ -196,3 +196,40 @@ def test_whoami_raises_on_a_connection_failure(monkeypatch):
     monkeypatch.setattr(eval_agent_sdk.httpx, "get", fake_get)
     with pytest.raises(httpx.HTTPError):
         whoami("http://platform.local", "tok")
+
+
+def test_close_waits_for_the_final_batch_a_busy_platform_is_still_accepting():
+    """The background thread takes the turn's last batch off the queue before it is delivered: closing on an empty
+    queue lost the `turn.end` whenever the platform took longer than the old 5 s to answer, and the turn stayed open
+    until it was abandoned."""
+    import json
+
+    received = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        events = json.loads(request.content)
+        if any(e["type"] == "turn.end" for e in events):
+            time.sleep(1.0)  # longer than the close timeout below used to allow once the queue was empty
+        received.extend(e["type"] for e in events)
+        return httpx.Response(202, json={"accepted": len(events), "duplicates": 0, "rejected": []})
+
+    client = _client(handler)
+    with client.turn("s1", input="hello") as t:
+        time.sleep(0.2)  # turn.start goes out on its own
+        t.finish("hi")
+    client.close(timeout_s=3.0)
+    assert received == ["turn.start", "turn.end"]
+
+
+def test_close_gives_up_after_its_timeout_and_says_so(capsys):
+    def handler(request: httpx.Request) -> httpx.Response:
+        time.sleep(2.0)
+        return httpx.Response(202, json={})
+
+    client = _client(handler)
+    with client.turn("s1", input="hello") as t:
+        t.finish("hi")
+    started = time.monotonic()
+    client.close(timeout_s=0.3)
+    assert time.monotonic() - started < 2.5
+    assert "not delivered to the platform" in capsys.readouterr().err

@@ -241,6 +241,36 @@ def test_build_argv_router_wires_both_a_reasoning_and_a_chatbot_handoff_target(s
     assert not [a for a in argv if "tok" in a or a.startswith("sk-")]
 
 
+def test_build_argv_router_wires_a_qa_handoff_target(session, monkeypatch, tmp_path):
+    """A qa agent (the chatbot script, kind qa) is a hand-off target of its own kind, alongside a chatbot."""
+    _fake_flavor_root(monkeypatch, tmp_path, "router")
+    chatbot = _agent(session, name="bot", kind="chatbot", declared_models={"default": "qwen3:8b"})
+    chatbot.playground_ingest_token_enc = encrypt("chatbot-tok", secret_key=SECRET_KEY)
+    qa = _with_gateway_key(_agent(session, name="support", kind="qa", declared_models={"default": "qwen3:8b"}),
+                           key="sk-qa")
+    qa.playground_ingest_token_enc = encrypt("qa-tok", secret_key=SECRET_KEY)
+    router = _with_gateway_key(_agent(session, name="router", kind="router",
+                                      declared_models={"routing": "qwen3:8b", "classification": "qwen3:8b"},
+                                      handoff_agent_names=["bot", "support"]))
+    argv, env = playground_spawn.build_command(session, router, agent_catalog.get_flavor("router"), _settings(),
+                                               system_prompt=None, skills=[], task="where is my order?")
+    assert env["EVAL_QA_AGENT_TOKEN"] == "qa-tok" and env["EVAL_QA_AGENT_GATEWAY_KEY"] == "sk-qa"
+    assert env["EVAL_CHATBOT_AGENT_TOKEN"] == "chatbot-tok"
+    assert not [a for a in argv if "tok" in a or a.startswith("sk-")]
+
+
+def test_build_argv_qa_runs_the_chatbot_script_and_needs_a_default_model(session, monkeypatch, tmp_path):
+    _fake_flavor_root(monkeypatch, tmp_path, "qa")
+    agent = _with_gateway_key(_agent(session, name="support", kind="qa", declared_models={"default": "qwen3:8b"}))
+    argv = playground_spawn.build_argv(session, agent, agent_catalog.get_flavor("qa"), _settings(),
+                                       system_prompt=None, skills=[], task="x")
+    assert argv[1:3] == ["-m", "chatbot"]
+    agent.declared_models = {"other": "qwen3:8b"}
+    with pytest.raises(playground_spawn.SpawnError, match="'default' declared model"):
+        playground_spawn.build_argv(session, agent, agent_catalog.get_flavor("qa"), _settings(),
+                                    system_prompt=None, skills=[], task="x")
+
+
 def test_build_argv_router_skips_a_handoff_target_of_a_kind_the_flavor_cannot_use(session, monkeypatch, tmp_path):
     """A hand-off target the registry accepted but this flavor's script has nothing to do with (e.g.
     another `router`) is skipped rather than erroring, as long as at least one usable target remains."""
@@ -316,6 +346,20 @@ def test_build_argv_router_requires_the_handoff_target_to_be_playground_eligible
         )
 
 
+def test_build_argv_router_refuses_a_hosted_handoff_target(session, monkeypatch, tmp_path):
+    _fake_flavor_root(monkeypatch, tmp_path, "router")
+    session.add(Agent(
+        name="hosted-reasoner", kind="reasoning", declared_models={"reasoning": "x"}, status="active",
+        token_hash="h2", token_prefix="p", eval_config={}, provider_acks={}, runtime="hosted",
+    ))
+    session.flush()
+    router = _with_gateway_key(_agent(session, name="router", kind="router", declared_models={"routing": "x"},
+                                      handoff_agent_names=["hosted-reasoner"]))
+    with pytest.raises(playground_spawn.SpawnError, match="hosted agent"):
+        playground_spawn.build_argv(session, router, agent_catalog.get_flavor("router"), _settings(),
+                                    system_prompt=None, skills=[], task="x")
+
+
 # ------------------------------------------------------------------ build_argv: common bits
 def test_build_argv_includes_system_prompt_and_skills_in_order(session, monkeypatch, tmp_path):
     _fake_flavor_root(monkeypatch, tmp_path, "chatbot")
@@ -356,6 +400,31 @@ def test_build_argv_raises_without_a_configured_secret_key(session, monkeypatch,
         playground_spawn.build_argv(
             session, agent, flavor, _settings(playground_secret_key=None), system_prompt=None, skills=[], task="x",
         )
+
+
+def test_build_argv_raises_a_spawn_error_when_credentials_were_stored_under_another_key(session, monkeypatch, tmp_path):
+    """A changed EVAL_SECRET_KEY must surface as a clear 4xx naming the fix, never an unhandled 500."""
+    _fake_flavor_root(monkeypatch, tmp_path, "chatbot")
+    agent = _agent(session)
+    flavor = agent_catalog.get_flavor("chatbot")
+    with pytest.raises(playground_spawn.SpawnError, match="could not be decrypted.*rotate"):
+        playground_spawn.build_argv(
+            session, agent, flavor, _settings(playground_secret_key="another-key"), system_prompt=None, skills=[],
+            task="x",
+        )
+
+
+async def test_spawn_agent_reports_a_process_that_cannot_start_as_a_spawn_error(session, monkeypatch, tmp_path):
+    _fake_flavor_root(monkeypatch, tmp_path, "chatbot")
+
+    async def fail(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(playground_spawn.asyncio, "create_subprocess_exec", fail)
+    agent = _agent(session)
+    with pytest.raises(playground_spawn.SpawnError, match="could not start"):
+        await playground_spawn.spawn_agent(session, agent, _settings(), system_prompt=None, skills=[], task="hi")
+    assert agent.id not in playground_spawn._in_flight
 
 
 def test_resolve_interpreter_raises_a_clear_error_when_the_venv_is_missing(tmp_path):
@@ -437,3 +506,43 @@ async def test_spawn_agent_rejects_a_concurrent_spawn_for_the_same_agent(session
             )
     finally:
         playground_spawn._in_flight.discard(agent.id)
+
+
+@pytest.mark.parametrize("kind, expected", [("router", playground_spawn.ROUTER_SPAWN_TIMEOUT_S),
+                                            ("chatbot", playground_spawn.DEFAULT_SPAWN_TIMEOUT_S)])
+async def test_a_router_is_given_time_for_its_route_and_its_hand_off(session, monkeypatch, kind, expected):
+    """Killed at the default 300 s, a router waiting on a slow hand-off never reported its own turn."""
+    seen = {}
+
+    async def fake_wait_for(aw, timeout):
+        seen["timeout"] = timeout
+        return await aw
+
+    monkeypatch.setattr(playground_spawn, "build_command", lambda *a, **k: (["x"], {}))
+    monkeypatch.setattr(playground_spawn.asyncio, "wait_for", fake_wait_for)
+    _patch_subprocess(monkeypatch, _FakeProcess(0))
+    agent = _agent(session, name=f"{kind}-1", kind=kind)
+    assert (await playground_spawn.spawn_agent(session, agent, _settings(), system_prompt=None, skills=[],
+                                               task="hi")).status == "ok"
+    assert seen["timeout"] == expected
+    # the router's own hand-off (600 s) after its route (180 s) fits in its budget
+    assert playground_spawn.ROUTER_SPAWN_TIMEOUT_S > 600 + 180
+
+
+async def test_a_timed_out_script_is_killed_with_the_subprocesses_it_started():
+    import os
+
+    proc = await asyncio.create_subprocess_exec(
+        "sh", "-c", "sleep 30 & echo $!; wait", stdout=asyncio.subprocess.PIPE, start_new_session=True)
+    child = int((await proc.stdout.readline()).decode().strip())
+    playground_spawn._kill_group(proc)
+    await proc.wait()
+    for _ in range(50):
+        try:
+            os.kill(child, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.05)
+    else:
+        os.kill(child, 9)
+        raise AssertionError("the script's own subprocess outlived it")

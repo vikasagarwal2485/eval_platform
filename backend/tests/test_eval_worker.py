@@ -393,3 +393,37 @@ def test_each_judge_call_is_in_the_ledger_and_leaves_governance_alone(session_fa
         agent = session.get(Agent, agent_id)
         turn = session.query(AgentTurn).filter_by(external_id=turn_ext).one()
         assert (turn.governance, agent_status(session, agent)) == before
+
+
+def test_an_external_routers_turn_counts_the_routing_and_hand_off_models(session):
+    """An external router reports no model of its own: the platform routes it and the hand-off target answers in its
+    own turn. Its turn is evaluated against what the control plane recorded for it - the routing models plus the
+    hand-off target's declared models - instead of being skipped as `agent_model_unknown`."""
+    from app.core.eligibility import plan_turn_evaluators
+    from app.models import ControlDecision
+
+    repo.create_agent(session, name="helper", kind="reasoning", declared_models={"reasoning": "helper:1"},
+                      eval_config=EvalConfigIn(), rubric=None)
+    router, _ = repo.create_agent(session, name="router", kind="router", declared_models={"routing": "route:1"},
+                                  eval_config=EvalConfigIn(), rubric=None, handoff_agent_names=["helper"])
+    turn = _closed_turn(session, router, ext="r1")
+    turn.models = []
+    session.add_all([
+        ControlDecision(agent_id=router.id, runtime="external", kind="model", turn_external_id="r1", model="route:1",
+                        decision="allow", mode="enforce", reason="", reasons={}, policies=[]),
+        ControlDecision(agent_id=router.id, runtime="external", kind="route", turn_external_id="r1",
+                        decision="allow", mode="enforce", reason="handoff -> reasoning", reasons={},
+                        policies=[{"decision": {"action": "handoff", "target_agent": "helper"}}]),
+        ControlDecision(agent_id=router.id, runtime="evaluation", kind="model", turn_external_id="r1",
+                        model="judge:1", decision="allow", mode="enforce", reason="", reasons={}, policies=[]),
+    ])
+    session.flush()
+
+    models = EvaluationWorker._turn_models(session, turn)
+    assert models == ["route:1", "helper:1"]  # the evaluator's own call is not a model that produced the turn
+    plan = plan_turn_evaluators(["judge:1", "helper:1"], models)
+    assert plan.eligible == ["judge:1"] and plan.skip_reason is None
+
+    turn.external_id = "nothing-recorded"
+    assert plan_turn_evaluators(["judge:1"], EvaluationWorker._turn_models(session, turn)).skip_reason == \
+        "agent_model_unknown"

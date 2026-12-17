@@ -80,7 +80,9 @@ def test_governed_and_monitored_statuses(settings, file_session_factory):
         policy = c.get("/api/harness/org-policy").json()["policy"]
         policy["min_external_enforcement"] = "monitor"
         c.put("/api/harness/org-policy", json={"policy": json.dumps(policy)})
-        assert c.patch(f"/api/agents/{a['id']}", json={"enforcement_mode": "monitor"}).status_code == 200
+        from tests.control.helpers import promote_governance
+
+        assert promote_governance(c, a["id"], enforcement_mode="monitor").status_code == 200
         assert c.get(f"/api/agents/{a['id']}").json()["governance_status"]["status"] == "monitored"
 
 

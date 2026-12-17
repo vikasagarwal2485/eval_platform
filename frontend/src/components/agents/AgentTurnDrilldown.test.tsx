@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render as rtlRender, screen } from '@testing-library/react';
+import { render as rtlRender, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import type { AgentSpan, AgentTurnDetail } from '../../api/types';
@@ -188,7 +188,10 @@ describe('add-classifier-improvement-loop: a routed turn is judged twice', () =>
     expect(screen.getByText(/used by reasoning-agent-hosted's solve step/)).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Answer' })).toBeInTheDocument();
     const check = screen.getByRole('region', { name: 'Routing decision' });
-    expect(check).toHaveTextContent('Checked by @ollama-main/gemma4:e4b against the classifier');
+    expect(within(check).getByText('Checked by').nextSibling).toHaveTextContent(
+      '@ollama-main/gemma4:e4b',
+    );
+    expect(within(check).getByText('Outcome').nextSibling).toHaveTextContent('1 of 2 disagreed');
     expect(
       screen.getByRole('row', { name: /Intent reasoning \(1.00\) reasoning \(1.00\) Agreed/ }),
     ).toBeInTheDocument();

@@ -1,5 +1,6 @@
 import type { RoutingCheck as RoutingCheckData, RoutingCheckDimension } from '../../api/types';
-import { fmtDate } from '../../lib/format';
+import { fmtDate, fmtMs } from '../../lib/format';
+import { Fields, Trunc } from '../DetailParts';
 
 const DIMENSION_LABEL: Record<RoutingCheckDimension['dimension'], string> = {
   intent: 'Intent',
@@ -41,6 +42,10 @@ function result(d: RoutingCheckDimension): string {
  * evaluation, because the two are judged separately: an evaluator that wrote part of the answer cannot score it,
  * but can still check a routing decision it took no part in. */
 export default function RoutingCheck({ check }: { check: RoutingCheckData }) {
+  const disagreed =
+    check.state === 'checked'
+      ? check.dimensions.filter((d) => d.outcome === 'disagreed').length
+      : 0;
   return (
     <section aria-label="Routing decision" className="mt-sm">
       <h3 className="mb-xs">Routing decision</h3>
@@ -73,44 +78,71 @@ export default function RoutingCheck({ check }: { check: RoutingCheckData }) {
       )}
       {check.state === 'checked' && (
         <>
-          <div className="muted small mb-xs">
-            Checked by <code>{check.labeller}</code> against the classifier
-            {check.checked_at ? ` · ${fmtDate(check.checked_at)}` : ''}
-          </div>
-          <div className="table-wrap">
-            <table className="small" aria-label="Routing decision check">
-              <thead>
-                <tr>
-                  <th scope="col">Dimension</th>
-                  <th scope="col">Classifier</th>
-                  <th scope="col">Labeller</th>
-                  <th scope="col">Result</th>
-                </tr>
-              </thead>
-              <tbody>
-                {check.dimensions.map((d) => (
+          <Fields
+            items={[
+              ['Checked by', check.labeller],
+              ['Against', 'the classifier'],
+              ['Checked at', check.checked_at ? fmtDate(check.checked_at) : null],
+              ['Latency', check.latency_ms != null ? fmtMs(check.latency_ms) : null],
+              [
+                'Outcome',
+                <span
+                  key="o"
+                  className={`badge ${disagreed ? 'warn' : 'good'}`}
+                  title={`${disagreed} of ${check.dimensions.length} dimensions disagreed`}
+                >
+                  {disagreed
+                    ? `${disagreed} of ${check.dimensions.length} disagreed`
+                    : `all ${check.dimensions.length} agreed`}
+                </span>,
+              ],
+            ]}
+          />
+          <table className="detail-table" aria-label="Routing decision check">
+            <colgroup>
+              <col className="w-15" />
+              <col className="w-20" />
+              <col className="w-20" />
+              <col />
+            </colgroup>
+            <thead>
+              <tr>
+                <th scope="col">Dimension</th>
+                <th scope="col">Classifier</th>
+                <th scope="col">Labeller</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {check.dimensions.map((d) => {
+                const classifier = `${d.classifier_value ?? '-'}${conf(d.classifier_confidence)}`;
+                const labeller = `${d.labeller_value ?? '-'}${conf(d.labeller_confidence)}`;
+                const changed =
+                  d.classifier_value != null &&
+                  d.labeller_value != null &&
+                  d.classifier_value !== d.labeller_value;
+                return (
                   <tr key={d.dimension}>
                     <th scope="row">{DIMENSION_LABEL[d.dimension]}</th>
                     <td>
-                      {d.classifier_value ?? '-'}
-                      {conf(d.classifier_confidence)}
+                      <Trunc text={classifier} />
                     </td>
-                    <td>
-                      {d.labeller_value ?? '-'}
-                      {conf(d.labeller_confidence)}
+                    <td className={changed ? 'text-warn' : undefined}>
+                      <Trunc text={labeller} />
                     </td>
                     <td>
                       <span
-                        className={`badge ${d.outcome === 'disagreed' ? 'warn' : d.outcome ? 'good' : ''}`}
+                        className={`badge trunc ${d.outcome === 'disagreed' ? 'warn' : d.outcome ? 'good' : ''}`}
+                        title={result(d)}
                       >
                         {result(d)}
                       </span>
                     </td>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                );
+              })}
+            </tbody>
+          </table>
           {check.off_catalog.length > 0 && (
             <div className="small muted mt-xs">
               Outside the catalog:{' '}

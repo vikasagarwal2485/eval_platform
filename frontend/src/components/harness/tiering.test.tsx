@@ -140,11 +140,16 @@ describe('tiered slots', () => {
     expect(
       within(screen.getByLabelText('Traffic')).getByRole('option', { name: 'Sweep' }),
     ).toBeInTheDocument();
-    await userEvent.setup().click(await screen.findByRole('button', { name: 'run1aaaa' }));
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'run1aaaa' }));
+    // the tier sits in each span's detail, opened from the span table
+    const spans = await screen.findByRole('table', { name: 'Spans' });
+    for (const b of within(spans).getAllByRole('button', { name: 'gen_ai.chat' }))
+      await user.click(b);
     const chip = await screen.findByLabelText('tier medium');
     expect(chip).toHaveTextContent('medium <- high, cost_ceiling');
     expect(chip.title).toContain('difficulty 0.90');
-    expect(screen.getByText(/difficulty 0.90 \(router\)/)).toBeInTheDocument();
+    expect(screen.getByText('Difficulty').nextSibling).toHaveTextContent('0.90 (router)');
     expect(screen.getAllByLabelText(/^tier /)).toHaveLength(1);
   });
 });

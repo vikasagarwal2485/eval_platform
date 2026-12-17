@@ -80,7 +80,8 @@ def decide(body: DecideIn, request: Request, session: Session = Depends(get_sess
         agent_id=int(agent_id) if isinstance(agent_id, int | str) and str(agent_id).isdigit() else None,
         runtime=meta.get("runtime"), group=body.group, messages=body.messages,
         turn=_header(body.headers, "x-eval-turn-id"), session=_header(body.headers, "x-eval-session-id"),
-        declared=declared, route_id=_header(body.headers, "x-eval-route-id"), key_alias=body.key_alias)
+        declared=declared, route_id=_header(body.headers, "x-eval-route-id"), key_alias=body.key_alias,
+        test_grant=_header(body.headers, "x-eval-test-grant"))
     answer = service.decide_external(session, ctx, unmanaged_keys=request.app.state.settings.control_unmanaged_keys)
     return answer.as_dict()
 
@@ -108,7 +109,7 @@ def _agent_from_token(session: Session, authorization: str | None):
 
 @router.post("/api/control/v1/route")
 async def route(body: RouteIn, request: Request, authorization: str | None = Header(default=None),
-                session: Session = Depends(get_session)):
+                x_eval_test_grant: str | None = Header(default=None), session: Session = Depends(get_session)):
     """D8: an external router resolves a route from the shared task catalog (authenticated with its ingest token)."""
     from app.control.routing import RouteRejected, route_external
 
@@ -120,7 +121,7 @@ async def route(body: RouteIn, request: Request, authorization: str | None = Hea
         result = await route_external(session, agent, body.text, settings=request.app.state.settings,
                                       turn=body.turn_id, session_id=body.session_id,
                                       declared=body.data_classification, gateway_transport=rt.gateway_transport,
-                                      classifier_transport=rt.classifier_transport)
+                                      classifier_transport=rt.classifier_transport, test_grant=x_eval_test_grant)
     except RouteRejected as exc:
         return _err(exc.status, exc.code, str(exc))
     return result.as_dict()
@@ -135,6 +136,7 @@ class ToolIn(BaseModel):
 
 @router.post("/api/control/v1/connectors/{name}/tools/{tool}")
 async def call_tool(name: str, tool: str, body: ToolIn, authorization: str | None = Header(default=None),
+                    x_eval_test_grant: str | None = Header(default=None),
                     session: Session = Depends(get_session)):
     """D10: an external agent calls a registered connector's tool (authenticated with its ingest token)."""
     from app.control.tools import call_external_tool
@@ -142,15 +144,19 @@ async def call_tool(name: str, tool: str, body: ToolIn, authorization: str | Non
     agent = _agent_from_token(session, authorization)
     if agent is None:
         return _err(401, "unauthorized", "Unknown or missing ingest token.")
-    outcome = await call_external_tool(session, agent, name, tool, body.arguments, turn=body.turn_id)
+    outcome = await call_external_tool(session, agent, name, tool, body.arguments, turn=body.turn_id,
+                                       test_grant=x_eval_test_grant)
     if not outcome.ok:
         status = 502 if outcome.code == "tool_error" else 403
-        return _err(status, outcome.code or "denied", outcome.reason, decision_id=outcome.decision_id)
-    return {"result": outcome.result, "decision_id": outcome.decision_id, "decision": outcome.decision}
+        return _err(status, outcome.code or "denied", outcome.reason, decision_id=outcome.decision_id,
+                    redactions=outcome.redactions or [])
+    return {"result": outcome.result, "decision_id": outcome.decision_id, "decision": outcome.decision,
+            "redactions": outcome.redactions or []}
 
 
 @router.get("/api/control/v1/connectors")
-async def list_tools(authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
+async def list_tools(authorization: str | None = Header(default=None),
+                     x_eval_test_grant: str | None = Header(default=None), session: Session = Depends(get_session)):
     """D10: the connector tools an external agent may call, with input schemas (authenticated with its ingest
     token) - what an agent offers its model as function tools."""
     from app.control.tools import list_external_tools
@@ -158,7 +164,7 @@ async def list_tools(authorization: str | None = Header(default=None), session: 
     agent = _agent_from_token(session, authorization)
     if agent is None:
         return _err(401, "unauthorized", "Unknown or missing ingest token.")
-    return {"tools": await list_external_tools(session, agent)}
+    return {"tools": await list_external_tools(session, agent, test_grant=x_eval_test_grant)}
 
 
 @router.post("/api/agents/{agent_id}/control/rotate-key")
@@ -194,6 +200,8 @@ def decision_out(row: ControlDecision) -> dict:
         "would_decision": row.would_decision, "mode": row.mode, "code": row.code, "reason": row.reason,
         "classification": row.classification, "reasons": row.reasons, "policies": row.policies,
         "baseline_version": row.baseline_version, "tokens": row.tokens, "cost": row.cost,
+        # add-external-agent-policy-specs: the governance revision, and the test grant's outcome
+        "governance_revision": row.governance_revision, "test_grant": row.test_grant,
         "ts": row.ts.isoformat() if row.ts else None,
     }
 

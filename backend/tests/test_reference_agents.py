@@ -1044,3 +1044,95 @@ def test_otel_endpoint_defaults_to_none_when_neither_is_set(monkeypatch):
         ["--platform-url", "http://platform.local", "--token", "tok", "--problem", "2+3?"]
     )
     assert reasoning_args.otel_endpoint is None
+
+
+def test_call_llm_waits_as_long_as_the_gateway_and_never_resends_a_call_itself(monkeypatch):
+    """A verify step on a thinking model ran past the old 120 s client timeout; litellm's OpenAI client dropped it and
+    silently sent the same request again (a second, separately decided model call). The gateway bounds a call
+    (`request_timeout`) and retries a failed one (`num_retries`), so the client neither gives up first nor resends."""
+    import yaml
+
+    captured = {}
+
+    def fake_completion(**kwargs):
+        captured.update(kwargs)
+        return _FakeLiteLLMResponse("ok")
+
+    monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
+    reasoning_agent.call_llm("http://gateway.local", None, "qwen3:8b", "verify this")
+    assert captured["max_retries"] == 0
+    gateway = yaml.safe_load((Path(__file__).resolve().parents[2] / "gateway" / "config.yaml").read_text())
+    assert captured["timeout"] >= gateway["litellm_settings"]["request_timeout"]
+
+
+def _traced_client(received: list):
+    exp = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exp))
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
+                         tracer_provider=provider, flush_interval_s=0.02)
+    return client, provider, exp
+
+
+def test_reasoning_agent_sends_traceparent_and_records_the_gateway_decision(monkeypatch):
+    """add-external-agent-policy-specs D11: the gateway's span of each call (the messages as forwarded, after
+    redaction) lands in the turn's trace, and the agent's chat span records the decision and links to it."""
+    sent: list[dict] = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs.get("extra_headers") or {})
+        resp = _FakeLiteLLMResponse("Final answer: 42")
+        resp._hidden_params = {"additional_headers": {
+            "llm_provider-x-eval-decision": "redact",
+            "llm_provider-x-eval-policy-redactions": "pre_model:request-pii:agent:email=1",
+            "llm_provider-x-eval-gateway-span-id": "00f067aa0ba902b7",
+            "llm_provider-content-type": "application/json",
+        }}
+        return resp
+
+    monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
+    received: list = []
+    client, provider, exp = _traced_client(received)
+    reasoning_agent.solve_one(client, "s1", None, "http://gateway.local", "sk", "I am Maria")
+    client.close(timeout_s=2.0)
+    provider.shutdown()
+
+    spans = [s for s in exp.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat"]
+    root = next(s for s in exp.get_finished_spans() if s.parent is None)
+    assert len(sent) == 4
+    for headers in sent:
+        assert headers["traceparent"].split("-")[1] == format(root.context.trace_id, "032x")
+        assert headers["x-eval-session-id"] == "s1"
+    for span in spans:
+        assert span.attributes["harness.policy.redactions"] == "pre_model:request-pii:agent:email=1"
+        assert span.attributes["harness.gateway.span_id"] == "00f067aa0ba902b7"
+        assert [format(link.context.span_id, "016x") for link in span.links] == ["00f067aa0ba902b7"]
+
+
+def test_reasoning_agent_without_tracing_sends_no_traceparent(monkeypatch):
+    sent: list[dict] = []
+
+    def fake_completion(**kwargs):
+        sent.append(kwargs.get("extra_headers") or {})
+        return _FakeLiteLLMResponse("Final answer: 42")
+
+    monkeypatch.setattr(reasoning_agent.litellm, "completion", fake_completion)
+    received: list = []
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
+                         flush_interval_s=0.02)
+    reasoning_agent.solve_one(client, "s1", None, "http://gateway.local", "sk", "2+3?")
+    client.close(timeout_s=2.0)
+    assert sent and all("traceparent" not in h for h in sent)
+
+
+def test_reasoning_agent_answers_with_the_working_when_verify_returns_no_text(monkeypatch):
+    """A thinking model can spend its whole output on reasoning: the turn reports the solve step, never ''."""
+    answers = iter(["support, medium", "1. Look up", "Refund issued for the duplicate charge.", ""])
+    monkeypatch.setattr(reasoning_agent.litellm, "completion", lambda **kw: _FakeLiteLLMResponse(next(answers)))
+    received: list = []
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform_handler(received)),
+                         flush_interval_s=0.02)
+    final = reasoning_agent.solve_one(client, "s1", None, "http://gateway.local", "sk", "refund?")
+    client.close(timeout_s=2.0)
+    assert final == "Refund issued for the duplicate charge."
+    assert next(e for e in received if e["type"] == "turn.end")["output"] == final

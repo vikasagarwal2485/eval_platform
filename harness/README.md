@@ -613,21 +613,37 @@ port (`python -m classifier_model.server --port 8766 --artifacts artifacts-candi
 
 **What you do:**
 1. **Register** the candidate: its endpoint as a custom-kind provider (**Candidate provider**), and its **Training
-   cut-off**, so that only rows it never trained on are used to test it. Attach its llms `route_eval` report on the
-   frozen gold set if you have it.
-2. **Evaluate.** The platform classifies the router's fresh gold, and the rows labelled after the cut-off, with both
-   the candidate and the current classifier. The candidate is never served live while this happens. It passes when:
-   - no head's fresh-gold accuracy is more than 0.01 below the current classifier's;
-   - with an attached report, no head's frozen-gold macro-F1 is more than 0.02 below.
+   cut-off**, so that only rows it never trained on are used to test it. The cut-off is entered in your browser's
+   time zone (the field names it, e.g. `Asia/Kolkata`) and stored in UTC; through the API, give an ISO time with its
+   offset (`2026-12-15T21:00:00+05:30`). Use the moment you exported the training CSV.
+2. **Attach frozen-gold reports** (optional) under the release's *Frozen-gold reports*: the llms `route_eval` JSON
+   for the candidate and for the current classifier, both on the llms hand-checked `gold.csv` (which the build keeps
+   out of training):
 
-   A head with fewer than 30 rows is *insufficient*; a release none of whose gates could be judged cannot be
-   promoted.
-3. **Promote...** a passed release. You see every router that will switch, and the `min_confidence` values measured
+   ```bash
+   cd ../llms
+   .myenv/bin/python -m classifier_model.route_eval --backend classifier --artifacts artifacts-candidate --out reports/routing/candidate
+   .myenv/bin/python -m classifier_model.route_eval --backend classifier --artifacts artifacts --out reports/routing/current
+   ```
+
+   The current classifier's report can be left out once a promoted release holds one.
+3. **Evaluate**, choosing what decides it (**Evaluate on**):
+   - **Fresh gold** - the turns you sent to gold in the review queue, classified by both the candidate and the
+     current classifier. Passes when no dimension's accuracy is more than 0.01 below the current one's; a dimension
+     with fewer than 30 rows is *insufficient*.
+   - **Frozen gold** - the attached reports: passes when neither intent nor label macro-F1 is more than 0.02 below
+     the current classifier's. Offered once the candidate's report is attached. Useful before fresh gold has 30
+     rows per dimension.
+   - **Both** (the default once a report is attached) - every gate above.
+
+   Either way the rows labelled after the cut-off are classified too, for the recommended thresholds, and the
+   candidate is never served live. A release none of whose chosen gates could be judged cannot be promoted.
+4. **Promote...** a passed release. You see every router that will switch, and the `min_confidence` values measured
    for the candidate, which you can edit. **Confirm promotion** moves the classifier endpoint and saves those
    thresholds as a new catalog version in one audited step, because thresholds only make sense for the model they
    were measured on.
-4. Watch the next health report: in the example, support recall should recover.
-5. **Roll back** if anything is off. One step restores the previous classifier and its thresholds.
+5. Watch the next health report: in the example, support recall should recover.
+6. **Roll back** if anything is off. One step restores the previous classifier and its thresholds.
 
 Nothing is promoted automatically.
 
@@ -642,6 +658,31 @@ Nothing is promoted automatically.
 
 Everything else runs on its own: labelling each turn, sorting agreements from disagreements, recording training
 rows for unsure agreements, and the scheduled report.
+
+### Running suites through a router in batches
+
+A hosted router's **Suite batches** tab replays test suites through it, so the router, its live evaluation and the
+improvement loop get traffic without anyone typing it. Pick one or more suites - each one is a batch - and the batches
+run one after another in the order you picked them; inside a batch the cases are sent one at a time, so a local model
+never has two requests at once, and a batch waits while a benchmark measurement runs.
+
+- **Live** mode sends each case to the active revision as an ordinary turn: it appears under *Live*, the agent's
+  evaluators score it with the case's expected answer as the reference, and - with the loop on - its routing decision
+  is checked like any other turn. **Test** mode runs the staged revision and keeps the runs in the ledger only.
+- With *Add the answer-format instruction* (on by default) the prompt carries the same suffix a model evaluation run
+  adds ("Respond with exactly one of these labels...", "end with `Final answer: `..."), so classification and
+  reasoning answers are also scored exactly; the router sees that suffix too. Generation cases are left to the live
+  evaluation.
+- One batch run per agent at a time. **Cancel** stops it before its next case; a run cut off by a server restart is
+  shown as *interrupted*.
+
+The three built-in suites suit this: *Starter suite*, and *Starter suite - low complexity* / *- high complexity*,
+which cover classification, reasoning, question answering and generation and tag every case `difficulty:0.2` or
+`difficulty:0.8` - running both shows whether the router sends easy and hard requests to different tiers.
+QA cases are reasoning cases with a short exact answer, tagged `qa`.
+
+API: `POST /api/harness/agents/{id}/batches` with `{"suite_ids": [...], "mode": "live", "format_prompts": true}`,
+`GET .../batches`, `GET .../batches/{batch}` (with its cases) and `POST .../batches/{batch}/cancel`.
 
 ## Data classification and allowed providers
 

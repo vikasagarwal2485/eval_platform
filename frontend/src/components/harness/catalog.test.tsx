@@ -199,8 +199,10 @@ describe('routing signal', () => {
   it('shows each dimension with its source and confidence, the decision and the catalog version', () => {
     renderApp(<RoutingSignalView record={RECORD} />);
     const view = screen.getByRole('region', { name: 'Routing signal' });
-    expect(view).toHaveTextContent('handed to chatbot-tiered (chatbot <- qa)');
-    expect(view).toHaveTextContent('catalog tasks v3');
+    expect(within(view).getByText('Decision').nextSibling).toHaveTextContent(
+      'handed to chatbot-tiered (chatbot <- qa)',
+    );
+    expect(within(view).getByText('Catalog').nextSibling).toHaveTextContent('tasks v3');
     const rows = within(screen.getByRole('table', { name: 'Signal' }))
       .getAllByRole('row')
       .slice(1);
@@ -210,7 +212,12 @@ describe('routing signal', () => {
       `domainsportsclassifier head · ag_news=Sports · ${LOCAL}90%`,
       'difficulty0.42 (moderate)heuristic',
     ]);
-    expect(view).toHaveTextContent('Discarded: difficulty 0 (no confidence, LLM estimate)');
+    const discarded = within(screen.getByRole('table', { name: 'Discarded signal' }))
+      .getAllByRole('row')
+      .slice(1);
+    expect(discarded.map((r) => r.textContent)).toEqual([
+      'difficulty0no confidenceLLM estimate · qwen3:8b—',
+    ]);
     expect(view).not.toHaveTextContent('routing call');
     const shadow = within(screen.getByRole('table', { name: 'Shadow signal' })).getAllByRole('row');
     expect(shadow.map((r) => r.textContent)).toContain(
@@ -311,7 +318,9 @@ describe('agreement panel', () => {
     renderApp(<AgreementPanel agentId={9} />);
     await waitFor(() => expect(api.calls.length).toBe(1));
     await waitFor(() =>
-      expect(screen.queryByRole('heading', { name: 'Classifier agreement' })).not.toBeInTheDocument(),
+      expect(
+        screen.queryByRole('heading', { name: 'Classifier agreement' }),
+      ).not.toBeInTheDocument(),
     );
     expect(screen.queryByText('No shadowed runs yet')).not.toBeInTheDocument();
   });

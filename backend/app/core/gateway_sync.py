@@ -195,6 +195,11 @@ def effective_declared_models(agent) -> dict[str, Any]:
     if (getattr(agent, "runtime", None) or "external") != "hosted":
         for key, ref in (getattr(agent, "policy_fallbacks", None) or {}).items():
             out[f"{key}__policy"] = ref
+        # add-external-agent-policy-specs (D5): the staged governance revision's differing fallbacks, each under its
+        # candidate key `<key>__policy__r<n>`, so a test run under that revision can be substituted to it
+        staged = getattr(agent, "staged_policy_fallbacks", None) or {}
+        for key, ref in (staged.get("fallbacks") or {}).items():
+            out[f"{key}__policy__r{staged.get('revision')}"] = ref
     return out
 
 
@@ -233,8 +238,8 @@ def staged_candidate_models(session: Session, agent: Agent) -> dict[str, Any]:
     staged = session.scalar(
         select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id, AgentSpecRevision.status == "staged")
     )
-    if staged is None:
-        return {}
+    if staged is None or (staged.spec or {}).get("kind") != "AgentSpec":
+        return {}  # an external agent's staged governance spec has no model slots (its fallbacks: D5)
     current = agent.declared_models or {}
     # add-tiered-model-routing (design.md D2): compared in `declared_models` shape, so each tier of a tiered slot is
     # its own `<slot>__<tier>` entry and gets its own candidate group.

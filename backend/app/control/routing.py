@@ -30,7 +30,7 @@ from app.harness.model_client import GatewayError, GatewayModelClient
 from app.harness.policies import PolicyDenied, PolicyEngine
 from app.harness.recorder import TurnRecorder
 from app.harness.spec import AgentSpec, Budgets
-from app.models import Agent, ControlDecision, utcnow
+from app.models import Agent, ControlDecision, HarnessRun, utcnow
 
 DEFAULT_KIND_MAP = {"qa": "chatbot", "generation": "chatbot", "classification": "chatbot"}
 
@@ -54,6 +54,8 @@ class RouteResult:
     response: str | None
     catalog: dict | None
     reason: str | None = None
+    redactions: list | None = None  # add-external-agent-policy-specs D7: counts, never text
+    governance_revision: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {k: getattr(self, k) for k in self.__dataclass_fields__}
@@ -84,7 +86,8 @@ def router_spec(agent: Agent, kind_map: dict[str, str] | None = None) -> AgentSp
 async def route_external(session: Session, agent: Agent, text: str, *, settings, turn: str | None = None,
                          session_id: str | None = None, declared: str | None = None,
                          gateway_transport: httpx.AsyncBaseTransport | None = None,
-                         classifier_transport: httpx.AsyncBaseTransport | None = None) -> RouteResult:
+                         classifier_transport: httpx.AsyncBaseTransport | None = None,
+                         test_grant: str | None = None) -> RouteResult:
     from app.harness.catalog.store import CatalogNotFound
     from app.harness.catalog.store import current as current_catalog
     from app.harness.org_policy import current as current_org
@@ -95,8 +98,21 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
     if agent.control_key_enc is None or not settings.playground_secret_key:
         raise RouteRejected(409, "no_control_key", f"agent '{agent.name}' has no control key; rotate its control key "
                             "once the gateway is reachable")
-    spec = router_spec(agent)
+    # A catalog kind the router has a hand-off target of its own for is routed to that target as it is; only a kind
+    # it has no target for falls back through the default map (e.g. `qa` -> the chatbot when there is no qa agent).
+    own_kinds = {t.kind for t in (repo.get_agent_by_name(session, n) for n in agent.handoff_agent_names or []) if t}
+    spec = router_spec(agent, {k: v for k, v in DEFAULT_KIND_MAP.items() if k not in own_kinds})
     org, org_row = current_org(session)
+    # add-external-agent-policy-specs: the router's governance revision (staged only under a valid test grant)
+    from app.control import governance_spec
+    from app.control.governance import mode_with_floor
+    from app.control.service import redactions as redactions_of
+
+    resolved = governance_spec.resolve(session, agent, test_grant)
+    gov = resolved.spec
+    mode = mode_with_floor(gov.enforcement_mode, org)
+    spec = spec.model_copy(update={"governance": spec.governance.model_copy(
+        update={"data_classification": gov.data_classification})})
     try:
         catalog, cat_row = current_catalog(session, "tasks")
     except CatalogNotFound:
@@ -109,9 +125,26 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
         if target is not None:
             targets.setdefault(target.kind, target.name)
 
+    original_text = text
     request_class = classify_level(spec.governance.data_classification, org.policies, text, declared=declared)
-    engine = PolicyEngine(org.policies, [])
+    engine = PolicyEngine(org.policies, list(gov.policies))
     turn = turn or uuid.uuid4().hex
+    # the org's `input` policies, then the router's, before anything is classified or routed: a deny refuses the
+    # route (no model is called), a redact routes the redacted text
+    input_hook = engine.run("input", text)
+    if input_hook.denied is not None:
+        records = [d.as_dict() for d in engine.decisions]
+        row = ControlDecision(
+            agent_id=agent.id, runtime="external", kind="route", turn_external_id=turn, session_external_id=session_id,
+            group=f"catalog:{catalog_meta['name']}@v{catalog_meta['version']}", decision="deny", mode=mode,
+            code="policy", reason=input_hook.denied.reason, classification=request_class.level,
+            reasons=request_class.as_dict(), policies=records, baseline_version=org_row.version,
+            governance_revision=resolved.revision, test_grant=resolved.grant, ts=utcnow())
+        session.add(row)
+        session.flush()
+        raise RouteRejected(403, "route_denied", f"denied by policy '{input_hook.denied.policy_id}' "
+                            f"({input_hook.denied.source}): {input_hook.denied.reason}")
+    text = input_hook.text
     recorder = TurnRecorder(session_id=session_id or turn, turn_id=turn, input_text=text, reference=None,
                             system_prompt=None, agent_name=agent.name)
     model_client = GatewayModelClient(settings.gateway_url, agent.control_key_enc,
@@ -128,6 +161,7 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
     from app.harness.drivers.catalog_router import run_catalog
 
     error: tuple[str, str] | None = None
+    started_at = utcnow()
     try:
         await run_catalog(ctx)
     except PolicyDenied as exc:
@@ -143,21 +177,34 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
         session.add(ControlDecision(
             agent_id=agent.id, runtime="external", kind="model", turn_external_id=turn,
             session_external_id=session_id, group=entry["group"], model=entry["model"], decision=entry["decision"],
-            mode=agent.enforcement_mode or "enforce", code=entry["code"], reason=entry["reason"],
+            mode=mode, code=entry["code"], reason=entry["reason"],
             classification=request_class.level, reasons=request_class.as_dict(), policies=entry["records"],
-            baseline_version=org_row.version, ts=utcnow()))
+            baseline_version=org_row.version, governance_revision=resolved.revision, test_grant=resolved.grant,
+            ts=utcnow()))
     decision = (ctx.routing_record or {}).get("decision") or {}
     signal = ctx.route_signal or {}
     row = ControlDecision(
         agent_id=agent.id, runtime="external", kind="route", turn_external_id=turn, session_external_id=session_id,
         group=f"catalog:{catalog_meta['name']}@v{catalog_meta['version']}", model=None, provider=None,
-        decision="deny" if error else "allow", mode=agent.enforcement_mode or "enforce",
+        decision="deny" if error else ("redact" if input_hook.text != original_text else "allow"), mode=mode,
         code=error[0] if error else None,
         reason=error[1] if error else f"{decision.get('action')} -> {decision.get('routed_kind') or '-'}",
         classification=request_class.level, reasons=request_class.as_dict(),
-        policies=[{"decision": decision, "signal": (ctx.routing_record or {}).get("signal"), "catalog": catalog_meta}],
-        baseline_version=org_row.version, ts=utcnow())
+        policies=[{"decision": decision, "signal": (ctx.routing_record or {}).get("signal"), "catalog": catalog_meta},
+                  *[d.as_dict() for d in engine.decisions if d.hook == "input"]],
+        baseline_version=org_row.version, governance_revision=resolved.revision, test_grant=resolved.grant,
+        ts=utcnow())
     session.add(row)
+    # The route as a run of the router - the classifier's own answer included (`routing_signal`) - so the improvement
+    # loop's labeller checks an external router's routing decisions exactly as a hosted router's (its "Routing
+    # decision" on the turn's page). Never a hosted run: no revision, and its spans are only the route's model calls.
+    # The text stays on the turn the router reports (the loop reads it there), as for the control decisions.
+    session.add(HarnessRun(
+        id=uuid.uuid4().hex, agent_id=agent.id, traffic="test" if resolved.test else "live", turn_external_id=turn,
+        session_external_id=session_id or turn, depth=0, status=error[0] if error else "ok", started_at=started_at,
+        error=error[1] if error else None, input="", output="", decisions=[], usage={}, spans=list(recorder.spans),
+        difficulty=ctx.difficulty, difficulty_source=ctx.difficulty_source, routing_signal=ctx.routing_record,
+        data_classification=request_class.level, classification_reasons=request_class.as_dict(), ended_at=utcnow()))
     session.flush()
     if error:
         raise RouteRejected(403 if error[0] == "denied" else 502, f"route_{error[0]}", error[1])
@@ -165,4 +212,6 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
         route_id=row.id, action=decision.get("action", "error"), target_kind=decision.get("routed_kind"),
         target_agent=decision.get("target_agent"), intent=decision.get("intent"), domain=decision.get("domain"),
         difficulty=signal.get("difficulty"), data_classification=request_class.level,
-        response=decision.get("response"), catalog=catalog_meta, reason=decision.get("reason"))
+        response=decision.get("response"), catalog=catalog_meta, reason=decision.get("reason"),
+        redactions=redactions_of([d for d in engine.decisions if d.hook == "input"]),
+        governance_revision=resolved.revision)

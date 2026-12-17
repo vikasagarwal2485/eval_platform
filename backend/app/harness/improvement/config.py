@@ -13,7 +13,7 @@ from app.core.eligibility import same_model
 from app.harness import audit
 from app.harness.improvement import labeller as labeller_mod
 from app.harness.improvement.router import router_models, taxonomy_hash
-from app.models import Agent, HarnessImprovementConfig, utcnow
+from app.models import Agent, HarnessImprovementConfig, iso_utc, utcnow
 from app.repo import ollama_provider_names
 
 
@@ -65,7 +65,8 @@ async def preconditions(session: Session, agent: Agent, *, labeller: str | None 
     models = router_models(session, agent)
     if models is None:
         return [{"condition": "catalog_router",
-                 "message": f"'{agent.name}' has no active revision of a catalog router"}], {}
+                 "message": f"'{agent.name}' is not a catalog router: a hosted router needs an active "
+                            "revision of one, an external router a declared classification model"}], {}
     evaluators = list((agent.eval_config or {}).get("evaluators") or [])
     facts: dict = {"classifier": models.classifier, "routing": models.routing, "evaluators": evaluators,
                    "labeller": None}
@@ -138,4 +139,4 @@ def out(row: HarnessImprovementConfig | None) -> dict:
         return {"enabled": False}
     return {"enabled": row.enabled, "labeller": row.labeller, "schedule_days": row.schedule_days, "audit_rate": row.audit_rate,
             "max_classification": row.max_classification, "updated_by": row.updated_by,
-            "last_report_at": row.last_report_at.isoformat() if row.last_report_at else None}
+            "last_report_at": iso_utc(row.last_report_at)}

@@ -103,6 +103,7 @@ async def ingest_events(
     request: Request,
     events: list[dict] = Body(...),
     authorization: str | None = Header(default=None),
+    x_eval_test_grant: str | None = Header(default=None),
     session: Session = Depends(get_session),
 ):
     token = _bearer_token(authorization)
@@ -115,7 +116,7 @@ async def ingest_events(
     try:
         # add-config-first-agent-harness (design.md D2): the per-event loop is shared with the hosted-agent
         # recorder, so both kinds of agent are stored, sampled and evaluated by exactly the same code.
-        outcome = apply_ingest_events(session, request.app.state.hub, agent, events)
+        outcome = apply_ingest_events(session, request.app.state.hub, agent, events, test_grant=x_eval_test_grant)
     except UnsupportedSchemaVersion as exc:
         return _err(400, "unsupported_version", str(exc), version=exc.version)
     except ValueError as exc:

@@ -128,6 +128,25 @@ def test_route_sets_the_classification_and_route_id_on_the_turn():
                                                         "session_id": "s1"}
 
 
+def test_route_and_tool_calls_wait_longer_than_the_event_client():
+    """Routing can call a model through the gateway (a cold local model takes tens of seconds), so a route or tool
+    call must not inherit the event client's 5-second timeout - the router recorded 'timed out' while the platform
+    was still deciding."""
+    seen: dict[str, float] = {}
+    world = World()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.extensions["timeout"]["read"]
+        return world.platform_handler(request)
+
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(handler))
+    client.route("q")
+    client.tool("kb-search", "search", {"query": "x"})
+    client.close()
+    assert seen["/api/control/v1/route"] >= 60
+    assert seen["/api/control/v1/connectors/kb-search/tools/search"] >= 60
+
+
 def test_tool_calls_and_refusals():
     world = World()
     client = _client(world)
@@ -164,3 +183,113 @@ def test_the_concrete_model_comes_from_the_gateways_header():
     models = _client(world).models("http://g", "k", groups={"default": "ext__default"},
                                    transport=httpx.MockTransport(handler))
     assert models.chat("default", [{"role": "user", "content": "x"}]).model == "ollama_chat/qwen3:8b"
+
+
+def test_a_test_grant_travels_on_every_platform_and_gateway_call(monkeypatch):
+    """add-external-agent-policy-specs D4: the platform-issued grant (EVAL_TEST_GRANT) is sent on ingest, route,
+    tool and gateway calls - the platform alone decides what it is worth."""
+    monkeypatch.setenv("EVAL_TEST_GRANT", "g-123")
+    seen: dict[str, str | None] = {}
+
+    def platform(request: httpx.Request) -> httpx.Response:
+        seen[request.url.path] = request.headers.get("x-eval-test-grant")
+        if request.url.path == "/api/control/v1/route":
+            return httpx.Response(200, json={"route_id": 1, "action": "handoff", "data_classification": "internal"})
+        if request.url.path.endswith("/tools/search"):
+            return httpx.Response(200, json={"result": "ok", "decision_id": 2})
+        return httpx.Response(200, json={"accepted": 1, "rejected": []})
+
+    world = World()
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(platform),
+                         flush_interval_s=0.05)
+    models = client.models("http://gateway.local", "sk", groups={"default": "ext__default"},
+                           transport=httpx.MockTransport(world.gateway_handler))
+    with client.turn("s1", input="hi", turn_id="t1") as t:
+        client.route("hi", turn=t)
+        client.tool("kb-search", "search", {"query": "hi"}, turn=t)
+        models.chat("default", [{"role": "user", "content": "hi"}], turn=t)
+        t.finish("ok")
+    client.close()
+    assert seen["/api/control/v1/route"] == seen["/api/control/v1/connectors/kb-search/tools/search"] == "g-123"
+    assert seen["/api/ingest/v1/events"] == "g-123"
+    assert world.gateway[0][1]["x-eval-test-grant"] == "g-123"
+
+
+def test_no_grant_header_without_a_grant(monkeypatch):
+    monkeypatch.delenv("EVAL_TEST_GRANT", raising=False)
+    assert "x-eval-test-grant" not in control_headers(None)
+
+
+def test_redactions_are_recorded_as_counts_on_chat_and_tool_spans():
+    from eval_agent_sdk import control_attributes
+    from eval_agent_sdk.control import tool
+    from eval_agent_sdk.tracing import HARNESS_POLICY_REDACTIONS, redactions_header
+
+    assert control_attributes({"x-eval-policy-redactions": "pre_model:request-pii:agent:email=1"}) == {
+        HARNESS_POLICY_REDACTIONS: "pre_model:request-pii:agent:email=1"}
+    items = [{"hook": "pre_tool", "policy_id": "request-pii", "source": "agent", "type": "email", "count": 1},
+             {"hook": "pre_tool", "policy_id": "request-pii", "source": "agent", "type": "person", "count": 2}]
+    assert redactions_header(items) == "pre_tool:request-pii:agent:email=1,person=2"
+
+    recorded = {}
+
+    class FakeTurn:
+        turn_id, session_id = "t1", "s1"
+
+        def tool_call(self, **kw):
+            recorded.update(kw)
+
+    def platform(request):
+        return httpx.Response(200, json={"result": "ok", "decision_id": 5, "decision": "redact", "redactions": items})
+
+    tool(httpx.Client(transport=httpx.MockTransport(platform)), "http://p", "tok", "kb-search", "search",
+         {"query": "x"}, turn=FakeTurn())
+    assert recorded["control"]["x-eval-policy-redactions"] == "pre_tool:request-pii:agent:email=1,person=2"
+
+
+def test_a_governed_call_sends_its_trace_context_and_links_the_gateway_span():
+    """add-external-agent-policy-specs D11: the gateway's span lands in the agent's trace, and the agent's chat span
+    links to it - the span with the messages as forwarded, after any redaction."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    world = World()
+    gateway_span = "a1b2c3d4e5f60718"
+
+    def gateway(request):
+        world.gateway_handler(request)
+        return httpx.Response(200, headers={"x-eval-decision": "redact", "x-eval-gateway-span-id": gateway_span},
+                              json={"model": "ollama_chat/qwen3:8b", "usage": {"prompt_tokens": 9,
+                                                                             "completion_tokens": 4},
+                                    "choices": [{"message": {"content": "Helsinki"}}]})
+
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(world.platform_handler),
+                         flush_interval_s=0.05, tracer_provider=provider)
+    models = client.models("http://gw.local", "sk-agent", groups={"default": "ext__default"},
+                           transport=httpx.MockTransport(gateway))
+    with client.turn("s1", input="capital of Finland?") as turn:
+        models.chat("default", [{"role": "user", "content": "capital of Finland?"}], turn=turn)
+        root = turn._root_span.get_span_context()
+    client.close()
+    _, headers = world.gateway[0]
+    version, trace_hex, parent_hex, _flags = headers["traceparent"].split("-")
+    assert trace_hex == format(root.trace_id, "032x") and parent_hex == format(root.span_id, "016x")
+    chat = next(s for s in exporter.get_finished_spans() if s.name.startswith("chat"))
+    assert chat.attributes["harness.gateway.span_id"] == gateway_span
+    (link,) = chat.links
+    assert format(link.context.span_id, "016x") == gateway_span and link.context.trace_id == root.trace_id
+
+
+def test_no_trace_context_without_tracing():
+    world = World()
+    client = _client(world)
+    models = client.models("http://gw.local", "sk-agent", groups={"default": "ext__default"},
+                           transport=httpx.MockTransport(world.gateway_handler))
+    with client.turn("s1", input="hi") as turn:
+        models.chat("default", [{"role": "user", "content": "hi"}], turn=turn)
+    client.close()
+    assert "traceparent" not in world.gateway[0][1]

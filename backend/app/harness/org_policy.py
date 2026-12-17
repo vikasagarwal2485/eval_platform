@@ -160,7 +160,7 @@ def compliance_report(session: Session, settings=None, *, baseline: OrgBaseline 
     rows = session.execute(
         select(Agent, AgentSpecRevision)
         .join(AgentSpecRevision, AgentSpecRevision.agent_id == Agent.id)
-        .where(AgentSpecRevision.status.in_(("active", "staged")))
+        .where(AgentSpecRevision.status.in_(("active", "staged")), Agent.runtime == "hosted")
         .order_by(Agent.name)
     )
     for agent, rev in rows:

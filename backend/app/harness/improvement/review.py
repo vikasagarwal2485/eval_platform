@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.harness import audit
 from app.harness.catalog.model import TaskCatalog
-from app.models import AgentTurn, HarnessGoldTurn, HarnessLabelItem, HarnessRun, utcnow
+from app.models import AgentTurn, HarnessGoldTurn, HarnessLabelItem, HarnessRun, iso_utc, utcnow
 
 ACTIONS = ("accept_classifier", "accept_labeller", "choose", "discard")
 COLUMNS = ("text", "intent", "label", "difficulty", "source")
@@ -45,7 +45,7 @@ def item_out(session: Session, item: HarnessLabelItem) -> dict:
             "labeller": {"value": item.labeller_value, "confidence": item.labeller_confidence},
             "catalog_version": item.catalog_version, "final_value": item.final_value,
             "destination": item.destination, "resolved_by": item.resolved_by,
-            "resolved_at": item.resolved_at.isoformat() if item.resolved_at else None}
+            "resolved_at": iso_utc(item.resolved_at)}
 
 
 def queue(session: Session, agent_id: int, *, status: str = "open") -> list[HarnessLabelItem]:
@@ -212,5 +212,5 @@ def export(session: Session, agent_id: int, cat: TaskCatalog, *, cutoff: datetim
     train_entries = kept
     train_csv, train_counts = write(train_entries)
     gold_csv, gold_counts = write(gold_entries)
-    return {"cutoff": cutoff.isoformat(), "train": {"csv": train_csv, "rows": len(train_entries), "by_origin": train_counts},
+    return {"cutoff": iso_utc(cutoff), "train": {"csv": train_csv, "rows": len(train_entries), "by_origin": train_counts},
             "gold": {"csv": gold_csv, "rows": len(gold_entries), "by_origin": gold_counts}, "excluded": excluded}

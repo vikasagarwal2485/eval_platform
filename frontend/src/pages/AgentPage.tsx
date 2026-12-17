@@ -1,17 +1,19 @@
-import { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useParams, useSearchParams } from 'react-router-dom';
 import { useAgent } from '../api/hooks';
 import type { DeclaredModels } from '../api/types';
 import AgentQualityPanel from '../components/agents/AgentQualityPanel';
 import AgentSettingsPanel from '../components/agents/AgentSettingsPanel';
 import GovernancePanel from '../components/agents/GovernancePanel';
 import AgentTurnsPanel from '../components/agents/AgentTurnsPanel';
-import PlaygroundPanel from '../components/agents/PlaygroundPanel';
 import Breadcrumb from '../components/Breadcrumb';
 import HarnessPanel from '../components/harness/HarnessPanel';
 import RunLedger from '../components/harness/RunLedger';
 import TestConsole from '../components/harness/TestConsole';
 import ImprovementPanel from '../components/harness/Improvement';
+import ExternalRunLedger from '../components/agents/ExternalRunLedger';
+import ExternalTestConsole from '../components/agents/ExternalTestConsole';
+import GovernanceSpecPanel from '../components/agents/GovernanceSpecPanel';
+import SuiteBatchesPanel from '../components/harness/SuiteBatches';
 import TieringPanel from '../components/harness/Tiering';
 import RuntimeBadge from '../components/harness/RuntimeBadge';
 import { ErrorBox, Spinner } from '../components/ui';
@@ -22,11 +24,16 @@ function declaredModelRef(entry: DeclaredModels[string]): string {
   return typeof entry === 'string' ? entry : entry.model;
 }
 
+// add-external-agent-policy-specs: an external agent's governance is a versioned spec (Governance spec tab), tried in
+// the Test console against its live or staged revision. The Test console replaced the Playground tab: it spawns the
+// agent's script (enabled under Settings) with an input, a system prompt and skills.
 const EXTERNAL_TABS = [
   'live',
   'conversations',
   'quality',
-  'playground',
+  'console',
+  'runs',
+  'governance-spec',
   'governance',
   'settings',
 ] as const;
@@ -38,24 +45,28 @@ const HOSTED_TABS = [
   'quality',
   'harness',
   'console',
+  'batches',
   'runs',
   'tiering',
   'improvement',
   'settings',
 ] as const;
-// add-classifier-improvement-loop: the loop checks a catalog router's routing decisions, so only a hosted router has it
-const ROUTER_ONLY_TABS: readonly string[] = ['improvement'];
+// add-classifier-improvement-loop: the loop checks a catalog router's routing decisions, so only a router has it - an
+// external router too, since it routes through the platform by the same catalog.
+// Suite batches replay test suites through the router, one suite after another
+const ROUTER_ONLY_TABS: readonly string[] = ['improvement', 'batches'];
 type Tab = (typeof EXTERNAL_TABS)[number] | (typeof HOSTED_TABS)[number];
 const TAB_LABEL: Record<Tab, string> = {
   live: 'Live',
   conversations: 'Conversations',
   quality: 'Quality',
-  playground: 'Playground',
   harness: 'Harness',
   console: 'Test console',
+  batches: 'Suite batches',
   runs: 'Runs',
   tiering: 'Tiering',
   improvement: 'Improvement',
+  'governance-spec': 'Governance spec',
   governance: 'Governance',
   settings: 'Settings',
 };
@@ -64,7 +75,12 @@ export default function AgentPage() {
   const { id } = useParams();
   const agentId = Number(id);
   const { data: agent, isLoading, error } = useAgent(agentId);
-  const [tab, setTab] = useState<Tab>('live');
+  // the open tab (and, on Runs, the open run) live in the URL - `?tab=runs&run=<id>` - so a link from elsewhere,
+  // such as a hand-off from another agent's run, opens exactly that run, and back/forward moves between tabs
+  const [params, setParams] = useSearchParams();
+  const tab = (params.get('tab') as Tab | null) ?? 'live';
+  const runParam = params.get('run');
+  const setTab = (t: Tab) => setParams(t === 'live' ? {} : { tab: t });
 
   if (isLoading) return <Spinner label="Loading agent" />;
   if (error) return <ErrorBox error={error} title="Could not load this agent." />;
@@ -72,7 +88,10 @@ export default function AgentPage() {
   const hosted = agent.runtime === 'hosted';
   const TABS: readonly Tab[] = hosted
     ? HOSTED_TABS.filter((t) => agent.kind === 'router' || !ROUTER_ONLY_TABS.includes(t))
-    : EXTERNAL_TABS;
+    : agent.kind === 'router'
+      ? [...EXTERNAL_TABS.slice(0, 3), 'improvement' as const, ...EXTERNAL_TABS.slice(3)]
+      : EXTERNAL_TABS;
+  const current: Tab = TABS.includes(tab) ? tab : 'live';
 
   return (
     <>
@@ -110,9 +129,9 @@ export default function AgentPage() {
             type="button"
             role="tab"
             id={`tab-${t}`}
-            aria-selected={tab === t}
+            aria-selected={current === t}
             aria-controls={`panel-${t}`}
-            className={tab === t ? 'active' : ''}
+            className={current === t ? 'active' : ''}
             onClick={() => setTab(t)}
           >
             {TAB_LABEL[t]}
@@ -122,15 +141,31 @@ export default function AgentPage() {
 
       {TABS.map(
         (t) =>
-          tab === t && (
+          current === t && (
             <div key={t} role="tabpanel" id={`panel-${t}`} aria-labelledby={`tab-${t}`}>
               {t === 'live' && <AgentTurnsPanel agentId={agent.id} mode="live" />}
               {t === 'conversations' && <AgentTurnsPanel agentId={agent.id} mode="conversations" />}
               {t === 'quality' && <AgentQualityPanel agentId={agent.id} hosted={hosted} />}
-              {t === 'playground' && <PlaygroundPanel agent={agent} />}
               {t === 'harness' && <HarnessPanel agentId={agent.id} />}
-              {t === 'console' && <TestConsole agentId={agent.id} />}
-              {t === 'runs' && <RunLedger agentId={agent.id} />}
+              {t === 'console' &&
+                (hosted ? (
+                  <TestConsole agentId={agent.id} />
+                ) : (
+                  <ExternalTestConsole agent={agent} />
+                ))}
+              {t === 'governance-spec' && <GovernanceSpecPanel agent={agent} />}
+              {t === 'batches' && <SuiteBatchesPanel agentId={agent.id} />}
+              {t === 'runs' &&
+                (hosted ? (
+                  <RunLedger key={runParam ?? ''} agentId={agent.id} initialRunId={runParam} />
+                ) : (
+                  // add-external-test-run-ledger: an external agent's Test console runs
+                  <ExternalRunLedger
+                    key={runParam ?? ''}
+                    agentId={agent.id}
+                    initialRunId={runParam}
+                  />
+                ))}
               {t === 'tiering' && <TieringPanel agentId={agent.id} />}
               {t === 'improvement' && <ImprovementPanel agentId={agent.id} />}
               {t === 'governance' && <GovernancePanel agent={agent} />}

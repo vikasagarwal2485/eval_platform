@@ -4,7 +4,9 @@ import {
   type ClassifierRelease,
   type DataClassification,
   type HealthReport,
+  type ReleaseBasis,
   type ReviewItem,
+  useAttachFrozenGold,
   useEvaluateRelease,
   useHealthReports,
   useImprovementExport,
@@ -415,11 +417,97 @@ function HealthSection({ agentId }: { agentId: number }) {
 }
 
 // ------------------------------------------------------------------ releases
+/** The browser's time zone, e.g. `Asia/Kolkata`: the cut-off is entered and shown in it, and stored in UTC. */
+const LOCAL_TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+
+const BASIS_LABEL: Record<ReleaseBasis, string> = {
+  fresh_gold: 'Fresh gold (reviewed gold turns)',
+  frozen_gold: 'Frozen gold (llms reports)',
+  both: 'Both',
+};
+
+async function readJson(file: File): Promise<unknown> {
+  try {
+    return JSON.parse(await file.text());
+  } catch {
+    throw new Error(`${file.name} is not a JSON file`);
+  }
+}
+
+/** The llms `route_eval` reports a frozen-gold evaluation compares: the candidate's, and the current classifier's. */
+function FrozenGoldReports({ agentId, release }: { agentId: number; release: ClassifierRelease }) {
+  const attach = useAttachFrozenGold(agentId);
+  const [candidate, setCandidate] = useState<File | null>(null);
+  const [baseline, setBaseline] = useState<File | null>(null);
+  const [readError, setReadError] = useState<string | null>(null);
+  const submit = async () => {
+    setReadError(null);
+    try {
+      const frozen_gold = await readJson(candidate!);
+      const baseline_frozen_gold = baseline ? await readJson(baseline) : undefined;
+      attach.mutate({ releaseId: release.id, frozen_gold, baseline_frozen_gold });
+    } catch (e) {
+      setReadError((e as Error).message);
+    }
+  };
+  return (
+    <details className="small">
+      <summary>
+        Frozen-gold reports:{' '}
+        {release.has_frozen_gold ? 'candidate attached' : 'no candidate report'}
+        {release.has_frozen_gold &&
+          (release.has_frozen_baseline
+            ? ', current classifier attached'
+            : ', current classifier from the promoted release (if any)')}
+      </summary>
+      <p className="muted">
+        Run <code>python -m classifier_model.route_eval --backend classifier</code> in the llms
+        repository on its frozen <code>gold.csv</code>, once with <code>--artifacts</code> pointing
+        at the candidate's bundles and once at the current ones, then attach both JSON reports.
+      </p>
+      <div className="row">
+        <div className="field m-0">
+          <label htmlFor={`frozen-cand-${release.id}`}>Candidate report</label>
+          <input
+            id={`frozen-cand-${release.id}`}
+            type="file"
+            accept="application/json,.json"
+            onChange={(e) => setCandidate(e.target.files?.[0] ?? null)}
+          />
+        </div>
+        <div className="field m-0">
+          <label htmlFor={`frozen-base-${release.id}`}>Current classifier report</label>
+          <input
+            id={`frozen-base-${release.id}`}
+            type="file"
+            accept="application/json,.json"
+            onChange={(e) => setBaseline(e.target.files?.[0] ?? null)}
+          />
+        </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={!candidate || attach.isPending}
+          onClick={() => void submit()}
+        >
+          Attach reports
+        </button>
+      </div>
+      {readError && <Banner kind="error">{readError}</Banner>}
+      {attach.error && <ErrorBox error={attach.error} />}
+    </details>
+  );
+}
+
 function ReleaseRow({ agentId, release }: { agentId: number; release: ClassifierRelease }) {
   const evaluate = useEvaluateRelease(agentId);
   const promote = usePromoteRelease(agentId);
   const [thresholds, setThresholds] = useState<Record<string, string>>({});
   const [confirming, setConfirming] = useState(false);
+  const [chosen, setChosen] = useState<ReleaseBasis | null>(null);
+  const basis: ReleaseBasis =
+    chosen ?? release.basis ?? (release.has_frozen_gold ? 'both' : 'fresh_gold');
+  const evaluable = ['registered', 'passed', 'failed', 'insufficient'].includes(release.status);
   const values = Object.fromEntries(
     Object.entries(release.recommended).map(([h, v]) => [h, Number(thresholds[h] ?? v)]),
   );
@@ -430,14 +518,45 @@ function ReleaseRow({ agentId, release }: { agentId: number; release: Classifier
           #{release.id} <code>{release.candidate_provider}</code>
         </strong>
         <span className="badge">{release.status}</span>
-        <span className="small muted">cut-off {fmtDate(release.training_cutoff)}</span>
+        <span className="small muted">
+          cut-off {fmtDate(release.training_cutoff)} ({LOCAL_TZ})
+        </span>
+        {release.basis && (
+          <span className="small muted">evaluated on {BASIS_LABEL[release.basis]}</span>
+        )}
         <span className="spacer" />
-        {['registered', 'passed', 'failed', 'insufficient'].includes(release.status) && (
-          <button type="button" className="btn" onClick={() => evaluate.mutate(release.id)}>
-            Evaluate
-          </button>
+        {evaluable && (
+          <>
+            <label className="small" htmlFor={`basis-${release.id}`}>
+              Evaluate on
+            </label>
+            <select
+              id={`basis-${release.id}`}
+              value={basis}
+              onChange={(e) => setChosen(e.target.value as ReleaseBasis)}
+            >
+              {(['fresh_gold', 'frozen_gold', 'both'] as const).map((b) => (
+                <option
+                  key={b}
+                  value={b}
+                  disabled={b === 'frozen_gold' && !release.has_frozen_gold}
+                >
+                  {BASIS_LABEL[b]}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className="btn"
+              disabled={evaluate.isPending}
+              onClick={() => evaluate.mutate({ releaseId: release.id, basis })}
+            >
+              {evaluate.isPending ? 'Evaluating…' : 'Evaluate'}
+            </button>
+          </>
         )}
       </div>
+      {evaluable && <FrozenGoldReports agentId={agentId} release={release} />}
       {Object.keys(release.gates).length > 0 && (
         <table aria-label={`Gates of release ${release.id}`}>
           <tbody>
@@ -518,7 +637,10 @@ function ReleasesSection({ agentId }: { agentId: number }) {
       </div>
       <p className="small muted mt-0">
         A retrained classifier is served on its own port, registered as a custom-kind provider, and
-        compared with the current one on fresh gold and on rows labelled after its training cut-off.
+        compared with the current one. Choose what decides it: <strong>fresh gold</strong> - turns
+        you sent to gold in the review queue (at least 30 rows per dimension) - or{' '}
+        <strong>frozen gold</strong> - the llms <code>route_eval</code> reports on its hand-checked
+        gold set, attached to the release - or both.
       </p>
       <div className="row">
         <div className="field m-0">
@@ -531,7 +653,7 @@ function ReleasesSection({ agentId }: { agentId: number }) {
           />
         </div>
         <div className="field m-0">
-          <label htmlFor="release-cutoff">Training cut-off</label>
+          <label htmlFor="release-cutoff">Training cut-off ({LOCAL_TZ})</label>
           <input
             id="release-cutoff"
             type="datetime-local"

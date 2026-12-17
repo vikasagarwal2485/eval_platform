@@ -131,6 +131,42 @@ def test_the_route_is_asked_of_the_platform_and_the_classification_goes_to_the_c
     assert end["llm_calls"] == 0  # the platform made the classification and routing calls, under the control plane
 
 
+def test_a_qa_route_spawns_the_chatbot_script_with_the_qa_agents_own_credentials(monkeypatch):
+    """A `qa` target (support / knowledge base) is the chatbot script registered as kind qa: it is started with the
+    qa agent's credentials, never the chatbot target's."""
+    route = {**CHATBOT, "target_kind": "qa", "target_agent": "support-qa", "intent": "support"}
+    received: list = []
+    captured = {}
+    monkeypatch.setattr(router_agent, "whoami", lambda url, token: {"name": "support-qa"})
+
+    def fake_spawn_chatbot(problem, **kw):
+        captured.update(kw)
+        return "Your order ships tomorrow."
+
+    monkeypatch.setattr(router_agent, "spawn_chatbot_agent", fake_spawn_chatbot)
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform(received, route)),
+                         flush_interval_s=0.02)
+    final = router_agent.solve_one(client, "s1", "http://gateway.local", "Where is my order?",
+                                   platform_url="http://platform.local", chatbot_agent_token="ct",
+                                   chatbot_agent_gateway_key="cg", qa_agent_token="qt", qa_agent_gateway_key="qg")
+    client.close(timeout_s=2.0)
+    assert final == "Your order ships tomorrow."
+    assert captured["chatbot_agent_token"] == "qt" and captured["chatbot_agent_gateway_key"] == "qg"
+
+
+def test_a_qa_route_without_a_token_fails_visibly(monkeypatch):
+    route = {**CHATBOT, "target_kind": "qa"}
+    received: list = []
+    client = AgentClient("http://platform.local", "tok", transport=httpx.MockTransport(_platform(received, route)),
+                         flush_interval_s=0.02)
+    try:
+        with pytest.raises(RuntimeError, match="qa.*--qa-agent-token"):
+            router_agent.solve_one(client, "s1", "http://gateway.local", "Where is my order?",
+                                   platform_url="http://platform.local", chatbot_agent_token="ct")
+    finally:
+        client.close(timeout_s=2.0)
+
+
 def test_a_handoff_turn_records_the_route_and_the_handoff_spans_in_order(monkeypatch):
     exp, provider = _tracer()
     final, received = _run_turn(monkeypatch, REASONING, tracer_provider=provider,
@@ -267,6 +303,45 @@ def test_hand_off_credentials_go_through_the_environment_not_the_command_line(mo
     router_agent.spawn_reasoning_agent("q", platform_url="http://p", reasoning_agent_token="SECRET-T2",
                                        gateway_url="http://g", reasoning_agent_gateway_key="SECRET-K2")
     assert not any("SECRET" in part for part in seen["cmd"]) and seen["env"]["EVAL_GATEWAY_KEY"] == "SECRET-K2"
+
+
+def _capture(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"], seen["env"] = cmd, kw["env"]
+        return type("R", (), {"returncode": 0, "stdout": "ok\n", "stderr": ""})()
+
+    monkeypatch.setattr(router_agent.subprocess, "run", fake_run)
+    return seen
+
+
+def test_a_hand_off_child_gets_its_own_test_grant_never_the_routers(monkeypatch):
+    """add-external-test-run-ledger (spec `reference-agents`): each child presents the grant issued for its kind."""
+    monkeypatch.setenv("EVAL_TEST_GRANT", "ROUTER-GRANT")
+    monkeypatch.setenv("EVAL_REASONING_AGENT_TEST_GRANT", "REASONING-GRANT")
+    monkeypatch.setenv("EVAL_QA_AGENT_TEST_GRANT", "QA-GRANT")
+    seen = _capture(monkeypatch)
+    router_agent.spawn_reasoning_agent("q", platform_url="http://p", reasoning_agent_token="t",
+                                       gateway_url="http://g", reasoning_agent_gateway_key="k")
+    env = seen["env"]
+    assert env["EVAL_TEST_GRANT"] == "REASONING-GRANT"
+    assert "ROUTER-GRANT" not in env.values() and "QA-GRANT" not in env.values()
+    assert not any("GRANT" in part for part in seen["cmd"])
+    router_agent.spawn_chatbot_agent("q", platform_url="http://p", chatbot_agent_token="t", target_kind="qa")
+    assert seen["env"]["EVAL_TEST_GRANT"] == "QA-GRANT"
+    # no grant issued for the chatbot kind: the child gets none, not the router's
+    router_agent.spawn_chatbot_agent("q", platform_url="http://p", chatbot_agent_token="t")
+    assert "EVAL_TEST_GRANT" not in seen["env"]
+
+
+def test_a_terminal_run_passes_no_grant(monkeypatch):
+    for var in ("EVAL_TEST_GRANT", *router_agent.HANDOFF_TEST_GRANT_ENV.values()):
+        monkeypatch.delenv(var, raising=False)
+    seen = _capture(monkeypatch)
+    router_agent.spawn_reasoning_agent("q", platform_url="http://p", reasoning_agent_token="t",
+                                       gateway_url="http://g", reasoning_agent_gateway_key="k")
+    assert not any("GRANT" in k for k in seen["env"])
 
 
 # ------------------------------------------------------------------ CLI and playground flags

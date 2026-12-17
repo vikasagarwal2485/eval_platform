@@ -26,6 +26,14 @@ def utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def iso_utc(dt: datetime | None) -> str | None:
+    """ISO 8601 with its UTC offset. SQLite hands a `DateTime(timezone=True)` back naive (it stores UTC), and a time
+    sent without an offset is read by a browser as its own local time - so a naive value is marked as UTC."""
+    if dt is None:
+        return None
+    return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).isoformat()
+
+
 class ModelSnapshot(Base):
     """Immutable record of a model artifact as seen at run time."""
 
@@ -330,6 +338,10 @@ class Agent(Base):
     # D8: an external router's platform-held control key (encrypted), used only by `/api/control/v1/route` to run the
     # catalog routing calls on its behalf - never handed to the agent or a spawned process.
     control_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # add-external-agent-policy-specs (design.md D5): the staged governance revision's policy fallbacks that differ
+    # from the live ones - `{"revision": n, "fallbacks": {key: ref}}` - each synced to a candidate gateway group
+    # `<slug>__<key>__policy__r<n>` so a test run under the staged revision can be substituted to it.
+    staged_policy_fallbacks: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
     sessions: Mapped[list[AgentSession]] = relationship(back_populates="agent", cascade="all, delete-orphan")
     turns: Mapped[list[AgentTurn]] = relationship(back_populates="agent", cascade="all, delete-orphan")
@@ -390,6 +402,15 @@ class AgentTurn(Base):
     # add-shared-control-plane (design.md D7): none | governed | partial | ungoverned, set when the turn ends
     governance: Mapped[str | None] = mapped_column(String(20), nullable=True)
     governance_detail: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # add-external-agent-policy-specs (design.md D6): `test` for a turn reported under a platform-issued test grant
+    # or marker (a Test console run) - never evaluated, labelled or counted in live statistics - and the governance
+    # revision an external turn ran under.
+    traffic: Mapped[str] = mapped_column(String(10), default="live", server_default="live")
+    governance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # add-external-test-run-ledger (D2): the valid test grant this turn was reported under - its run's link
+    test_grant_id: Mapped[int | None] = mapped_column(
+        ForeignKey("control_test_grant.id", ondelete="SET NULL"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     agent: Mapped[Agent] = relationship(back_populates="turns")
@@ -705,6 +726,10 @@ class ControlDecision(Base):
     baseline_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     cost: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # add-external-agent-policy-specs: the external agent's governance revision the decision was made under, and
+    # whether a test grant selected it (`valid`) or was refused (`rejected`); None when none was presented.
+    governance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    test_grant: Mapped[str | None] = mapped_column(String(10), nullable=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -731,9 +756,60 @@ class ControlTurnUsage(Base):
     agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"))
     turn_external_id: Mapped[str] = mapped_column(String(200))
     llm_calls: Mapped[int] = mapped_column(Integer, default=0)
+    tool_calls: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     cost: Mapped[float] = mapped_column(Float, default=0.0)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ControlTestGrant(Base):
+    """A platform-issued, short-lived grant for one Test console spawn of an external agent (add-external-agent-
+    policy-specs D4). Only a call carrying a valid grant is decided under `revision_id` (the staged revision); a
+    grant with no revision is the live-mode test marker, which only marks the turn as test traffic. The token is
+    stored hashed and is never returned after issuance."""
+
+    __tablename__ = "control_test_grant"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    revision_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # add-external-test-run-ledger: the run this grant was issued for (a router's run owns its hand-off grants too)
+    test_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("external_test_run.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    # test | live: a live-revision Test console run without an instructions override is live traffic (D9)
+    traffic: Mapped[str] = mapped_column(String(10), default="test", server_default="test")
+
+
+class ExternalTestRun(Base):
+    """One Test console run of an external agent (add-external-test-run-ledger D1): a spawn of its script, which
+    reports zero or more turns - its own and, for a router, its hand-off children's - linked through the run's
+    grants. Written `running` before the spawn and completed when it returns."""
+
+    __tablename__ = "external_test_run"
+    __table_args__ = (Index("ix_external_test_run_agent_started", "agent_id", "started_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"))
+    actor: Mapped[str] = mapped_column(String(200), default="unknown")
+    requested_revision: Mapped[str] = mapped_column(String(10))  # live | staged
+    traffic: Mapped[str] = mapped_column(String(10), default="test", server_default="test")  # test | live
+    revision_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    governance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    input: Mapped[str] = mapped_column(Text, default="")
+    system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    skills: Mapped[list] = mapped_column(JSON, default=list)
+    # running | ok | error | timeout | spawn_failed | abandoned
+    status: Mapped[str] = mapped_column(String(20), default="running")
+    returncode: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    stderr: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 # ------------------------------------------------------------------ add-classifier-improvement-loop (design.md D5)
@@ -880,3 +956,56 @@ class HarnessClassifierRelease(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     promoted_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
     promoted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class HarnessSuiteBatch(Base):
+    """A suite batch: test suites replayed through one hosted agent, one suite (batch) after another and one case at
+    a time, in `live` (the active revision; recorded, evaluated and labelled like any turn) or `test` mode (the staged
+    revision; ledger only)."""
+
+    __tablename__ = "harness_suite_batch"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    mode: Mapped[str] = mapped_column(String(10), default="live")
+    suite_ids: Mapped[list] = mapped_column(JSON, default=list)  # in run order
+    format_prompts: Mapped[bool] = mapped_column(Boolean, default=True)
+    # pending | running | done | cancelled | error | interrupted
+    status: Mapped[str] = mapped_column(String(20), default="pending")
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    total: Mapped[int] = mapped_column(Integer, default=0)
+    completed: Mapped[int] = mapped_column(Integer, default=0)
+    current_suite_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str] = mapped_column(String(200), default="unknown")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    cases: Mapped[list[HarnessSuiteBatchCase]] = relationship(
+        back_populates="batch", cascade="all, delete-orphan", passive_deletes=True,
+        order_by="HarnessSuiteBatchCase.id",
+    )
+
+
+class HarnessSuiteBatchCase(Base):
+    """One replayed case of a suite batch, with its deterministic score when the case allows one."""
+
+    __tablename__ = "harness_suite_batch_case"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    batch_id: Mapped[int] = mapped_column(ForeignKey("harness_suite_batch.id", ondelete="CASCADE"), index=True)
+    suite_id: Mapped[int | None] = mapped_column(ForeignKey("suite.id", ondelete="SET NULL"), nullable=True)
+    case_id: Mapped[int | None] = mapped_column(ForeignKey("test_case.id", ondelete="SET NULL"), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    category: Mapped[str] = mapped_column(String(20))
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    turn_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    status: Mapped[str] = mapped_column(String(20))  # the run's status, or `rejected`
+    result: Mapped[str] = mapped_column(String(20), default="unscored")  # passed | failed | unscored
+    score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    outcome: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    latency_ms: Mapped[float | None] = mapped_column(Float, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    batch: Mapped[HarnessSuiteBatch] = relationship(back_populates="cases")

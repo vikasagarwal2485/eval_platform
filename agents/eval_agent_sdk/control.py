@@ -20,11 +20,14 @@ carries its decision id.
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+
+from eval_agent_sdk.tracing import redactions_header
 
 KNOWN_CODES = ("provider_not_allowed", "policy", "budget_exceeded", "unmanaged_key", "group_not_owned",
                "control_plane_unavailable", "connector_not_allowed", "connector_allowlist", "org_connectors")
@@ -42,10 +45,21 @@ class ControlUnavailable(RuntimeError):
     """The control plane could not decide, so the call was not sent."""
 
 
+TEST_GRANT_ENV = "EVAL_TEST_GRANT"
+TEST_GRANT_HEADER = "x-eval-test-grant"
+
+
+def test_grant_headers() -> dict[str, str]:
+    """add-external-agent-policy-specs (D4): a Test console spawn's platform-issued grant, from the environment the
+    platform spawned this process with (inherited by its hand-off children). The platform alone checks it."""
+    grant = os.environ.get(TEST_GRANT_ENV)
+    return {TEST_GRANT_HEADER: grant} if grant else {}
+
+
 def control_headers(turn=None, *, data_classification: str | None = None, route_id: Any = None) -> dict[str, str]:
     """The headers the gateway's control guard reads (design.md D3). `turn` supplies its ids, and any classification
-    or route id it carries; explicit arguments override them."""
-    out: dict[str, str] = {}
+    or route id it carries; explicit arguments override them. A Test console spawn's grant is included."""
+    out: dict[str, str] = dict(test_grant_headers())
     if turn is not None:
         out["x-eval-turn-id"] = str(turn.turn_id)
         out["x-eval-session-id"] = str(turn.session_id)
@@ -56,6 +70,20 @@ def control_headers(turn=None, *, data_classification: str | None = None, route_
     if route_id is not None:
         out["x-eval-route-id"] = str(route_id)
     return out
+
+
+def trace_headers(turn=None) -> dict[str, str]:
+    """W3C `traceparent` for the turn's own trace (add-external-agent-policy-specs D11), so the gateway's span of this
+    call - the messages as forwarded, after any redaction - lands in the agent's trace under its root span. Empty
+    when the turn has no live trace (tracing off)."""
+    ctx = getattr(turn, "_root_ctx", None) if turn is not None else None
+    if ctx is None:
+        return {}
+    from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+    carrier: dict[str, str] = {}
+    TraceContextTextMapPropagator().inject(carrier, context=ctx)
+    return carrier
 
 
 def _is_control_refusal(resp: httpx.Response) -> bool:
@@ -117,7 +145,7 @@ class GovernedModels:
         `ControlUnavailable` or `httpx.HTTPError`; a successful call is recorded on `turn` (when given)."""
         body = {"model": self.group(key), "messages": messages, **params}
         headers = {"Authorization": f"Bearer {self._key}",
-                   **control_headers(turn, data_classification=data_classification)}
+                   **control_headers(turn, data_classification=data_classification), **trace_headers(turn)}
         started = _now_iso()
         t0 = time.monotonic()
         resp = self._client.post(f"{self._url}/chat/completions", json=body, headers=headers)
@@ -160,8 +188,14 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+# The platform decides a route by running the task catalog - a classifier call and, when a head is not confident
+# enough, a model call through the gateway (a cold local model can take tens of seconds) - and a connector tool can
+# be slow too, so neither shares the event client's short timeout.
+CONTROL_TIMEOUT_S = 180.0
+
+
 def route(client: httpx.Client, platform_url: str, token: str, text: str, *, turn=None,
-          data_classification: str | None = None) -> dict:
+          data_classification: str | None = None, timeout_s: float = CONTROL_TIMEOUT_S) -> dict:
     """The shared task catalog's route for `text` (D8). Sets `turn.data_classification` and `turn.route_id` so the
     router can pass both to the agent it hands off to. Raises `ControlDenied` on a refusal."""
     body: dict[str, Any] = {"text": text}
@@ -170,7 +204,7 @@ def route(client: httpx.Client, platform_url: str, token: str, text: str, *, tur
     if data_classification:
         body["data_classification"] = data_classification
     resp = client.post(f"{platform_url.rstrip('/')}/api/control/v1/route", json=body,
-                       headers={"Authorization": f"Bearer {token}"})
+                       headers={"Authorization": f"Bearer {token}", **test_grant_headers()}, timeout=timeout_s)
     if resp.status_code >= 400:
         code, reason, decision_id, classification = _error_detail(resp)
         raise ControlDenied(code, reason, decision_id, classification)
@@ -191,7 +225,8 @@ def tool(client: httpx.Client, platform_url: str, token: str, connector: str, na
         body["turn_id"] = turn.turn_id
     started = _now_iso()
     resp = client.post(f"{platform_url.rstrip('/')}/api/control/v1/connectors/{connector}/tools/{name}", json=body,
-                       headers={"Authorization": f"Bearer {token}"})
+                       timeout=CONTROL_TIMEOUT_S,
+                       headers={"Authorization": f"Bearer {token}", **test_grant_headers()})
     span_name = f"{connector}.{name}"
     if resp.status_code >= 400:
         code, reason, decision_id, _ = _error_detail(resp)
@@ -204,7 +239,8 @@ def tool(client: httpx.Client, platform_url: str, token: str, connector: str, na
     if turn is not None and record:
         turn.tool_call(name=span_name, args=arguments, result=out["result"], started_at=started,
                        tool_type="extension", control={"connector": connector, "x-eval-decision": out.get("decision") or "allow",
-                                "x-eval-decision-id": out.get("decision_id")})
+                                "x-eval-decision-id": out.get("decision_id"),
+                                "x-eval-policy-redactions": redactions_header(out.get("redactions"))})
     return out["result"]
 
 
@@ -212,6 +248,6 @@ def connector_tools(client: httpx.Client, platform_url: str, token: str) -> list
     """The connector tools this agent may call, `[{"connector", "tool", "description", "input_schema"}]` (D10).
     Raises `httpx.HTTPError` when the platform does not answer."""
     resp = client.get(f"{platform_url.rstrip('/')}/api/control/v1/connectors",
-                      headers={"Authorization": f"Bearer {token}"})
+                      headers={"Authorization": f"Bearer {token}", **test_grant_headers()})
     resp.raise_for_status()
     return resp.json()["tools"]

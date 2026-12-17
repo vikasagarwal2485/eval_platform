@@ -37,7 +37,8 @@ def test_existing_agents_read_back_as_external(tmp_path):
     command.upgrade(cfg, "head")
     with eng.connect() as conn:
         row = conn.execute(text("SELECT runtime, active_revision_id FROM agent WHERE id = 1")).one()
-    assert tuple(row) == ("external", None)
+    # add-external-agent-policy-specs (migration 0031): an external agent now has an active governance revision 1
+    assert row[0] == "external" and row[1] is not None
     assert HARNESS_TABLES <= set(inspect(eng).get_table_names())
 
 

@@ -32,26 +32,59 @@ class IngestOutcome:
         return {"accepted": self.accepted, "duplicates": self.duplicates, "rejected": self.rejected}
 
 
-def apply_ingest_events(session: Session, hub: EventHub, agent: Agent, events: list) -> IngestOutcome:
+def _traffic(session: Session, agent: Agent, test_grant: str | None) -> tuple[str, int | None, int | None]:
+    """add-external-agent-policy-specs D6: `("test", staged-or-active revision)` for a batch carrying a valid test
+    grant (or live-mode marker) for `agent`, otherwise `("live", active revision)`. A hosted agent's turns carry no
+    governance revision (its runs record their spec revision); an invalid grant is simply live traffic. The third value
+    is the valid grant's id, which links the turn to its external test run (add-external-test-run-ledger D2)."""
+    if (agent.runtime or "external") == "hosted":
+        return "live", None, None
+    from app.control import governance_spec
+
+    resolved = governance_spec.resolve(session, agent, test_grant)
+    return ("test" if resolved.test else "live"), resolved.revision, resolved.grant_id
+
+
+def apply_ingest_events(session: Session, hub: EventHub, agent: Agent, events: list, *,
+                        test_grant: str | None = None) -> IngestOutcome:
     """Validates and applies one batch of `turn.start`/`turn.end` events for `agent`. Raises
     `UnsupportedSchemaVersion` (whole batch) or `ValueError` (batch too large) exactly as `validate_batch` does;
-    a malformed single event is reported in `rejected`. Does not commit - the caller owns the transaction."""
+    a malformed single event is reported in `rejected`. Does not commit - the caller owns the transaction.
+
+    `test_grant` (add-external-agent-policy-specs): a Test console spawn's grant. Its turns are test traffic - stored
+    with the revision they ran under, never queued for evaluation and published as `test_turn_*` events, which the
+    live feed does not show."""
     result = validate_batch(events)
     outcome = IngestOutcome(rejected=[r.model_dump() for r in result.rejected])
     channel = agent_channel(agent.id)
+    traffic, revision, grant_id = _traffic(session, agent, test_grant) if result.accepted else ("live", None, None)
+    prefix = "test_" if traffic == "test" else ""
     for event, was_truncated in zip(result.accepted, result.was_truncated, strict=True):
         sess_row = repo.get_or_create_agent_session(session, agent, event.session_id)
         turn = repo.get_or_create_turn(session, agent, sess_row, event.turn_id)
+        if traffic == "test":
+            turn.traffic = "test"  # a turn once reported under a grant stays test traffic
+        if turn.test_grant_id is None and grant_id is not None:
+            # its Test console run - a live-revision run's turns too, which stay live traffic (D9)
+            turn.test_grant_id = grant_id
+        if turn.governance_revision is None and revision is not None:
+            turn.governance_revision = revision
         outcome.turns.append(turn)
         if isinstance(event, TurnStartEvent):
             dup = repo.apply_turn_start(session, turn, event, was_truncated=was_truncated)
             if not dup:
-                hub.publish(channel, "turn_started", {"turn_id": turn.id, "input": turn.input})
+                hub.publish(channel, f"{prefix}turn_started", {"turn_id": turn.id, "input": turn.input,
+                                                               "traffic": turn.traffic})
         elif isinstance(event, TurnEndEvent):
             dup = repo.apply_turn_end(session, turn, event, was_truncated=was_truncated)
             if not dup:
-                hub.publish(channel, "turn_finished", {"turn_id": turn.id, "status": turn.status})
-                if turn.status == "ok":
+                # D8: the audit-only `output` check - never rejects or delays the event
+                from app.control.output_audit import audit_output
+
+                audit_output(session, agent, turn)
+                hub.publish(channel, f"{prefix}turn_finished", {"turn_id": turn.id, "status": turn.status,
+                                                                "traffic": turn.traffic})
+                if turn.status == "ok" and turn.traffic != "test":
                     repo.maybe_queue_evaluation(session, agent, turn)
         else:  # pragma: no cover - validate_batch only yields the two known types
             dup = True

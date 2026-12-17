@@ -1,0 +1,167 @@
+name: Starter suite - high complexity
+description: >-
+  Built-in suite of multi-step, ambiguous or tightly constrained requests across four scenarios -
+  classification, reasoning, question answering (qa) and generation. Every case is tagged with its
+  scenario and `difficulty:0.8`, so a router should send them to its stronger tiers. Read-only;
+  duplicate it to customise. QA cases are reasoning cases with a short exact answer, tagged `qa`.
+cases:
+  # ---------------------------------------------------------------- classification
+  - category: classification
+    title: High - sarcastic sentiment
+    prompt: >-
+      Classify the sentiment of this review: Oh great, another software update that wiped all my
+      settings. Just what I needed this morning.
+    labels: [positive, negative, neutral]
+    expected: negative
+    tags: [classification, sentiment, sarcasm, "difficulty:0.8"]
+  - category: classification
+    title: High - hedged neutral sentiment
+    prompt: >-
+      Classify the sentiment of this review: I can't say the hotel was bad, but I wouldn't go out of my
+      way to stay there again - it was simply unremarkable.
+    labels: [positive, negative, neutral]
+    expected: neutral
+    tags: [classification, sentiment, "difficulty:0.8"]
+  - category: classification
+    title: High - phishing without obvious markers
+    prompt: >-
+      Is this message spam? Dear customer, we noticed unusual sign-in activity on your account. To
+      avoid suspension, verify your identity within 24 hours at secure-account-check.net/login.
+    labels: [spam, not_spam]
+    expected: spam
+    tags: [classification, spam, phishing, "difficulty:0.8"]
+  - category: classification
+    title: High - support intent with a distractor
+    prompt: >-
+      What is the customer's intent: I was charged twice last month even though I cancelled back in
+      March. I don't want to cancel again - I just want the duplicate charge refunded.
+    labels: [cancel_subscription, billing_question, technical_support, general_inquiry]
+    expected: billing_question
+    tags: [classification, intent, "difficulty:0.8"]
+  - category: classification
+    title: High - topic, world affairs
+    prompt: >-
+      What is the topic of this headline: Negotiators from both countries signed a ceasefire agreement
+      in Geneva after three weeks of talks mediated by the United Nations.
+    labels: [sports, business, sci_tech, world]
+    expected: world
+    tags: [classification, topic, "difficulty:0.8"]
+  # ---------------------------------------------------------------- reasoning
+  - category: reasoning
+    title: High - successive percentages
+    prompt: >-
+      A store raises a price by 20% and later lowers the new price by 20%. If the original price was
+      $50, what is the final price in dollars?
+    comparison: numeric
+    expected: "48"
+    tags: [reasoning, percentages, trick, "difficulty:0.8"]
+  - category: reasoning
+    title: High - inclusion-exclusion
+    prompt: "How many positive integers less than 100 are divisible by 3 or by 5?"
+    comparison: numeric
+    expected: "46"
+    tags: [reasoning, counting, "difficulty:0.8"]
+  - category: reasoning
+    title: High - work rates
+    prompt: >-
+      One pipe fills a tank in 6 hours and a second pipe fills it in 3 hours. Working together, how
+      many hours do they take to fill the tank?
+    comparison: numeric
+    expected: "2"
+    tags: [reasoning, rates, "difficulty:0.8"]
+  - category: reasoning
+    title: High - geometric sequence
+    prompt: "A sequence starts 2, 6, 18, 54, ... Each term is a fixed multiple of the one before. What is the 7th term?"
+    comparison: numeric
+    expected: "1458"
+    tags: [reasoning, sequences, "difficulty:0.8"]
+  - category: reasoning
+    title: High - linear system
+    prompt: "Solve the system 2x + 3y = 12 and x - y = 1. What is x + y?"
+    comparison: numeric
+    expected: "5"
+    tags: [reasoning, algebra, "difficulty:0.8"]
+  - category: reasoning
+    title: High - dice probability
+    prompt: >-
+      Two fair six-sided dice are rolled. What is the probability that their sum is 7? Give the answer
+      as a decimal.
+    comparison: numeric
+    tolerance: 0.001
+    expected: "0.1667"
+    tags: [reasoning, probability, "difficulty:0.8"]
+  - category: reasoning
+    title: High - ordering puzzle
+    prompt: >-
+      Alice is taller than Bob. Carol is shorter than Bob. Dave is taller than Alice. Who is the
+      shortest of the four? Answer with the name only.
+    expected: Carol
+    tags: [reasoning, logic, "difficulty:0.8"]
+  # ---------------------------------------------------------------- qa
+  - category: reasoning
+    title: High QA - electronegativity
+    prompt: "Which chemical element has the highest electronegativity on the Pauling scale?"
+    expected: fluorine
+    tags: [qa, science, "difficulty:0.8"]
+  - category: reasoning
+    title: High QA - Berlin Wall
+    prompt: "In which year did the Berlin Wall fall?"
+    comparison: numeric
+    expected: "1989"
+    tags: [qa, history, "difficulty:0.8"]
+  - category: reasoning
+    title: High QA - atmosphere
+    prompt: "Which gas makes up about 78% of Earth's atmosphere by volume?"
+    expected: nitrogen
+    tags: [qa, science, "difficulty:0.8"]
+  - category: reasoning
+    title: High QA - speed of light
+    prompt: "What is the speed of light in a vacuum, in kilometres per second, rounded to the nearest thousand?"
+    comparison: numeric
+    expected: "300000"
+    tags: [qa, physics, "difficulty:0.8"]
+  - category: reasoning
+    title: High QA - longest coastline
+    prompt: "Which country has the longest coastline in the world?"
+    expected: Canada
+    tags: [qa, geography, "difficulty:0.8"]
+  # ---------------------------------------------------------------- generation
+  - category: generation
+    title: High - one concept, two audiences
+    prompt: >-
+      Explain what a hash table is in two short paragraphs: the first for a ten-year-old, the second
+      for a software engineer (mention hashing, collisions and average lookup time).
+    constraints:
+      max_words: 220
+      required_keywords: [collision]
+    rubric:
+      - {name: Accuracy, description: Technically correct for both audiences}
+      - {name: Audience fit, description: The first paragraph is simple and the second is precise}
+      - {name: Completeness, description: Covers hashing, collisions and average lookup time}
+    tags: [generation, explanation, "difficulty:0.8"]
+  - category: generation
+    title: High - structured status update
+    prompt: >-
+      Write a project status update email for stakeholders with three headed sections - Progress,
+      Risks and Next steps. Include one concrete risk together with how it will be mitigated.
+    constraints:
+      max_words: 220
+      required_keywords: [risk, next steps]
+    rubric:
+      - {name: Structure, description: Has the three requested headed sections}
+      - {name: Completeness, description: Names a concrete risk and a credible mitigation}
+      - {name: Tone, description: Professional and suitable for stakeholders}
+    tags: [generation, business-writing, "difficulty:0.8"]
+  - category: generation
+    title: High - argue and answer an objection
+    prompt: >-
+      In 100 to 150 words, argue why a five-person software company should adopt mandatory code
+      review, and answer the objection that it slows the team down.
+    constraints:
+      min_words: 100
+      max_words: 150
+    rubric:
+      - {name: Persuasiveness, description: Gives convincing, specific reasons}
+      - {name: Objection handling, description: Addresses the slowdown objection directly and credibly}
+      - {name: Fluency, description: Natural, well-organised prose}
+    tags: [generation, persuasion, "difficulty:0.8"]

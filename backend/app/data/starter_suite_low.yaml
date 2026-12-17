@@ -1,0 +1,110 @@
+name: Starter suite - low complexity
+description: >-
+  Built-in suite of short, single-step requests across four scenarios - classification, reasoning,
+  question answering (qa) and generation. Every case is tagged with its scenario and `difficulty:0.2`,
+  so a router should send them to its cheaper tiers. Read-only; duplicate it to customise.
+  QA cases are reasoning cases with a short exact answer, tagged `qa`.
+cases:
+  # ---------------------------------------------------------------- classification
+  - category: classification
+    title: Low - sentiment, positive
+    prompt: "Classify the sentiment of this review: I love this mug, it keeps my tea hot for hours."
+    labels: [positive, negative, neutral]
+    expected: positive
+    tags: [classification, sentiment, "difficulty:0.2"]
+  - category: classification
+    title: Low - spam, ordinary message
+    prompt: "Is this message spam? Hi Tom, are we still on for lunch tomorrow at noon?"
+    labels: [spam, not_spam]
+    expected: not_spam
+    tags: [classification, spam, "difficulty:0.2"]
+  - category: classification
+    title: Low - topic, sports
+    prompt: "What is the topic of this headline: The home team won the championship final 3-1 on Sunday."
+    labels: [sports, business, sci_tech, world]
+    expected: sports
+    tags: [classification, topic, "difficulty:0.2"]
+  - category: classification
+    title: Low - topic, sci/tech
+    prompt: "What is the topic of this headline: The new smartphone ships with a faster chip and a bigger battery."
+    labels: [sports, business, sci_tech, world]
+    expected: sci_tech
+    tags: [classification, topic, "difficulty:0.2"]
+  # ---------------------------------------------------------------- reasoning
+  - category: reasoning
+    title: Low - addition
+    prompt: "What is 7 + 8?"
+    comparison: numeric
+    expected: "15"
+    tags: [reasoning, arithmetic, "difficulty:0.2"]
+  - category: reasoning
+    title: Low - multiplication
+    prompt: "What is 12 multiplied by 4?"
+    comparison: numeric
+    expected: "48"
+    tags: [reasoning, arithmetic, "difficulty:0.2"]
+  - category: reasoning
+    title: Low - marbles
+    prompt: "Tom has 10 marbles and loses 3 of them. How many marbles does he have left?"
+    comparison: numeric
+    expected: "7"
+    tags: [reasoning, word-problem, "difficulty:0.2"]
+  - category: reasoning
+    title: Low - compare decimals
+    prompt: "Which number is larger, 0.5 or 0.45? Answer with the number."
+    comparison: numeric
+    expected: "0.5"
+    tags: [reasoning, comparison, "difficulty:0.2"]
+  # ---------------------------------------------------------------- qa
+  - category: reasoning
+    title: Low QA - capital of France
+    prompt: "What is the capital of France?"
+    expected: Paris
+    tags: [qa, geography, "difficulty:0.2"]
+  - category: reasoning
+    title: Low QA - days in a week
+    prompt: "How many days are there in a week?"
+    comparison: numeric
+    expected: "7"
+    tags: [qa, general-knowledge, "difficulty:0.2"]
+  - category: reasoning
+    title: Low QA - red planet
+    prompt: "Which planet is known as the Red Planet?"
+    expected: Mars
+    tags: [qa, science, "difficulty:0.2"]
+  - category: reasoning
+    title: Low QA - mixing colours
+    prompt: "Which colour do you get when you mix blue and yellow paint?"
+    expected: green
+    tags: [qa, general-knowledge, "difficulty:0.2"]
+  # ---------------------------------------------------------------- generation
+  - category: generation
+    title: Low - thank-you note
+    prompt: "Write a one-sentence thank-you note to a colleague who helped you move desks."
+    constraints:
+      max_words: 30
+    rubric:
+      - {name: Relevance, description: Thanks the colleague for helping move desks}
+      - {name: Tone, description: Warm and sincere}
+      - {name: Conciseness, description: A single short sentence}
+    tags: [generation, writing, "difficulty:0.2"]
+  - category: generation
+    title: Low - packing list
+    prompt: "Write a three-item packing list for a day at the beach."
+    constraints:
+      max_words: 30
+    rubric:
+      - {name: Relevance, description: Items suit a day at the beach}
+      - {name: Format, description: Exactly three items, as a list}
+    tags: [generation, lists, "difficulty:0.2"]
+  - category: generation
+    title: Low - bakery announcement
+    prompt: "Write a short social media post announcing a bakery's new blueberry muffin."
+    constraints:
+      max_words: 40
+      required_keywords: [blueberry]
+    rubric:
+      - {name: Relevance, description: Announces the new blueberry muffin}
+      - {name: Appeal, description: Makes the reader want to try it}
+      - {name: Fluency, description: Natural and grammatical}
+    tags: [generation, marketing, "difficulty:0.2"]

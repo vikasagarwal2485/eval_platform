@@ -133,3 +133,16 @@ def test_abandoned_sweep_leaves_fresh_open_turns(session):
     session.flush()
     assert repo.sweep_abandoned_turns(session) == []
     assert turn.status == "open"
+
+
+def test_a_router_turn_waiting_on_its_hand_off_is_not_abandoned_at_the_default(session):
+    """A router's turn stays open while the agent it handed off to answers, so it gets the longer router window."""
+    agent = _agent(session)
+    agent.kind = "router"
+    turn = _turn(session, agent)
+    turn.started_at = utcnow() - timedelta(seconds=700)
+    session.flush()
+    assert repo.sweep_abandoned_turns(session) == [] and turn.status == "open"
+    turn.started_at = utcnow() - timedelta(seconds=repo.ROUTER_ABANDON_AFTER_S + 5)
+    session.flush()
+    assert [t.id for t in repo.sweep_abandoned_turns(session)] == [turn.id]

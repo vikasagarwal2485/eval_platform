@@ -113,7 +113,8 @@ async def classify_with(ctx: RunContext, slot: str, *, span_kind: str) -> dict:
     attrs = {**(result.harness_attributes or {}), **_classify_attributes(cat, sig, span_kind)}
     ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
                           prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                          kind=span_kind, attributes=attrs or None, started_at=started)
+                          kind=span_kind, attributes=attrs or None, started_at=started,
+                          input_messages=result.sent_messages)
     return sig
 
 
@@ -157,7 +158,8 @@ async def _complete(ctx: RunContext, driver: RouterDriver, sig: dict) -> dict:
                                              retry_prompt=retry)
     ctx.recorder.llm_call(model=result.model, output=json.dumps((call or {}).get("args") or {}),
                           prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-                          kind="routing", attributes=result.harness_attributes or None, started_at=started)
+                          kind="routing", attributes=result.harness_attributes or None, started_at=started,
+                          input_messages=result.sent_messages)
     if call is None:
         if "intent" in missing:
             snippet = (result.content or "").strip()[:300]

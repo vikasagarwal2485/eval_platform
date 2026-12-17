@@ -74,10 +74,11 @@ def agent_status(session: Session, agent: Agent) -> dict:
     since = utcnow() - STATUS_WINDOW
     rows = session.execute(select(AgentTurn.governance, func.count()).where(
         AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since, AgentTurn.governance.is_not(None),
+        AgentTurn.traffic == "live",  # add-external-agent-policy-specs: Test console turns do not count
     ).group_by(AgentTurn.governance)).all()
     counts = {g: n for g, n in rows}
     total = session.scalar(select(func.count()).select_from(AgentTurn).where(
-        AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since)) or 0
+        AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since, AgentTurn.traffic == "live")) or 0
     would_deny = session.scalar(select(func.count()).select_from(ControlDecision).where(
         ControlDecision.agent_id == agent.id, ControlDecision.ts >= since,
         ControlDecision.would_decision == "deny", ControlDecision.runtime != "evaluation")) or 0
@@ -92,7 +93,7 @@ def agent_status(session: Session, agent: Agent) -> dict:
     out = {"status": status, "turns": total, "by_governance": counts, "would_deny": would_deny}
     if status == "ungoverned":
         last = session.scalar(select(AgentTurn).where(
-            AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since,
+            AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since, AgentTurn.traffic == "live",
             AgentTurn.governance.in_(("ungoverned", "partial"))).order_by(AgentTurn.id.desc()).limit(1))
         if last is not None:
             out["last_ungoverned_turn"] = {"id": last.id, "turn_id": last.external_id, "governance": last.governance,

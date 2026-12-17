@@ -4,6 +4,7 @@ review queue, exports, health reports and classifier releases."""
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Request
@@ -94,6 +95,11 @@ async def put_loop(agent_id: int, body: LoopIn, request: Request, actor: str = D
 
 
 # ------------------------------------------------------------------ review queue and exports
+def _not_router(agent):
+    return _err(422, "not_catalog_router", f"'{agent.name}' is not a catalog router (a hosted one needs an active "
+                "revision of one, an external one a declared classification model)")
+
+
 def _catalog(session: Session, agent):
     from app.harness.catalog.store import current
     from app.harness.improvement.router import router_models
@@ -133,7 +139,7 @@ def resolve_item(agent_id: int, item_id: int, body: ResolveIn, actor: str = Depe
         return _err(404, "not_found", f"review item {item_id} not found for agent {agent_id}")
     cat, _, _ = _catalog(session, agent)
     if cat is None:
-        return _err(422, "not_catalog_router", f"'{agent.name}' has no active catalog router revision")
+        return _not_router(agent)
     try:
         review.resolve(session, item, cat, action=body.action, destination=body.destination, value=body.value,
                        actor=actor)
@@ -151,7 +157,7 @@ async def get_export(agent_id: int, request: Request, session: Session = Depends
     agent = repo.get_agent(session, agent_id)
     cat, row, models = _catalog(session, agent)
     if cat is None:
-        return _err(422, "not_catalog_router", f"'{agent.name}' has no active catalog router revision")
+        return _not_router(agent)
     taxonomy = (await taxonomy_hash(models.classifier_endpoint, transport=_transport(request))
                 if models.classifier_endpoint else None)
     return {**review.export(session, agent_id, cat), "catalog": {"name": row.name, "version": row.version},
@@ -182,7 +188,7 @@ def create_report(agent_id: int, actor: str = Depends(get_actor), session: Sessi
         return _err(409, "loop_not_configured", f"the improvement loop was never enabled for '{agent.name}'")
     cat, _, _ = _catalog(session, agent)
     if cat is None:
-        return _err(422, "not_catalog_router", f"'{agent.name}' has no active catalog router revision")
+        return _not_router(agent)
     row = health.produce(session, cfg, cat, trigger="manual", actor=actor)
     session.commit()
     return health.out(row)
@@ -195,6 +201,22 @@ class ReleaseIn(BaseModel):
     candidate_provider: str = Field(min_length=1, description="The custom-kind provider serving the candidate.")
     training_cutoff: datetime = Field(description="The cut-off of the training export the candidate was built from.")
     frozen_gold: dict | None = Field(default=None, description="The candidate's llms `route_eval` report.")
+    baseline_frozen_gold: dict | None = Field(default=None,
+                                              description="The current classifier's report, when no promoted release "
+                                                          "has one.")
+
+
+class EvaluateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    basis: Literal["fresh_gold", "frozen_gold", "both"] = Field(
+        default="both", description="The gates that decide the release: fresh gold, the frozen-gold reports, or both.")
+
+
+class FrozenGoldIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    frozen_gold: dict = Field(description="The candidate's llms `route_eval` report on the frozen gold set.")
     baseline_frozen_gold: dict | None = Field(default=None,
                                               description="The current classifier's report, when no promoted release "
                                                           "has one.")
@@ -234,7 +256,7 @@ async def register_release(agent_id: int, body: ReleaseIn, request: Request, act
     agent = repo.get_agent(session, agent_id)
     cat, _, _ = _catalog(session, agent)
     if cat is None:
-        return _err(422, "not_catalog_router", f"'{agent.name}' has no active catalog router revision")
+        return _not_router(agent)
     try:
         row = await release_mod.register(session, agent, cat, candidate_provider=body.candidate_provider,
                                          training_cutoff=body.training_cutoff, frozen_gold=body.frozen_gold,
@@ -247,8 +269,8 @@ async def register_release(agent_id: int, body: ReleaseIn, request: Request, act
 
 
 @router.post("/agents/{agent_id}/releases/{release_id}/evaluate")
-async def evaluate_release(agent_id: int, release_id: int, request: Request, actor: str = Depends(get_actor),
-                           session: Session = Depends(get_session)):
+async def evaluate_release(agent_id: int, release_id: int, request: Request, body: EvaluateIn | None = None,
+                           actor: str = Depends(get_actor), session: Session = Depends(get_session)):
     from app.harness import audit
     from app.harness.improvement import release as release_mod
 
@@ -261,13 +283,38 @@ async def evaluate_release(agent_id: int, release_id: int, request: Request, act
         return _err(422, "not_custom_classifier", f"'{agent.name}' does not route with a custom-kind classifier")
     if row.status in ("promoted", "superseded", "rolled_back"):
         return _err(409, "already_promoted", f"release {release_id} is {row.status}")
+    basis = body.basis if body else "both"
     try:
         await release_mod.evaluate(session, row, cat, current_endpoint=models.classifier_endpoint,
-                                   transport=_transport(request))
+                                   transport=_transport(request), basis=basis)
+    except release_mod.ReleaseRejected as exc:
+        return _err(exc.status, exc.code, exc.message)
     except httpx.HTTPError as exc:
         return _err(502, "classifier_failed", f"a classifier did not answer: {exc}")
     audit.record(session, actor=actor, action="classifier.evaluate", target_type="agent", target_id=agent_id,
-                 details={"release_id": row.id, "status": row.status, "recommended": row.recommended})
+                 details={"release_id": row.id, "status": row.status, "recommended": row.recommended,
+                          "basis": basis})
+    session.commit()
+    return release_mod.out(row)
+
+
+@router.put("/agents/{agent_id}/releases/{release_id}/frozen-gold")
+def attach_frozen_gold(agent_id: int, release_id: int, body: FrozenGoldIn, actor: str = Depends(get_actor),
+                       session: Session = Depends(get_session)):
+    """Attach (or replace) the llms `route_eval` reports a frozen-gold evaluation compares."""
+    from app.harness import audit
+    from app.harness.improvement import release as release_mod
+
+    repo.get_agent(session, agent_id)
+    row = _release(session, agent_id, release_id)
+    if row is None:
+        return _err(404, "not_found", f"release {release_id} not found for agent {agent_id}")
+    try:
+        release_mod.attach_frozen_gold(row, body.frozen_gold, body.baseline_frozen_gold)
+    except release_mod.ReleaseRejected as exc:
+        return _err(exc.status, exc.code, exc.message)
+    audit.record(session, actor=actor, action="classifier.frozen_gold", target_type="agent", target_id=agent_id,
+                 details={"release_id": row.id, "baseline": body.baseline_frozen_gold is not None})
     session.commit()
     return release_mod.out(row)
 

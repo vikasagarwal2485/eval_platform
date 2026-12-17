@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from app import repo
 from app.api.deps import get_actor, get_session
+from app.control import governance_spec
 from app.harness import audit, connectors, gate, governance, org_policy
 from app.harness.connectors import ConnectorConflict, ConnectorError, ConnectorIn, ConnectorTarget
 from app.harness.governance import GovernanceError
@@ -97,6 +98,10 @@ class InvokeBody(BaseModel):
     force_difficulty: float | None = Field(default=None, ge=0, le=1)
     # add-classification-aware-model-routing: a caller can make a request stricter, never looser than the agent's own.
     data_classification: Literal["public", "internal", "confidential", "restricted"] | None = None
+    # Test console: try another system prompt / skills on the chosen revision. The run is then test traffic (recorded
+    # in the run ledger only, never evaluated), even on the active revision.
+    system_prompt: str | None = Field(default=None, max_length=20_000)
+    skills: list[str] | None = None
 
 
 class OrgPolicyBody(BaseModel):
@@ -255,8 +260,11 @@ def get_revision(agent_id: int, number: int, session: Session = Depends(get_sess
 def create_revision(agent_id: int, body: RevisionBody, response: Response, actor: str = Depends(get_actor),
                     session: Session = Depends(get_session)):
     try:
-        agent = governance.get_hosted_agent(session, agent_id)
-        rev, created = governance.create_revision(session, agent, body.spec, actor=actor, note=body.note)
+        agent = repo.get_agent(session, agent_id)
+        if governance_spec.is_external(agent):  # add-external-agent-policy-specs: a governance spec revision
+            rev, created = governance_spec.create_revision(session, agent, body.spec, actor=actor, note=body.note)
+        else:
+            rev, created = governance.create_revision(session, agent, body.spec, actor=actor, note=body.note)
     except GovernanceError as exc:
         return _gov(exc)
     except SpecInvalid as exc:
@@ -265,9 +273,36 @@ def create_revision(agent_id: int, body: RevisionBody, response: Response, actor
     return {**governance.revision_out(rev), "created": created}
 
 
+def _external_lifecycle(agent, number: int, settings, actor: str, session: Session, op: str,
+                        provider_acks: list[str] | None):
+    """add-external-agent-policy-specs: an external agent's governance revisions - no evaluation gate."""
+    try:
+        if op in ("stage", "unstage"):
+            fn = governance_spec.stage if op == "stage" else governance_spec.unstage
+            kwargs = {"provider_acks": provider_acks} if op == "stage" else {}
+            rev, extra = fn(session, agent, number, actor=actor, settings=settings, **kwargs)
+            return {**governance.revision_out(rev, with_spec=False), **extra}
+        fn = governance_spec.promote if op == "promote" else governance_spec.rollback
+        result = fn(session, agent, number, actor=actor, settings=settings, provider_acks=provider_acks)
+    except governance_spec.ExternalGovernanceError as exc:
+        return _err(exc.http_status, exc.code, exc.message)
+    except repo.AckRequired as exc:
+        session.rollback()
+        return _err(422, "ack_required", str(exc), provider=exc.provider)
+    return {"status": "promoted" if op == "promote" else "rolled_back",
+            "revision": governance.revision_out(result["revision"], with_spec=False),
+            "gateway_sync": result.get("gateway_sync"), "gateway_key_mint": result.get("gateway_key_mint")}
+
+
 def _lifecycle(agent_id: int, number: int, request: Request, actor: str, session: Session, op: str,
                gate_requested: bool = False, provider_acks: list[str] | None = None):
     settings = request.app.state.settings
+    target = repo.get_agent(session, agent_id)
+    if governance_spec.is_external(target):
+        if gate_requested:
+            return _err(422, "gate_not_supported", "an external agent's governance revision is promoted without an "
+                        "evaluation gate")
+        return _external_lifecycle(target, number, settings, actor, session, op, provider_acks)
     try:
         agent = governance.get_hosted_agent(session, agent_id)
         if op == "stage":
@@ -329,6 +364,24 @@ def rollback_revision(agent_id: int, number: int, request: Request, body: AckBod
                       provider_acks=body.provider_acks if body else None)
 
 
+class GovernanceSpecBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    spec: str | dict
+
+
+@router.post("/agents/{agent_id}/governance-spec/validate")
+def validate_governance_spec(agent_id: int, body: GovernanceSpecBody, session: Session = Depends(get_session)):
+    """add-external-agent-policy-specs: checks an external agent's governance spec without saving it - every problem,
+    and which policies are audit only."""
+    agent = repo.get_agent(session, agent_id)
+    if not governance_spec.is_external(agent):
+        return _err(422, "not_external", f"'{agent.name}' is a hosted agent; its governance is part of its agent spec")
+    spec, issues = governance_spec.validate(session, body.spec, declared_models=agent.declared_models or {})
+    return {"ok": spec is not None, "errors": [i.as_dict() for i in issues],
+            **(governance_spec.report(spec) if spec is not None else {"audit_only_policies": []})}
+
+
 @router.get("/agents/{agent_id}/revisions/{number}/gate")
 def get_gate(agent_id: int, number: int, session: Session = Depends(get_session)):
     rev = governance.get_revision(session, agent_id, number)
@@ -339,10 +392,12 @@ def get_gate(agent_id: int, number: int, session: Session = Depends(get_session)
 @router.post("/agents/{agent_id}/invoke")
 async def invoke(agent_id: int, body: InvokeBody, request: Request):
     rt = request.app.state.harness
+    instructions = {k: v for k, v in (("system_prompt", body.system_prompt), ("skills", body.skills)) if v is not None}
     try:
         result = await rt.invoke(agent_id, body.input, session_id=body.session_id, reference=body.reference,
                                  mode=body.mode, force_tier=body.force_tier, force_difficulty=body.force_difficulty,
-                                 data_classification=body.data_classification)
+                                 data_classification=body.data_classification,
+                                 traffic="test" if instructions else None, instructions=instructions or None)
     except InvokeRejected as exc:
         return _err(exc.http_status, exc.code, exc.message)
     return result.as_dict()

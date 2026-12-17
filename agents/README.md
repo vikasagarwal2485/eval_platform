@@ -13,7 +13,8 @@ a model that never produced their answers.
 - **`reasoning_agent.py`** - answers a problem through four LLM calls per turn (classify, plan, solve, verify), so
   one turn has multiple spans, potentially from different models. `--suite` replays a suite file's reasoning
   cases and sends each one's expected answer as the turn's reference, so the platform's deterministic correctness
-  check runs alongside the evaluator's score.
+  check runs alongside the evaluator's score. If the verify call returns no text (a thinking model can spend its
+  whole output on reasoning), the turn answers with the solve step's working instead of an empty answer.
 - **`classifier_router_agent.py`** - a LangGraph multi-agent orchestrator: gets a route for the problem from the
   platform's shared task catalog, then either hands the problem to `reasoning_agent.py` or `chatbot.py` (each its own, separately
   registered agent) or finishes the turn immediately with a canned response. See *Classifier-routed multi-agent
@@ -42,6 +43,16 @@ directly. A refused call ends the turn in a visible error naming the reason (`Co
   `harness.data_classification.pii_types` (for example `person`, never the name itself) / `harness.model.substituted_from`
   attributes a hosted trace has (the turn's strictest level also goes on its root span). A connector call is an
   `execute_tool <connector>.<tool>` span (tool type `extension`) with `control.connector` and its decision.
+- **The agent's own policies** (its governance spec, add-external-agent-policy-specs) are applied by the control plane
+  on the same calls, after the org's: `input`/`pre_model` at the gateway, `pre_tool`/`post_tool` on connector calls,
+  `input` on routes. A redaction comes back as the `x-eval-policy-redactions` header (or `redactions` in a tool or
+  route answer) and is recorded as `harness.policy.redactions` - counts per policy and type, never the text.
+- **Test console runs**: the platform spawns the script with `EVAL_TEST_GRANT` in its environment; the SDK sends it
+  as `x-eval-test-grant` on gateway, tool, route and ingest calls. Nothing else is needed in an agent's code. A
+  router's run also gets one grant per hand-off target kind (`EVAL_REASONING_AGENT_TEST_GRANT`,
+  `EVAL_CHATBOT_AGENT_TEST_GRANT`, `EVAL_QA_AGENT_TEST_GRANT`, next to that target's token and key). The reference
+  router hands each child the grant of its own kind as `EVAL_TEST_GRANT` and never its own, so the child's turn is
+  test traffic in the same run; from a terminal, with no grants, nothing changes.
 - **Spans follow the OpenTelemetry GenAI conventions**, the same as a hosted turn's: an `invoke_agent <agent>` root
   (`invoke_workflow <agent>` when the client is given a `workflow_name`), `chat <model>` per model call with
   `gen_ai.provider.name`, and `execute_tool <tool>` per tool call. `Turn.tool_call()` takes `tool_type` (`function`,
@@ -221,7 +232,7 @@ Run either agent from the **repo root** with that venv's interpreter, e.g.
 ## Playground mode (`--system-prompt` / `--skill` / `--task`)
 
 All three scripts (`add-agent-playground`) accept the same three flags, letting any of them be
-driven as a single one-shot invocation - the same mechanism the platform's own Agent Playground UI
+driven as a single one-shot invocation - the same mechanism the platform's Test console (Playground enabled under Settings)
 uses to spawn these scripts directly, and one you can use by hand from a terminal exactly the same
 way:
 

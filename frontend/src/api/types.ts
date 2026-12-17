@@ -525,6 +525,8 @@ export interface Agent {
   /** add-shared-control-plane: an external agent's governance settings (null for a hosted agent) */
   governance?: AgentGovernance | null;
   governance_status?: GovernanceStatus | null;
+  /** add-external-agent-policy-specs: an external agent's active and staged governance revision numbers */
+  governance_revisions?: { active: number | null; staged: number | null } | null;
 }
 
 export type DataClassification = 'public' | 'internal' | 'confidential' | 'restricted';
@@ -582,6 +584,9 @@ export interface ControlDecisionRow {
   baseline_version: number | null;
   tokens: number | null;
   cost: number | null;
+  /** add-external-agent-policy-specs: the governance revision it was decided under, and the test grant */
+  governance_revision?: number | null;
+  test_grant?: 'valid' | 'rejected' | null;
   ts: string | null;
 }
 export interface AgentCreate {
@@ -757,6 +762,29 @@ export interface AgentTurn {
   /** Turn lists only: a routed turn's routing check - `checked` when the labeller answered, `disagreed` the
    * dimensions waiting for review. Absent or null for a turn that was not routed. */
   routing?: { checked: boolean; disagreed: number } | null;
+  /** add-external-agent-policy-specs: `test` for a Test console turn; the governance revision it ran under */
+  traffic?: 'live' | 'test';
+  governance_revision?: number | null;
+  governance?: string | null;
+  governance_detail?: TurnGovernanceDetail | null;
+}
+
+/** One audit-only finding of an `output` policy on an external turn - counts, never the matched text. */
+export interface OutputFinding {
+  policy_id: string;
+  source: 'org' | 'agent';
+  action: 'redact' | 'deny';
+  audit_only: true;
+  types: string[];
+  counts: Record<string, number>;
+  reason: string;
+}
+export interface TurnGovernanceDetail {
+  reason?: string | null;
+  output_findings?: OutputFinding[];
+  output_redacted?: boolean;
+  output_policy_violation?: string[];
+  [key: string]: unknown;
 }
 export interface AgentTurnDetail extends AgentTurn {
   spans: AgentSpan[];
@@ -819,6 +847,7 @@ export interface TempoRawSpan {
   startTimeUnixNano: string;
   endTimeUnixNano: string;
   attributes?: TempoAttribute[];
+  events?: { timeUnixNano: string; name: string; attributes?: TempoAttribute[] }[];
   status?: { code?: string; message?: string };
 }
 export interface TempoScopeSpans {
@@ -830,5 +859,8 @@ export interface TempoResourceSpans {
   scopeSpans: TempoScopeSpans[];
 }
 export interface TempoTrace {
-  batches: TempoResourceSpans[];
+  /** Tempo's v1 trace-by-id API */
+  batches?: TempoResourceSpans[];
+  /** Tempo's v2 API / plain OTLP JSON */
+  resourceSpans?: TempoResourceSpans[];
 }

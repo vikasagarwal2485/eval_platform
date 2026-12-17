@@ -37,6 +37,11 @@ def test_client_side_routes_fall_back_to_index(client):
         assert "id=root" in client.get(path).text, path
 
 
+def test_index_is_revalidated_so_a_rebuild_is_picked_up(client):
+    for path in ("/", "/index.html", "/agents"):
+        assert client.get(path).headers.get("cache-control") == "no-cache", path
+
+
 def test_assets_and_root_files_are_served(client):
     assert client.get("/assets/app.js").text == "console.log('spa')"
     assert client.get("/favicon.svg").text == "<svg/>"

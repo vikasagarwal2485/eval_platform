@@ -80,11 +80,18 @@ export default function AgentTurnsPanel({
 }) {
   const live = useAgentEvents(agentId, mode === 'live');
   const [sessionFilter, setSessionFilter] = useState('');
+  // add-external-agent-policy-specs: Test console turns are kept apart from live traffic, shown when selected
+  const [traffic, setTraffic] = useState<'live' | 'test'>('live');
   const {
     data: turns,
     isLoading,
     error,
-  } = useAgentTurns(agentId, mode === 'conversations' ? sessionFilter || null : null);
+  } = useAgentTurns(
+    agentId,
+    mode === 'conversations' ? sessionFilter || null : null,
+    null,
+    mode === 'conversations' ? traffic : 'live',
+  );
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const { data: detail } = useAgentTurn(agentId, selectedId);
 
@@ -100,6 +107,19 @@ export default function AgentTurnsPanel({
           <p className="small muted" role="status">
             Live feed: {live.connection}
           </p>
+        )}
+        {mode === 'conversations' && (
+          <div className="field">
+            <label htmlFor="traffic-filter">Traffic</label>
+            <select
+              id="traffic-filter"
+              value={traffic}
+              onChange={(e) => setTraffic(e.target.value as 'live' | 'test')}
+            >
+              <option value="live">Live</option>
+              <option value="test">Test console</option>
+            </select>
+          </div>
         )}
         {mode === 'conversations' && sessions.length > 0 && (
           <div className="field">

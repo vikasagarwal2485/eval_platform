@@ -63,10 +63,22 @@ def dump_suite(suite: Suite, fmt: str = "json") -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
-def seed_starter_suite(session: Session) -> Suite | None:
-    """Create the built-in suite if it is missing. Idempotent."""
-    existing = session.scalar(select(Suite).where(Suite.is_builtin.is_(True)))
-    if existing:
-        return None
-    data = parse_suite_file(STARTER_PATH.read_text())
-    return repo.create_suite(session, data, is_builtin=True)
+DATA_DIR = STARTER_PATH.parent
+# Every built-in (read-only) suite, in the order they are listed. The first is the original starter suite.
+BUILTIN_SUITE_PATHS: tuple[Path, ...] = (
+    STARTER_PATH,
+    DATA_DIR / "starter_suite_low.yaml",
+    DATA_DIR / "starter_suite_high.yaml",
+)
+
+
+def seed_starter_suite(session: Session) -> list[Suite]:
+    """Create each built-in suite that is missing, matched by name, so a database seeded before a suite was added
+    gains it on the next start. Idempotent; returns the suites it created."""
+    existing = set(session.scalars(select(Suite.name).where(Suite.is_builtin.is_(True))))
+    created = []
+    for path in BUILTIN_SUITE_PATHS:
+        data = parse_suite_file(path.read_text())
+        if data.name not in existing:
+            created.append(repo.create_suite(session, data, is_builtin=True))
+    return created

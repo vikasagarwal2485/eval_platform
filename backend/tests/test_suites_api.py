@@ -4,6 +4,7 @@ import pytest
 import yaml
 from fastapi.testclient import TestClient
 
+from app import repo
 from app.main import create_app
 from tests.fakes import FakeOllama
 
@@ -89,10 +90,39 @@ def test_fresh_db_contains_starter_suite(client):
             assert c["rubric"]
 
 
+@pytest.mark.parametrize("name,difficulty", [
+    ("Starter suite - low complexity", "difficulty:0.2"),
+    ("Starter suite - high complexity", "difficulty:0.8"),
+])
+def test_complexity_starter_suites_cover_four_scenarios(client, name, difficulty):
+    suite = next(s for s in client.get("/api/suites").json() if s["name"] == name)
+    assert suite["is_builtin"]
+    cases = client.get(f"/api/suites/{suite['id']}").json()["cases"]
+    scenarios = {"classification", "reasoning", "qa", "generation"}
+    by_scenario = {sc: [c for c in cases if sc in c["tags"]] for sc in scenarios}
+    assert all(len(v) >= 3 for v in by_scenario.values()), {k: len(v) for k, v in by_scenario.items()}
+    # every case is tagged with exactly one scenario and the suite's difficulty (read by tier sweeps)
+    assert all(len(scenarios & set(c["tags"])) == 1 and difficulty in c["tags"] for c in cases)
+    # QA cases are scored like reasoning: a short exact answer
+    assert all(c["category"] == "reasoning" and c["expected"] for c in by_scenario["qa"])
+    for c in cases:
+        assert c["rubric"] if c["category"] == "generation" else c["expected"]
+
+
 def test_starter_seed_is_idempotent(settings, session_factory):
     for _ in range(2):
         with TestClient(create_app(settings, ollama=FakeOllama(), session_factory=session_factory)) as c:
-            assert sum(s["is_builtin"] for s in c.get("/api/suites").json()) == 1
+            assert sum(s["is_builtin"] for s in c.get("/api/suites").json()) == 3
+
+
+def test_a_database_seeded_before_the_complexity_suites_gains_them(session_factory):
+    from app.core.suite_io import STARTER_PATH, parse_suite_file, seed_starter_suite
+
+    with session_factory() as s:
+        repo.create_suite(s, parse_suite_file(STARTER_PATH.read_text()), is_builtin=True)  # an older install
+        created = seed_starter_suite(s)
+        s.commit()
+    assert [x.name for x in created] == ["Starter suite - low complexity", "Starter suite - high complexity"]
 
 
 def test_builtin_suite_is_read_only_but_duplicable(client):

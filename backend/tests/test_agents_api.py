@@ -741,6 +741,26 @@ def test_handoff_agent_names_accepts_a_target_of_any_kind(settings, file_session
         assert agent["handoff_agent_names"] == ["chatbot-target"]
 
 
+def test_an_external_router_cannot_hand_off_to_a_hosted_agent(settings, file_session_factory):
+    """An external router hands off by spawning the target's own script with its playground credentials; a hosted
+    agent has neither, so it is refused at registration and on a settings save."""
+    from app.models import Agent
+
+    with new_client(settings, file_session_factory, FakeOllama()) as c:
+        _create_agent(c, name="hosted-chat", kind="chatbot")
+        _create_agent(c, name="reasoner", kind="reasoning")
+        with file_session_factory() as s:
+            s.query(Agent).filter(Agent.name == "hosted-chat").update({"runtime": "hosted"})
+            s.commit()
+        body = {"name": "router", "kind": "router", "declared_models": {"routing": "author:1"}}
+        r = c.post("/api/agents", json={**body, "handoff_agent_names": ["hosted-chat"]})
+        assert r.status_code == 422 and "hosted agent" in r.json()["detail"]["message"]
+
+        router = _create_agent(c, **body, handoff_agent_names=["reasoner"])
+        r = c.patch(f"/api/agents/{router['id']}", json={"handoff_agent_names": ["reasoner", "hosted-chat"]})
+        assert r.status_code == 422 and "hosted agent" in r.json()["detail"]["message"]
+
+
 def test_handoff_agent_names_rejects_self_reference(settings, file_session_factory):
     with new_client(settings, file_session_factory, FakeOllama()) as c:
         r = c.post(

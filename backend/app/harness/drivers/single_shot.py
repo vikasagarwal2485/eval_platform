@@ -25,6 +25,7 @@ def _record(ctx: RunContext, driver: SingleShotDriver, result: ChatResult, outpu
         ended_at=result.ended_at,
         kind=driver.kind,
         attributes=result.harness_attributes or None,
+        input_messages=result.sent_messages,
     )
 
 

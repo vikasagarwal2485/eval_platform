@@ -1,22 +1,42 @@
-# Agent flavor catalog (add-agent-playground, design.md D3).
+# Agent flavor catalog: the runnable agent *scripts* this repo ships, for the Playground.
 #
-# Static, repo-shipped reference data describing the runnable agent *scripts* this repo ships -
-# not registered `Agent` rows. Many registered agents may share the same flavor. Loaded read-only
-# by the backend at startup (`backend/app/core/agent_catalog.py`, mirroring `model_pricing.yaml`'s
-# loading pattern) to resolve a playground spawn's entrypoint command and to validate that a
-# registration's declared-model task keys match its chosen flavor.
+# This is not the task catalog. How a request is routed (intent / domain / difficulty -> action, target, model)
+# lives in the platform's shared task catalog, which hosted routers use through the harness and external routers
+# use through `POST /api/control/v1/route`. This file only tells the Playground how to start one of the bundled
+# scripts for a registered external agent: many registered agents may share a flavor.
 #
-# `entrypoint` is run with `cwd` as the working directory, exactly as this repo's own docs/tests
-# already invoke each script (`python -m <module>` from `agents/`).
-# `task_slots` are the declared-models keys this flavor expects (see `agent-registry`'s
-# declared-models shape) - every slot is required at registration time for that flavor.
-# `accepts` names the CLI flags every flavor in this catalog accepts for a playground spawn
-# (`reference-agents` delta: `--system-prompt`/`--skill`/`--task` on all three).
+# Read once by the backend (`backend/app/core/agent_catalog.py`):
+#   - enabling an agent's Playground picks a flavor here, and the flavor's `kind` must match the agent's kind;
+#   - a spawn runs `entrypoint` from `cwd` with the agents' own interpreter (`agents/.venv`), passing the platform
+#     and gateway URLs on the command line and every credential (the agent's ingest token and gateway key, and each
+#     hand-off target's) through the environment, never the command line (`backend/app/core/playground_spawn.py`);
+#   - `GET /api/agents/catalog` lists the flavors for the Playground panel.
+#
+# Fields:
+#   kind           the registered agent kind this flavor runs as.
+#   entrypoint     the command, run from `cwd` (`python` is replaced by the agents' venv interpreter).
+#   task_slots     the declared-models keys the script expects the agent to declare (shown in the Playground; not
+#                  enforced at registration).
+#   accepts        the one-shot spawn options the script takes: `--system-prompt`, `--skill` (repeatable) and
+#                  `--task`.
+#   handoff_kinds  router only: the kinds of hand-off target the script can start, at most one of each.
 
 flavors:
   chatbot:
     kind: chatbot
-    description: A single-call chatbot answering one message per turn against one declared model.
+    description: A single-call chatbot answering one message per turn through the gateway with its declared model.
+    entrypoint: [python, -m, chatbot]
+    cwd: agents
+    task_slots: [default]
+    accepts: [system_prompt, skill, task]
+
+  qa:
+    kind: qa
+    description: >-
+      A question-answering / support agent: the chatbot script, registered as kind `qa` so it is evaluated with the
+      QA rubric and can be a router's `qa` hand-off target (the task catalog sends `support` requests to `qa`). It
+      offers its model the connector tools the agent may call - allow `kb-search` in its governance settings to
+      let it answer from the knowledge base.
     entrypoint: [python, -m, chatbot]
     cwd: agents
     task_slots: [default]
@@ -26,7 +46,7 @@ flavors:
     kind: reasoning
     description: >-
       A multi-step reasoning pipeline (classify, plan, solve, verify) spanning three task-scoped
-      model groups within one turn.
+      gateway model groups within one turn.
     entrypoint: [python, -m, reasoning_agent]
     cwd: agents
     task_slots: [classification, reasoning, generation]
@@ -35,24 +55,23 @@ flavors:
   router:
     kind: router
     description: >-
-      A classifier-router orchestrator that classifies, routes via a tool call, and either
-      finishes directly, hands off to a separate, independently registered reasoning agent, or
-      hands off to a separate, independently registered chatbot agent, depending on the routing
-      decision (add-chatbot-handoff).
+      A router that asks the platform for each request's route (decided from the shared task catalog) and then
+      answers directly or hands off to a separate, independently registered reasoning, chatbot or qa agent - each
+      hand-off target running as its own script, in its own turn.
     entrypoint: [python, -m, classifier_router_agent]
     cwd: agents
-    # "routing" is the one gateway-routed LLM call; "classification" names the external, non-LLM
-    # context-classifier service as a custom-kind provider (agent-registry's self-discovery resolves
-    # it via `custom_model_endpoints`, not a gateway group - see reasoning_agent.py's own distinct,
-    # gateway-routed "classification" task for contrast; this is a different thing with the same name).
+    # The script makes no model call of its own: the platform routes it, using these declared models -
+    # `classification`, the classifier service (a custom-kind provider such as `@classifier_model/...`), required;
+    # and `routing`, the gateway model asked when a classifier head is not confident enough (defaults to the
+    # classification model when not declared).
     task_slots: [routing, classification]
     accepts: [system_prompt, skill, task]
-    # A script limitation, not a registry one: `classifier_router_agent.py`'s own CLI resolves, among
-    # a registered router's own `handoff_agent_names`, at most one agent of each kind listed here -
-    # a `reasoning`-kind target via `--reasoning-agent-token`/`--reasoning-agent-gateway-key`, a
-    # `chatbot`-kind target via `--chatbot-agent-token` - never more than one of either kind
-    # (ambiguous: the script has no way to pick between two same-kind targets). The registry itself
-    # places no limit on how many an agent may declare or what kind they are. A hand-off target of
-    # any other kind (e.g. another `router`) is accepted by the registry but rejected at spawn time,
-    # since this script has nothing to do with it.
-    handoff_kinds: [reasoning, chatbot]
+    # A script limitation, not a registry one. Among the router's `handoff_agent_names`, the spawn passes the
+    # script at most one target of each kind listed here, through the environment (EVAL_REASONING_AGENT_TOKEN /
+    # EVAL_REASONING_AGENT_GATEWAY_KEY, EVAL_CHATBOT_AGENT_TOKEN / EVAL_CHATBOT_AGENT_GATEWAY_KEY,
+    # EVAL_QA_AGENT_TOKEN / EVAL_QA_AGENT_GATEWAY_KEY); two targets of one kind are refused as ambiguous, and a
+    # target of another kind is skipped. Each target must be an external, playground-enabled agent: the script
+    # starts that agent's own script with that agent's own credentials, which a hosted agent does not have.
+    # A `qa` target runs the chatbot script. With one configured, the platform routes catalog kind `qa` to it;
+    # without one, `qa` falls back to the chatbot target.
+    handoff_kinds: [reasoning, chatbot, qa]

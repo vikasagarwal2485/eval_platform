@@ -189,7 +189,7 @@ class EvaluationWorker:
             resolved = resolve_evaluators(
                 self.router,
                 evaluators,
-                turn.models,
+                self._turn_models(session, turn),
                 models_unknown=turn.models_unknown,
                 digest_of=digests.get,
                 installed_local=installed,
@@ -209,6 +209,35 @@ class EvaluationWorker:
                     order.append(name)
         session.commit()
         return tasks, touched_ids, order
+
+    @staticmethod
+    def _turn_models(session, turn) -> list[str]:
+        """The models that produced a turn, for the rule that an evaluator never judges a turn its own model helped
+        produce. Normally what the turn reported. An external router's turn reports none of its own: the platform
+        routes it (`POST /api/control/v1/route`) and the agent it hands off to answers in a turn of its own. For such
+        a turn this is every model the control plane recorded for it (the classifier and any routing model) plus the
+        declared models of each agent the route handed off to - so the turn can be evaluated, by an evaluator that is
+        none of them. A turn with nothing recorded anywhere still counts as `agent_model_unknown`."""
+        if turn.models or turn.models_unknown or (getattr(turn.agent, "runtime", None) or "external") == "hosted":
+            return list(turn.models or [])
+        from sqlalchemy import select
+
+        from app.models import ControlDecision
+
+        rows = session.scalars(select(ControlDecision).where(
+            ControlDecision.agent_id == turn.agent_id, ControlDecision.turn_external_id == turn.external_id,
+            ControlDecision.runtime != "evaluation")).all()
+        models: list[str] = []
+        for row in rows:
+            if row.kind == "model" and row.model:
+                models.append(row.model)
+            elif row.kind == "route":
+                for policy in row.policies or []:
+                    target = ((policy or {}).get("decision") or {}).get("target_agent")
+                    agent = repo.get_agent_by_name(session, target) if target else None
+                    if agent is not None:
+                        models += repo._declared_model_refs(agent.declared_models or {})
+        return list(dict.fromkeys(models))
 
     def _allowed_evaluators(self, session, ev, turn) -> tuple[list[str], str]:
         """add-classification-aware-model-routing (design.md D7), extended to external agents by

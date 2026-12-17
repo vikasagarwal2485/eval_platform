@@ -64,7 +64,7 @@ def tier_turn_ids(session: Session, agent_id: int, tier: str) -> set[str]:
 
 def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", tier: str | None = None) -> dict:
     since = window_since(window)
-    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id)
+    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.traffic == "live")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     turns = list(session.scalars(q))
@@ -163,7 +163,8 @@ def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", 
 def list_needs_attention(session: Session, agent: Agent, *, window: str = "24h", limit: int = 20) -> list[dict]:
     since = window_since(window)
     threshold = float((agent.eval_config or {}).get("attention_threshold", DEFAULT_ATTENTION_THRESHOLD))
-    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok")
+    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok",
+                                AgentTurn.traffic == "live")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     turns = {t.id: t for t in session.scalars(q)}

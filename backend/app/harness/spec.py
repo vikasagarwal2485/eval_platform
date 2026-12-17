@@ -481,3 +481,48 @@ class AgentSpec(_Strict):
         if isinstance(driver, SingleShotDriver) and driver.history is not None:
             return driver.history
         return HistoryConfig(enabled=self.profile == "chatbot")
+
+
+# ------------------------------------------------------------------ external agents (add-external-agent-policy-specs)
+EnforcementMode = Literal["enforce", "monitor"]
+EXTERNAL_SPEC_KIND = "ExternalGovernanceSpec"
+# Hooks the platform cannot enforce for an external agent: `post_model` is never seen by the control plane (out of
+# scope), and `output` is checked only when the turn is reported - accepted, but audit only (D8).
+EXTERNAL_UNENFORCED_HOOKS: tuple[str, ...] = ("post_model",)
+EXTERNAL_AUDIT_ONLY_HOOKS: tuple[str, ...] = ("output",)
+
+
+class ExternalBudgets(_Strict):
+    """Per-turn budgets the control plane can count across an external agent's calls - no wall-clock timeout or
+    hand-off depth, which only a runtime that runs the whole turn can enforce. Each is bounded by the org's cap."""
+
+    max_llm_calls: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    max_tool_calls: int | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    max_total_tokens: int | None = Field(default=None, ge=1, exclude_if=lambda v: v is None)
+    max_cost_usd: float | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+
+
+class ExternalGovernanceSpec(_Strict):
+    """An external agent's versioned governance (spec `external-agent-governance-specs`): only what the control plane
+    enforces for it. Declared models, hand-off agents, evaluators and the kind stay in the agent's settings."""
+
+    apiVersion: str = Field(description=f"Always `{API_VERSION}`.")
+    kind: Literal["ExternalGovernanceSpec"]
+    data_classification: DataClassification = "internal"
+    enforcement_mode: EnforcementMode = "enforce"
+    policy_fallbacks: dict[str, str] = Field(
+        default_factory=dict, description="Declared key -> the model used when the key's provider is not allowed.")
+    connectors: list[str] = Field(default_factory=list, description="Registered connectors the agent may use.")
+    policies: list[Policy] = []
+    budgets: ExternalBudgets = ExternalBudgets()
+
+    @field_validator("apiVersion")
+    @classmethod
+    def _supported_version(cls, v: str) -> str:
+        if v != API_VERSION:
+            raise ValueError(f"unsupported apiVersion {v!r}; the supported version is {API_VERSION!r}")
+        return v
+
+    def audit_only_policies(self) -> list[str]:
+        """Ids of the policies with an `output` hook: checked when the turn is reported, never enforced."""
+        return [p.id for p in self.policies if set(p.hooks) & set(EXTERNAL_AUDIT_ONLY_HOOKS)]

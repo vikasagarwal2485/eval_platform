@@ -4,7 +4,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from './client';
 import { keys as baseKeys } from './hooks';
-import type { Agent, MintStatus, GatewaySyncResult } from './types';
+import type {
+  Agent,
+  ControlDecisionRow,
+  MintStatus,
+  GatewaySyncResult,
+  TurnGovernanceDetail,
+} from './types';
 
 // ------------------------------------------------------------------ types
 export interface SpecIssue {
@@ -122,6 +128,10 @@ export interface InvokeResult {
 export interface RunSpan {
   name: string;
   type: 'llm' | 'tool';
+  /** a tool span's tool name */
+  tool?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
   kind?: string | null;
   model?: string | null;
   output?: string;
@@ -133,6 +143,8 @@ export interface RunSpan {
   completion_tokens?: number | null;
   /** add-tiered-model-routing: additive `harness.*` attributes (tier choice, routing difficulty), when present. */
   harness?: Record<string, string | number | boolean>;
+  /** a model call's messages as sent - after the `pre_model` policies (recorded since this field was added) */
+  input_messages?: { role: string; content?: string | null }[];
 }
 
 export interface RunLink {
@@ -554,6 +566,9 @@ export const useInvoke = (id: number) => {
       mode: 'live' | 'test';
       force_tier?: Tier;
       force_difficulty?: number;
+      /** replace the revision's system prompt / skills for this run - always recorded as test traffic */
+      system_prompt?: string;
+      skills?: string[];
     }) => api.post<InvokeResult>(`/harness/agents/${id}/invoke`, body),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['harness-runs', id] }),
   });
@@ -965,7 +980,12 @@ export interface HealthReport {
   body: {
     runs: number;
     decided_share: Record<string, { turns: number; decided: number; share: number | null }>;
-    queue: { open: number; resolved_in_window: number; classifier_right: number; labeller_right: number };
+    queue: {
+      open: number;
+      resolved_in_window: number;
+      classifier_right: number;
+      labeller_right: number;
+    };
     suggested_build: string | null;
   } & Record<string, unknown>;
   findings: HealthFinding[];
@@ -982,13 +1002,7 @@ export interface ImprovementExport {
 }
 
 export type ReleaseStatus =
-  | 'registered'
-  | 'passed'
-  | 'failed'
-  | 'insufficient'
-  | 'promoted'
-  | 'superseded'
-  | 'rolled_back';
+  'registered' | 'passed' | 'failed' | 'insufficient' | 'promoted' | 'superseded' | 'rolled_back';
 
 export interface ReleaseGate {
   result: 'met' | 'missed' | 'insufficient';
@@ -998,6 +1012,10 @@ export interface ReleaseGate {
   rows?: number;
   reason?: string;
 }
+
+/** What decides a release on evaluation: the router's reviewed gold turns, the attached llms frozen-gold reports, or
+ * both. */
+export type ReleaseBasis = 'fresh_gold' | 'frozen_gold' | 'both';
 
 export interface ClassifierRelease {
   id: number;
@@ -1011,6 +1029,8 @@ export interface ClassifierRelease {
   recommended: Record<string, number>;
   catalog_version: number | null;
   has_frozen_gold: boolean;
+  has_frozen_baseline: boolean;
+  basis: ReleaseBasis | null;
   created_by: string;
   promoted_by: string | null;
   affected_routers?: string[];
@@ -1115,8 +1135,28 @@ export const useRegisterRelease = (id: number) =>
   );
 
 export const useEvaluateRelease = (id: number) =>
-  useReleaseMutation(id, (releaseId: number) =>
-    api.post<ClassifierRelease>(`/harness/agents/${id}/releases/${releaseId}/evaluate`, {}),
+  useReleaseMutation(id, ({ releaseId, basis }: { releaseId: number; basis: ReleaseBasis }) =>
+    api.post<ClassifierRelease>(`/harness/agents/${id}/releases/${releaseId}/evaluate`, { basis }),
+  );
+
+/** Attach the llms `route_eval` reports a frozen-gold evaluation compares (the current classifier's is optional once a
+ * promoted release holds one). */
+export const useAttachFrozenGold = (id: number) =>
+  useReleaseMutation(
+    id,
+    ({
+      releaseId,
+      frozen_gold,
+      baseline_frozen_gold,
+    }: {
+      releaseId: number;
+      frozen_gold: unknown;
+      baseline_frozen_gold?: unknown;
+    }) =>
+      api.put<ClassifierRelease>(`/harness/agents/${id}/releases/${releaseId}/frozen-gold`, {
+        frozen_gold,
+        baseline_frozen_gold,
+      }),
   );
 
 export const usePromoteRelease = (id: number) =>
@@ -1131,3 +1171,240 @@ export const usePromoteRelease = (id: number) =>
 
 export const useRollbackRelease = (id: number) =>
   useReleaseMutation(id, () => api.post<unknown>(`/harness/agents/${id}/releases/rollback`, {}));
+
+// ---------------------------------------------------------------- suite batches
+// Test suites replayed through a hosted agent, one suite after another and one case at a time
+// (`/harness/agents/{id}/batches`, backend `app/harness/suite_batch.py`).
+export type BatchStatus = 'pending' | 'running' | 'done' | 'cancelled' | 'error' | 'interrupted';
+export const BATCH_ACTIVE: BatchStatus[] = ['pending', 'running'];
+
+export interface BatchSummary {
+  run: number;
+  passed: number;
+  failed: number;
+  unscored: number;
+  errors: number;
+  accuracy: number | null;
+}
+
+export interface BatchSuite extends BatchSummary {
+  suite_id: number;
+  name: string;
+  cases: number;
+}
+
+export interface BatchCase {
+  id: number;
+  suite_id: number | null;
+  case_id: number | null;
+  title: string;
+  category: string;
+  run_id: string | null;
+  turn_id: number | null;
+  status: string;
+  result: 'passed' | 'failed' | 'unscored';
+  score: number | null;
+  outcome: string | null;
+  latency_ms: number | null;
+  error: string | null;
+}
+
+export interface SuiteBatch {
+  id: number;
+  agent_id: number;
+  mode: 'live' | 'test';
+  format_prompts: boolean;
+  status: BatchStatus;
+  error: string | null;
+  total: number;
+  completed: number;
+  current_suite_id: number | null;
+  cancel_requested: boolean;
+  suites: BatchSuite[];
+  summary: BatchSummary;
+  created_by: string;
+  created_at: string;
+  finished_at: string | null;
+  cases?: BatchCase[];
+}
+
+export interface BatchIn {
+  suite_ids: number[];
+  mode: 'live' | 'test';
+  format_prompts: boolean;
+}
+
+const bkeys = {
+  list: (id: number) => ['harness', 'agent', id, 'batches'] as const,
+  one: (id: number, bid: number) => ['harness', 'agent', id, 'batches', bid] as const,
+};
+
+/** The agent's recent batches, polled every two seconds while one is under way. */
+export const useSuiteBatches = (id: number) =>
+  useQuery({
+    queryKey: bkeys.list(id),
+    queryFn: () => api.get<SuiteBatch[]>(`/harness/agents/${id}/batches`),
+    refetchInterval: (query) =>
+      query.state.data?.some((b) => BATCH_ACTIVE.includes(b.status)) ? 2000 : false,
+  });
+
+/** One batch with its cases, polled every second until it finishes. */
+export const useSuiteBatch = (id: number, bid: number | null) =>
+  useQuery({
+    queryKey: bkeys.one(id, bid ?? -1),
+    queryFn: () => api.get<SuiteBatch>(`/harness/agents/${id}/batches/${bid}`),
+    enabled: bid !== null,
+    refetchInterval: (query) =>
+      query.state.data && !BATCH_ACTIVE.includes(query.state.data.status) ? false : 1000,
+  });
+
+export const useStartBatch = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: BatchIn) => api.post<SuiteBatch>(`/harness/agents/${id}/batches`, body),
+    onSuccess: () => qc.invalidateQueries({ queryKey: bkeys.list(id) }),
+  });
+};
+
+export const useCancelBatch = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (bid: number) =>
+      api.post<SuiteBatch>(`/harness/agents/${id}/batches/${bid}/cancel`, {}),
+    onSuccess: () => qc.invalidateQueries({ queryKey: bkeys.list(id) }),
+  });
+};
+
+// ------------------------------------------------------------------ add-external-agent-policy-specs
+/** What checking an external agent's governance spec returns: every problem, and its audit-only policies. */
+export interface GovernanceSpecReport {
+  ok: boolean;
+  errors: SpecIssue[];
+  audit_only_policies: string[];
+}
+
+export const useValidateGovernanceSpec = (id: number) =>
+  useMutation({
+    mutationFn: (spec: string) =>
+      api.post<GovernanceSpecReport>(`/harness/agents/${id}/governance-spec/validate`, { spec }),
+  });
+
+export interface TestRunResult {
+  status: 'ok' | 'timeout' | 'error';
+  revision: 'live' | 'staged';
+  governance_revision: number | null;
+  /** add-external-test-run-ledger: the recorded run, opened at `?tab=runs&run=<id>` */
+  run_id: string;
+  /** `live` for a live-revision run with no prompt or skills override: its turn is an ordinary live turn */
+  traffic?: 'live' | 'test';
+  turn_ids: number[];
+  returncode?: number;
+  stderr?: string;
+}
+
+/** The Test console of an external agent: spawns its script under a platform-issued grant (live or staged). */
+export const useTestRun = (id: number) => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: {
+      input: string;
+      revision: 'live' | 'staged';
+      system_prompt?: string | null;
+      skills?: string[];
+    }) =>
+      api.post<TestRunResult>(`/agents/${id}/test-runs`, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['agent-decisions', id] });
+      qc.invalidateQueries({ queryKey: ['external-test-runs', id] });
+    },
+  });
+};
+
+/** The control-plane decisions of one turn (its model, tool and route calls). */
+export const useTurnDecisions = (id: number, turnExternalId: string | null) =>
+  useQuery({
+    queryKey: ['agent-decisions', id, 'turn', turnExternalId ?? ''] as const,
+    queryFn: () =>
+      api.get<ControlDecisionRow[]>(
+        `/agents/${id}/control/decisions?turn_id=${encodeURIComponent(turnExternalId ?? '')}`,
+      ),
+    enabled: !!turnExternalId,
+  });
+
+// ------------------------------------------------------------------ add-external-test-run-ledger
+export type ExternalTestRunStatus =
+  | 'running'
+  | 'ok'
+  | 'error'
+  | 'timeout'
+  | 'spawn_failed'
+  | 'abandoned';
+
+export interface TestRunUsage {
+  llm_calls: number;
+  tool_calls: number;
+  tokens: number;
+}
+
+/** One Test console run of an external agent, with a summary over its turns (the Runs list). */
+export interface ExternalTestRun {
+  id: string;
+  agent_id: number;
+  actor: string;
+  requested_revision: 'live' | 'staged';
+  traffic: 'live' | 'test';
+  governance_revision: number | null;
+  input: string;
+  system_prompt: string | null;
+  skills: string[];
+  status: ExternalTestRunStatus;
+  returncode: number | null;
+  started_at: string | null;
+  ended_at: string | null;
+  has_stderr: boolean;
+  turns: number;
+  usage: TestRunUsage;
+  /** control-plane decision counts by outcome (allow, redact, deny, …) */
+  decisions: Record<string, number>;
+}
+
+/** One turn of a run: the agent's own, or a router's hand-off child's. */
+export interface ExternalTestRunTurn {
+  turn_id: number;
+  external_id: string;
+  agent_id: number;
+  agent_name: string | null;
+  role: 'own' | 'handoff';
+  status: string;
+  input: string;
+  output: string;
+  error: string | null;
+  traffic: string;
+  governance_revision: number | null;
+  governance_detail: TurnGovernanceDetail | null;
+  trace_id: string | null;
+  usage: TestRunUsage;
+  decisions: ControlDecisionRow[];
+}
+
+export interface ExternalTestRunDetail
+  extends Omit<ExternalTestRun, 'turns' | 'usage' | 'decisions' | 'has_stderr'> {
+  stderr: string | null;
+  turns: ExternalTestRunTurn[];
+}
+
+export const useExternalTestRuns = (agentId: number, status?: string) =>
+  useQuery({
+    queryKey: ['external-test-runs', agentId, status ?? ''] as const,
+    queryFn: () =>
+      api.get<ExternalTestRun[]>(
+        `/agents/${agentId}/test-runs?limit=50${status ? `&status=${encodeURIComponent(status)}` : ''}`,
+      ),
+  });
+
+export const useExternalTestRun = (agentId: number, runId: string | null) =>
+  useQuery({
+    queryKey: ['external-test-run', agentId, runId ?? ''] as const,
+    queryFn: () => api.get<ExternalTestRunDetail>(`/agents/${agentId}/test-runs/${runId}`),
+    enabled: runId !== null,
+  });

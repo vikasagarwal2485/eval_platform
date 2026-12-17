@@ -104,7 +104,10 @@ def apply(session: Session, agent: Agent, values: dict[str, Any], *, actor: str 
 def effective_mode(agent: Agent, org) -> str:
     """The mode the control plane applies: the agent's own, never below the org baseline's floor (an agent left in
     `monitor` when the floor was raised is enforced)."""
-    mode = agent.enforcement_mode or "enforce"
+    return mode_with_floor(agent.enforcement_mode or "enforce", org)
+
+
+def mode_with_floor(mode: str, org) -> str:
     return mode if MODE_RANK[mode] >= MODE_RANK[org.min_external_enforcement] else org.min_external_enforcement
 
 

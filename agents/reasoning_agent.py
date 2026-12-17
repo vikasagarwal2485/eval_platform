@@ -95,6 +95,7 @@ warnings.filterwarnings("ignore", message=r"coroutine .* was never awaited", cat
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from eval_agent_sdk import AgentClient, control_headers, whoami  # noqa: E402
+from eval_agent_sdk.control import trace_headers  # noqa: E402
 
 CLASSIFY_PROMPT = (
     "In a few words, classify the following problem by domain and difficulty (for example: "
@@ -129,13 +130,32 @@ def _concrete_model(resp, requested_model: str) -> str:
     return headers.get("llm_provider-x-litellm-model-name") or requested_model
 
 
+def _control_headers_of(resp) -> dict[str, str]:
+    """The gateway's `x-eval-*` decision headers on a response (the decision, redaction counts, revision, and the
+    gateway's own span id - add-external-agent-policy-specs D11). litellm keeps a proxied response header in
+    `_hidden_params["additional_headers"]`, prefixed `llm_provider-`; the prefix is removed so the names match what
+    `GovernedModels.chat` passes to `Turn.llm_call(control=...)`."""
+    hidden = getattr(resp, "_hidden_params", None) or {}
+    out: dict[str, str] = {}
+    for name, value in (hidden.get("additional_headers") or {}).items():
+        key = str(name).lower().removeprefix("llm_provider-")
+        if key.startswith("x-eval-") and value not in (None, ""):
+            out[key] = str(value)
+    return out
+
+
+# The gateway's own per-request limit (`request_timeout` in gateway/config.yaml): the gateway bounds a model call, so
+# this client waits at least as long - giving up first threw away a slow thinking model's half-finished answer.
+LLM_TIMEOUT_S = 300.0
+
+
 def call_llm(
     gateway_url: str | None,
     gateway_key: str | None,
     model: str,
     prompt: str,
     *,
-    timeout: float = 120.0,
+    timeout: float = LLM_TIMEOUT_S,
     fallback_group: str | None = None,
     system_prompt: str | None = None,
     headers: dict[str, str] | None = None,
@@ -166,7 +186,11 @@ def call_llm(
     messages = ([{"role": "system", "content": system_prompt}] if system_prompt else []) + [
         {"role": "user", "content": prompt}
     ]
-    kwargs: dict = {"model": model, "messages": messages, "timeout": timeout}
+    # `max_retries=0`: litellm's OpenAI client otherwise resends a call that timed out (twice by default), starting the
+    # same long generation over as a second, separately decided request - a verify step once ran 120 s, was dropped
+    # and ran again. The gateway already retries a failed model call itself (`num_retries`); a fallback group still
+    # applies (`fallbacks` below is a separate mechanism).
+    kwargs: dict = {"model": model, "messages": messages, "timeout": timeout, "max_retries": 0}
     if gateway_url:
         # The SDK needs an explicit provider hint to treat an arbitrary `api_base` as an OpenAI-compatible
         # endpoint - a bare group name fails with `BadRequestError: LLM Provider NOT provided` (verified
@@ -194,6 +218,7 @@ def call_llm(
         # `message.thinking` to `message.reasoning_content` on the response it returns here) -
         # `add-agent-playground`. `None` for a model that doesn't produce one.
         "thinking": getattr(message, "reasoning_content", None),
+        "control": _control_headers_of(resp),
     }
 
 
@@ -209,7 +234,7 @@ def _span(t, requested_model: str, output: str, usage: dict, *, kind: str, think
     t.llm_call(
         model=usage.get("model") or requested_model, output=output,
         prompt_tokens=usage.get("prompt_tokens"), completion_tokens=usage.get("completion_tokens"),
-        kind=kind, thinking=thinking,
+        kind=kind, thinking=thinking, control=usage.get("control"),
     )
 
 
@@ -261,7 +286,9 @@ def solve_one(
 
     with client.turn(session_id, input=problem, reference=reference, system_prompt=system_prompt) as t:
         t.data_classification, t.route_id = data_classification, route_id
-        headers = control_headers(t)
+        # the control plane's headers, plus the turn's `traceparent` so the gateway's span of each call (the messages
+        # as forwarded, after any redaction) lands in this turn's trace (add-external-agent-policy-specs D11)
+        headers = {**control_headers(t), **trace_headers(t)}
         _classification, classify_usage = call_llm(
             effective_gateway_url, gateway_key, classification_model, CLASSIFY_PROMPT.format(problem=problem),
             fallback_group=classification_fallback, headers=headers,
@@ -287,6 +314,12 @@ def solve_one(
             fallback_group=reasoning_fallback, system_prompt=system_prompt, headers=headers,
         )
         _span(t, reasoning_model, final, verify_usage, kind="verify", thinking=verify_usage.get("thinking"))
+        if not final.strip():
+            # A thinking model can spend its whole output on reasoning and return no text (seen live: qwen3.5 thought
+            # for 3,500 tokens on a verify call and answered nothing). The solve step's working is still the agent's
+            # best answer, so the turn reports that rather than an empty one.
+            print("verify returned no text; answering with the solve step's working", file=sys.stderr)
+            final = solution
 
         t.finish(final)
     return final

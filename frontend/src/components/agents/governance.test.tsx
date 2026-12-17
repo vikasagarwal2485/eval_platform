@@ -114,7 +114,8 @@ describe('registering an external agent', () => {
 });
 
 describe('agent settings', () => {
-  it('sends only the governance fields that changed', async () => {
+  it('no longer edits governance: it points to the Governance spec tab and sends none of it', async () => {
+    // add-external-agent-policy-specs: an external agent's governance is its versioned governance spec
     const a = agent();
     const api = mockApi({
       'GET /models': [],
@@ -124,13 +125,21 @@ describe('agent settings', () => {
     });
     render(<AgentSettingsPanel agent={a} />);
     const user = userEvent.setup();
-    await user.selectOptions(screen.getByLabelText('Data classification'), 'restricted');
+    expect(screen.queryByLabelText('Data classification')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Governance spec' })).toHaveAttribute(
+      'href',
+      '/agents/1?tab=governance-spec',
+    );
     await user.click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
     await waitFor(() => expect(api.calls.some((c) => c.method === 'PATCH')).toBe(true));
     const body = api.calls.find((c) => c.method === 'PATCH')!.body;
-    expect(body.data_classification).toBe('restricted');
-    expect(body).not.toHaveProperty('enforcement_mode');
-    expect(body).not.toHaveProperty('connector_allowlist');
+    for (const field of [
+      'data_classification',
+      'enforcement_mode',
+      'policy_fallbacks',
+      'connector_allowlist',
+    ])
+      expect(body).not.toHaveProperty(field);
   });
 });
 

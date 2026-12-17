@@ -72,6 +72,8 @@ REJECT_HTTP_STATUS = {
     "no_scoped_key": 503,
     "forced_tier_live": 422,
     "invalid_tier": 422,
+    "instructions_live": 422,
+    "unknown_skill": 422,
 }
 
 
@@ -151,6 +153,7 @@ class _Plan:
     catalog_meta: dict | None = None
     provider_tags: dict[str, set] = field(default_factory=dict)
     baseline_version: int | None = None
+    instructions_override: bool = False
 
 
 def slot_routes(session: Session, agent_name: str, spec: AgentSpec, *, candidate_slots: set[str]) -> tuple[dict, dict]:
@@ -278,7 +281,7 @@ class HarnessRuntime:
         if self.background:
             await asyncio.gather(*self.background, return_exceptions=True)
 
-    def _plan(self, agent_id: int, *, mode: str) -> _Plan:
+    def _plan(self, agent_id: int, *, mode: str, instructions: dict | None = None) -> _Plan:
         with self.sf() as session:
             agent = session.get(Agent, agent_id)
             if agent is None:
@@ -309,6 +312,12 @@ class HarnessRuntime:
                     "minted?) - rotate its credentials once the gateway is reachable",
                 )
             spec = AgentSpec.model_validate(rev.spec)
+            if instructions is not None:
+                # a Test console try-out of another system prompt / skills on this revision (never live traffic)
+                spec = spec.model_copy(update={"instructions": spec.instructions.model_copy(update=instructions)})
+                unknown = [n for n in spec.instructions.skills if repo.get_skill_by_name(session, n) is None]
+                if unknown:
+                    raise InvokeRejected("unknown_skill", f"no skill named {', '.join(map(repr, unknown))} exists")
             from app.harness.org_policy import current as current_org
 
             org, org_row = current_org(session)
@@ -368,6 +377,7 @@ class HarnessRuntime:
                 catalog_meta=catalog_meta,
                 provider_tags=_provider_tags(session, spec),
                 baseline_version=org_row.version,
+                instructions_override=instructions is not None,
             )
 
     # ---------------------------------------------------------------- entry point
@@ -391,6 +401,7 @@ class HarnessRuntime:
         data_classification: str | None = None,
         parent_classification: str | None = None,
         trace_parent=None,
+        instructions: dict | None = None,
     ) -> InvokeResult:
         """Runs one turn. `mode` picks the revision (`live`: active, `test`: staged); `traffic` how it is recorded
         (`live` through ingest; `test`/`gate` in the ledger only) - it defaults from `mode`.
@@ -399,15 +410,20 @@ class HarnessRuntime:
         `force_difficulty` override tier selection and are accepted only for non-live traffic (design.md D4).
         `difficulty_only` (non-live only) stops a router after its routing call, or a tiered agent after its estimator,
         and reports the measured difficulty in `difficulty_signal` - how a tier sweep rates each case (D7).
-        `trace_parent`: the OTel context of a router's hand-off span; the turn's spans are nested inside it."""
+        `trace_parent`: the OTel context of a router's hand-off span; the turn's spans are nested inside it.
+        `instructions`: `{system_prompt?, skills?}` replacing the revision's own for this run - non-live traffic only,
+        so a live turn always runs (and is evaluated as) exactly its revision."""
         traffic = traffic or ("test" if mode == "test" else "live")
+        if instructions is not None and traffic == "live":
+            raise InvokeRejected("instructions_live", "a system prompt or skills override is accepted only as test "
+                                 "traffic")
         if traffic == "live" and (force_tier is not None or force_difficulty is not None or difficulty_only):
             raise InvokeRejected("forced_tier_live", "a forced tier or difficulty is accepted only in test mode")
         if force_tier is not None and force_tier not in TIERS:
             raise InvokeRejected("invalid_tier", f"unknown tier '{force_tier}' (tiers: {', '.join(TIERS)})")
         if force_difficulty is not None and not 0 <= force_difficulty <= 1:
             raise InvokeRejected("invalid_tier", "a forced difficulty must lie in [0, 1]")
-        plan = self._plan(agent_id, mode=mode)
+        plan = self._plan(agent_id, mode=mode, instructions=instructions)
         sid = session_id or uuid.uuid4().hex
         key = (agent_id, sid)
         if key in self._busy_sessions:
@@ -500,6 +516,7 @@ class HarnessRuntime:
             harness_attributes={
                 T.HARNESS_RUN_ID: run_id, T.HARNESS_REVISION: plan.revision_number,
                 T.HARNESS_SPEC_HASH: plan.spec_hash, T.HARNESS_TRAFFIC: traffic,
+                **({T.HARNESS_INSTRUCTIONS_OVERRIDE: True} if plan.instructions_override else {}),
                 **request_class.trace_attributes(),
             },
         )

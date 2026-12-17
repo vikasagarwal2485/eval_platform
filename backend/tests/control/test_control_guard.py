@@ -127,3 +127,109 @@ async def test_embeddings_input_is_decided_as_a_user_message():
     data = {"model": "ext-chat__default", "input": ["jane@example.com"]}
     await g.async_pre_call_hook(_key(agent_id=1), None, data, "aembedding")
     assert calls[0][1]["messages"] == [{"role": "user", "content": "jane@example.com"}]
+
+
+async def test_the_test_grant_is_forwarded_and_the_redactions_come_back_as_a_header():
+    """add-external-agent-policy-specs: the grant reaches the decision service (which alone checks it), and the
+    policy redactions travel back to the agent as counts."""
+    calls = []
+    answer = {"decision": "redact", "group": "ext-chat__default", "decision_id": 9, "mode": "enforce",
+              "messages": [{"role": "user", "content": "mail [REDACTED_EMAIL]"}], "governance_revision": 2,
+              "redactions_header": "pre_model:request-pii:agent:email=1"}
+    data = _data()
+    data["proxy_server_request"]["headers"]["x-eval-test-grant"] = "g-123"
+    out = await _guard(answer, calls=calls).async_pre_call_hook(_key(agent_id=1), None, data, "acompletion")
+    assert calls[0][1]["headers"]["x-eval-test-grant"] == "g-123"
+    headers = out["metadata"]["control_answer_headers"]
+    assert headers["x-eval-policy-redactions"] == "pre_model:request-pii:agent:email=1"
+    assert headers["x-eval-governance-revision"] == "2"
+
+
+# ------------------------------------------------------------------ add-external-agent-policy-specs D11: gateway span
+def _traced_guard(answer, **kw):
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return _guard(answer, tracer_provider=provider, **kw), exporter
+
+
+TRACE_ID = "4bf92f3577b34da6a3ce929d0e0e4736"
+PARENT_ID = "00f067aa0ba902b7"
+REDACTED = {"decision": "redact", "group": "ext-chat__default", "decision_id": 9, "mode": "enforce",
+            "messages": [{"role": "system", "content": "be brief"},
+                         {"role": "user", "content": "I am [REDACTED_PERSON], mail [REDACTED_EMAIL]"}],
+            "governance_revision": 2, "redactions_header": "pre_model:request-pii:agent:email=1,person=1"}
+
+
+def _traced_data():
+    data = _data(messages=[{"role": "system", "content": "be brief"},
+                           {"role": "user", "content": "I am Maria, mail maria@xyz.com"}])
+    data["proxy_server_request"]["headers"]["traceparent"] = f"00-{TRACE_ID}-{PARENT_ID}-01"
+    return data
+
+
+async def test_the_gateway_span_records_the_messages_as_forwarded_in_the_agents_trace():
+    g, exporter = _traced_guard(REDACTED)
+    out = await g.async_pre_call_hook(_key(agent_id=18, runtime="external"), None, _traced_data(), "acompletion")
+    span_hex = out["metadata"]["control_answer_headers"]["x-eval-gateway-span-id"]
+    kwargs = {"litellm_params": {"metadata": out["metadata"]}}
+    response = SimpleNamespace(usage=SimpleNamespace(total_tokens=30, prompt_tokens=20, completion_tokens=10),
+                               model="ollama_chat/qwen3:8b")
+    await g.async_log_success_event(kwargs, response, None, None)
+    (span,) = exporter.get_finished_spans()
+    # in the agent's trace, under the span that sent the traceparent
+    assert format(span.context.trace_id, "032x") == TRACE_ID and format(span.parent.span_id, "016x") == PARENT_ID
+    assert format(span.context.span_id, "016x") == span_hex and span.name == "chat ext-chat__default"
+    a = span.attributes
+    sent = json.loads(a["gen_ai.input.messages"])
+    assert sent[1] == {"role": "user", "parts": [{"type": "text",
+                                                  "content": "I am [REDACTED_PERSON], mail [REDACTED_EMAIL]"}]}
+    assert "maria" not in a["gen_ai.input.messages"].lower()  # never the text before redaction
+    assert (a["control.decision"], a["control.decision_id"], a["harness.governance.revision"]) == ("redact", 9, 2)
+    assert a["harness.policy.redactions"] == "pre_model:request-pii:agent:email=1,person=1"
+    assert (a["gen_ai.agent.id"], a["turn.id"], a["gen_ai.response.model"]) == (18, "t1", "ollama_chat/qwen3:8b")
+    assert (a["gen_ai.usage.input_tokens"], a["gen_ai.usage.output_tokens"]) == (20, 10)
+    assert g._spans == {}  # ended and forgotten
+
+
+async def test_a_refused_call_gets_a_span_without_messages():
+    g, exporter = _traced_guard({"decision": "deny", "code": "provider_not_allowed", "reason": "no", "decision_id": 3,
+                                 "mode": "enforce"})
+    with pytest.raises(HTTPException):
+        await g.async_pre_call_hook(_key(agent_id=18), None, _traced_data(), "acompletion")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["control.decision"] == "deny" and "gen_ai.input.messages" not in span.attributes
+    assert span.attributes["error.type"] == "provider_not_allowed" and not span.status.is_ok
+
+
+async def test_message_capture_can_be_turned_off_and_a_failed_call_ends_its_span():
+    g, exporter = _traced_guard(REDACTED, capture_messages=False)
+    out = await g.async_pre_call_hook(_key(agent_id=18), None, _traced_data(), "acompletion")
+    await g.async_log_failure_event({"litellm_params": {"metadata": out["metadata"]},
+                                     "exception": TimeoutError("upstream")}, None, None, None)
+    (span,) = exporter.get_finished_spans()
+    assert "gen_ai.input.messages" not in span.attributes and span.attributes["control.decision"] == "redact"
+    assert span.attributes["error.type"] == "TimeoutError" and not span.status.is_ok
+
+
+async def test_without_tracing_there_is_no_span_header():
+    out = await _guard(REDACTED).async_pre_call_hook(_key(agent_id=18), None, _traced_data(), "acompletion")
+    assert "x-eval-gateway-span-id" not in out["metadata"]["control_answer_headers"]
+
+
+def test_the_gateway_uses_the_sdks_attribute_names():
+    import sys
+
+    sys.path.insert(0, str(GUARD.parents[1] / "agents"))
+    from eval_agent_sdk import tracing as sdk
+
+    for name in ("GEN_AI_OPERATION_NAME", "GEN_AI_REQUEST_MODEL", "GEN_AI_INPUT_MESSAGES", "GEN_AI_AGENT_ID",
+                 "CONTROL_DECISION", "CONTROL_DECISION_ID", "CONTROL_MODE", "HARNESS_POLICY_REDACTIONS",
+                 "HARNESS_GOVERNANCE_REVISION", "HARNESS_DATA_CLASSIFICATION", "HARNESS_SUBSTITUTED_FROM",
+                 "ERROR_TYPE"):
+        assert getattr(guard_mod, name) == getattr(sdk, name), name
+    assert sdk.CONTROL_HEADER_ATTRIBUTES[guard_mod.SPAN_HEADER] == sdk.HARNESS_GATEWAY_SPAN_ID

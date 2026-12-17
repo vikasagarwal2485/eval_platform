@@ -7,7 +7,7 @@ import { jsonError, mockApi } from '../test/utils';
 import type { ResultItem } from '../api/types';
 import CaseDrilldown from './CaseDrilldown';
 
-// add-otel-tracing: CaseDrilldown now renders SpanTree, which calls useTrace() (useQuery) - every
+// add-otel-tracing: CaseDrilldown now renders TraceView, which calls useTrace() (useQuery) - every
 // render() call below needs a QueryClientProvider ancestor, even for a result with no trace_id
 // (react-query requires the provider regardless of whether the query is enabled).
 function render(ui: ReactElement) {

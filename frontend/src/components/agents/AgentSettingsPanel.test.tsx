@@ -84,6 +84,79 @@ describe('AgentSettingsPanel', () => {
     });
   });
 
+  it('shows a configured evaluator that is no longer in the model list, and lets it be removed', async () => {
+    const gemma = {
+      name: '@ollama-main/gemma4:e4b',
+      digest: 'd',
+      size_bytes: null,
+      parameter_size: null,
+      quantization: null,
+      family: null,
+      capabilities: [],
+      thinking: false,
+      source: 'cloud' as const,
+      provider: null,
+      provider_kind: null,
+      display_name: null,
+      reasoning: false,
+      classification: false,
+      available: true,
+      unavailable_reason: null,
+    };
+    const a = agent({
+      eval_config: { ...agent().eval_config, evaluators: ['qwen2.5:0.5b', gemma.name] },
+    });
+    const api = mockApi({ 'GET /models': [gemma], 'GET /agents': [a], 'PATCH /agents/1': a });
+    render(<AgentSettingsPanel agent={a} />);
+
+    const stale = await screen.findByRole('checkbox', { name: 'qwen2.5:0.5b' });
+    expect(stale).toBeChecked();
+    expect(screen.getByText('not in the model list')).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(stale);
+    await user.click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
+    await waitFor(() => expect(api.calls.some((c) => c.method === 'PATCH')).toBe(true));
+    const body = api.calls.find((c) => c.method === 'PATCH')!.body as {
+      eval_config: { evaluators: string[] };
+    };
+    expect(body.eval_config.evaluators).toEqual([gemma.name]);
+  });
+
+  it('offers only external agents as hand-off targets and flags saved targets that cannot be used', async () => {
+    const router = agent({
+      name: 'ext-router',
+      kind: 'router',
+      handoff_agent_names: ['hosted-chat', 'gone'],
+    });
+    const others = [
+      agent({ id: 2, name: 'ext-reasoner', kind: 'reasoning' }),
+      agent({ id: 3, name: 'hosted-chat', kind: 'chatbot', runtime: 'hosted' }),
+    ];
+    const api = mockApi({
+      'GET /models': [],
+      'GET /agents': [router, ...others],
+      'PATCH /agents/1': router,
+    });
+    render(<AgentSettingsPanel agent={router} />);
+
+    const group = await screen.findByRole('group', { name: 'Hand-off agents' });
+    await screen.findByText('ext-reasoner', { exact: false });
+    expect(group).toHaveTextContent('hosted - cannot be a target');
+    expect(group).toHaveTextContent('no longer registered');
+
+    const user = userEvent.setup();
+    const boxes = () => Array.from(group.querySelectorAll('input[type=checkbox]'));
+    await user.click(boxes()[0]); // untick hosted-chat
+    await user.click(boxes()[0]); // untick gone
+    await user.click(screen.getByRole('checkbox', { name: /ext-reasoner/ }));
+    await user.click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
+    await waitFor(() => expect(api.calls.some((c) => c.method === 'PATCH')).toBe(true));
+    expect(api.calls.find((c) => c.method === 'PATCH')!.body).toMatchObject({
+      handoff_agent_names: ['ext-reasoner'],
+    });
+  });
+
   it('confirms a saved change with a toast', async () => {
     const a = agent();
     mockApi({

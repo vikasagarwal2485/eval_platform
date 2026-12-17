@@ -21,6 +21,7 @@ from app.models import (
     HarnessLabelItem,
     HarnessRun,
     HarnessRunLabel,
+    iso_utc,
 )
 
 DIMENSIONS = ("intent", "domain", "band")
@@ -112,7 +113,7 @@ def routing_check(session: Session, turn: AgentTurn) -> dict | None:
             })
         return {"state": "failed" if label.error else "checked", "labeller": label.model, "error": label.error,
                 "off_catalog": label.off_catalog or [], "latency_ms": label.latency_ms,
-                "checked_at": label.created_at.isoformat() if label.created_at else None, "dimensions": dims}
+                "checked_at": iso_utc(label.created_at), "dimensions": dims}
     cfg = session.get(HarnessImprovementConfig, run.agent_id)
     if cfg is None or not cfg.enabled:
         return {"state": "off"}

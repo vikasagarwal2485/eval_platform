@@ -223,8 +223,9 @@ function CreateAgentForm() {
   const create = useCreateAgent();
   const { data: models, isLoading: modelsLoading } = useModels();
   const { data: allAgents } = useAgents();
-  // A hand-off target's own kind is purely descriptive - any kind is a valid hand-off agent.
-  const handoffCandidates = allAgents ?? [];
+  // Any kind can be a hand-off target, but only an external agent: an external router hands off by spawning the
+  // target's own script, which a hosted agent does not have.
+  const handoffCandidates = (allAgents ?? []).filter((a) => (a.runtime ?? 'external') !== 'hosted');
 
   const ackNeeded =
     create.error instanceof ApiError && create.error.code === 'ack_required'
@@ -315,10 +316,11 @@ function CreateAgentForm() {
       </div>
       <div className="field">
         <label htmlFor="agent-kind">Kind</label>
-        {/* Only the kinds the external agent code in agents/ implements (chatbot.py, reasoning_agent.py,
-            classifier_router_agent.py). An agent's settings still accept every kind. */}
+        {/* Only the kinds the external agent code in agents/ implements (chatbot.py - also run as kind qa -,
+            reasoning_agent.py, classifier_router_agent.py). An agent's settings still accept every kind. */}
         <select id="agent-kind" value={kind} onChange={(e) => setKind(e.target.value as AgentKind)}>
           <option value="chatbot">Chatbot</option>
+          <option value="qa">QA / support (chatbot script)</option>
           <option value="reasoning">Reasoning</option>
           <option value="router">Router</option>
         </select>
@@ -327,8 +329,9 @@ function CreateAgentForm() {
         <div className="field">
           <span>Hand-off agents</span>
           <p className="small muted mt-0">
-            One or more separate, independently registered agents this router may hand problems off
-            to - any kind - at least one is required.
+            One or more separate, independently registered <strong>external</strong> agents this
+            router may hand problems off to (hosted agents have no script to spawn) - at least one
+            is required.
           </p>
           <div className="stack gap-sm" role="group" aria-label="Hand-off agents">
             {handoffCandidates.map((a) => (
@@ -351,7 +354,7 @@ function CreateAgentForm() {
             ))}
             {handoffCandidates.length === 0 && (
               <p className="small muted">
-                No other agents are registered yet - register one first.
+                No external agents are registered yet - register one first.
               </p>
             )}
           </div>

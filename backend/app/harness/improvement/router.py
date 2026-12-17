@@ -40,9 +40,24 @@ def _ref(spec: AgentSpec, key: str | None) -> str | None:
     return None
 
 
+def _external_spec(agent: Agent) -> AgentSpec | None:
+    """An external router routes through the platform (`POST /api/control/v1/route`) by the shared catalog, with its
+    declared `classification` (and `routing`) models - the spec the platform routes it with."""
+    from app.control.routing import RouteRejected, router_spec
+
+    try:
+        return router_spec(agent)
+    except RouteRejected:
+        return None  # declares no classification model
+
+
 def router_models(session: Session, agent: Agent) -> RouterModels | None:
-    """None when the agent has no active revision or is not a catalog router."""
-    spec = active_spec(session, agent)
+    """None when the agent is not a catalog router: a hosted one without an active revision of one, or an external
+    one that is not router-kind or declares no classification model."""
+    if (agent.runtime or "external") == "hosted":
+        spec = active_spec(session, agent)
+    else:
+        spec = _external_spec(agent) if agent.kind == "router" else None
     if spec is None or not isinstance(spec.driver, RouterDriver) or spec.driver.rules is None:
         return None
     classifier = _ref(spec, spec.driver.classifier)

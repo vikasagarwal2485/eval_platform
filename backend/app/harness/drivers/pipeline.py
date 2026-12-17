@@ -41,6 +41,7 @@ async def run(ctx: RunContext) -> str:
                 ended_at=result.ended_at,
                 kind=step.kind or step.id,
                 attributes=result.harness_attributes or None,
+                input_messages=result.sent_messages,
             )
             if hook.denied is not None:
                 raise PolicyDenied(hook.denied)

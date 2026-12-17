@@ -9,11 +9,14 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import repo
 from app.api.deps import get_actor, get_session
 from app.control import governance as control_governance
+from app.control import governance_spec
 from app.control.keys import ensure_control_key, needs_control_key
 from app.core import agent_catalog
 from app.core.agent_export import export_rows, to_csv
@@ -95,7 +98,16 @@ def _agent_out(agent: Agent) -> dict:
         # governance status over the last 7 days (design.md D7)
         "governance": control_governance.out(agent),
         "governance_status": _governance_status(agent),
+        # add-external-agent-policy-specs: an external agent's active and staged governance revision numbers
+        "governance_revisions": _governance_revisions(agent),
     }
+
+
+def _governance_revisions(agent: Agent) -> dict | None:
+    if (agent.runtime or "external") == "hosted":
+        return None
+    revs = {r.status: r.number for r in agent.spec_revisions if r.status in ("active", "staged")}
+    return {"active": revs.get("active"), "staged": revs.get("staged")}
 
 
 def _governance_status(agent: Agent) -> dict | None:
@@ -160,6 +172,9 @@ def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dic
         "status": turn.status,
         "governance": turn.governance,  # add-shared-control-plane D7
         "governance_detail": turn.governance_detail,
+        # add-external-agent-policy-specs: test traffic and the governance revision the turn ran under
+        "traffic": turn.traffic or "live",
+        "governance_revision": turn.governance_revision,
         "input": turn.input,
         "output": turn.output,
         "thinking": turn.thinking,
@@ -238,6 +253,9 @@ def create_agent(body: AgentCreate, request: Request, actor: str = Depends(get_a
     except ValueError as exc:
         return _err(422, "invalid_settings", str(exc))
     control_governance.apply(session, agent, governance, actor=actor, created=True)
+    # add-external-agent-policy-specs: registration's governance becomes the agent's active governance revision 1
+    governance_spec.create_active(session, agent, governance_spec.from_values(governance), actor=actor,
+                                  note="registration")
     out = _agent_out(agent)
     out["token"] = token  # shown once
     # Keeps the gateway's per-agent model groups matching the registry (add-gateway-model-sync) - never raises,
@@ -285,15 +303,10 @@ def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, act
         return _err(422, "managed_by_spec", f"{', '.join(governance)} of a hosted agent come from its active spec "
                     "revision (governance and models); create, stage and promote a new revision instead")
     if governance:
-        declared_for_check = body.declared_models if body.declared_models is not None else current.declared_models
-        try:
-            control_governance.validate(session, governance, declared_models=declared_for_check)
-            repo.check_provider_acks(session, control_governance.fallback_refs(governance),
-                                     repo.merge_acks(current.provider_acks or {}, body.provider_acks))
-        except control_governance.GovernanceInvalid as exc:
-            return _err(422, exc.code, str(exc))
-        except repo.AckRequired as exc:
-            return _err(422, "ack_required", str(exc), provider=exc.provider)
+        # add-external-agent-policy-specs: an external agent's governance is its versioned governance spec
+        return _err(409, "governance_in_spec", f"{', '.join(governance)} of an external agent are changed through its "
+                    f"governance spec: create, stage and promote a revision (POST /api/harness/agents/{agent_id}/"
+                    "revisions)")
     if (current.runtime or "external") == "hosted":
         # add-config-first-agent-harness (design.md D5): a hosted agent's declared models, hand-off targets and kind
         # come from its active spec revision; they change only by promoting or rolling back a revision.
@@ -322,10 +335,8 @@ def update_agent(agent_id: int, body: AgentSettingsUpdate, request: Request, act
         return _err(422, "ack_required", str(exc), provider=exc.provider)
     except ValueError as exc:
         return _err(422, "invalid_settings", str(exc))
-    if governance:
-        control_governance.apply(session, agent, governance, actor=actor)
     out = _agent_out(agent)
-    if body.declared_models is not None or "policy_fallbacks" in governance:
+    if body.declared_models is not None:
         # Only re-sync when this update actually touched declared_models (or the policy fallbacks) - every other settings field (sample
         # rate, rubric, ...) has nothing for the gateway to know about.
         settings = request.app.state.settings
@@ -473,6 +484,130 @@ def rotate_playground_credentials(agent_id: int, request: Request, session: Sess
     return out
 
 
+class TestRunIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    input: str = Field(min_length=1, max_length=20_000)
+    revision: Literal["live", "staged"] = "live"
+    # passed to the script as `--system-prompt` / `--skill` (the flags the Playground used to send)
+    system_prompt: str | None = Field(default=None, max_length=20_000)
+    skills: list[str] = []
+
+
+@router.post("/{agent_id}/test-runs")
+async def create_test_run(agent_id: int, body: TestRunIn, request: Request, actor: str = Depends(get_actor),
+                          session: Session = Depends(get_session)):
+    """add-external-agent-policy-specs (D4, D9): the Test console for an external agent - spawns its real script with
+    `input` under a platform-issued grant, against its active revision (`live`) or its staged one. The grant expires
+    with the spawn and is revoked when it returns; the turn is test traffic, never evaluated.
+
+    add-external-test-run-ledger: the run is recorded (`running`) before the spawn and completed when it returns; a
+    router's run also issues one grant per hand-off target, so its children's turns are test traffic in the same
+    run. Its turns are the turns reported under its grants."""
+    from app.core import agent_catalog, test_runs
+    from app.core.playground_spawn import handoff_targets, is_busy, spawn_timeout
+    from app.models import AgentSpecRevision
+
+    settings = request.app.state.settings
+    agent = repo.get_agent(session, agent_id)
+    if (agent.runtime or "external") == "hosted":
+        return _err(422, "not_external", "a hosted agent is tested through POST /api/harness/agents/{id}/invoke")
+    if not agent.playground_eligible:
+        return _err(422, "not_playground_eligible", f"agent '{agent.name}' cannot be spawned: enable its Playground "
+                    "first (the Test console runs its real script)")
+    revision_id, number = None, None
+    if body.revision == "staged":
+        staged = session.scalar(select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id,
+                                                                AgentSpecRevision.status == "staged"))
+        if staged is None:
+            return _err(409, "no_staged_revision", f"agent '{agent.name}' has no staged governance revision")
+        revision_id, number = staged.id, staged.number
+    else:
+        number = governance_spec.resolve(session, agent).revision
+    unknown = [n for n in body.skills if repo.get_skill_by_name(session, n) is None]
+    if unknown:
+        return _err(422, "unknown_skill", f"no skill named {', '.join(repr(n) for n in unknown)} exists")
+    if is_busy(agent.id):
+        return _err(409, "agent_busy", f"agent '{agent.name}' already has a spawn in progress")
+    targets: dict = {}
+    flavor = agent_catalog.get_flavor(agent.flavor or "")
+    if flavor is not None and flavor.kind == "router":
+        try:
+            targets = handoff_targets(session, agent, flavor)
+        except SpawnError as exc:
+            return _err(422, "spawn_failed", str(exc))
+    system_prompt = (body.system_prompt or "").strip() or None
+    # D9: like a hosted agent's console, a run of the live revision as the agent itself would run is a real live turn
+    # (live feed, evaluated, counted); a staged run or one with its own system prompt or skills is test traffic
+    traffic = "live" if body.revision == "live" and system_prompt is None and not body.skills else "test"
+    started = test_runs.start(session, agent, actor=actor, requested_revision=body.revision, revision_id=revision_id,
+                              governance_revision=number, input=body.input, system_prompt=system_prompt,
+                              skills=body.skills, ttl_s=spawn_timeout(agent) + 30, handoff_targets=targets,
+                              traffic=traffic)
+    run_id = started.run.id
+    session.commit()  # the spawned process checks its grants through its own requests
+    outcome: dict = {"status": "error", "stderr": "the test run was interrupted"}
+    try:
+        result = await spawn_agent(session, agent, settings, system_prompt=system_prompt, skills=body.skills,
+                                   task=body.input, extra_env=started.env)
+        outcome = {"status": result.status, "returncode": result.returncode, "stderr": result.stderr}
+    except AgentBusy as exc:  # lost a race with another spawn: nothing ran, so nothing is kept
+        session.rollback()
+        test_runs.discard(session, run_id)
+        session.commit()
+        outcome = {}
+        return _err(409, "agent_busy", str(exc))
+    except SpawnError as exc:
+        outcome = {"status": "spawn_failed", "stderr": str(exc)}
+        return _err(422, "spawn_failed", str(exc), run_id=run_id)
+    finally:
+        if outcome:
+            session.rollback()
+            test_runs.finish(session, run_id, **outcome)
+            session.commit()
+    out = {"status": result.status, "revision": body.revision, "governance_revision": number, "run_id": run_id,
+           "traffic": traffic,
+           "turn_ids": test_runs.own_turn_ids(session, run_id, agent.id)}
+    if result.returncode is not None:
+        out["returncode"] = result.returncode
+    if result.stderr:
+        out["stderr"] = result.stderr
+    return out
+
+
+@router.get("/{agent_id}/test-runs")
+def list_test_runs(agent_id: int, response: Response, status: str | None = None, limit: int = 50, offset: int = 0,
+                   session: Session = Depends(get_session)):
+    """add-external-test-run-ledger (D4, D6): an external agent's Test console runs, newest first, each with a summary
+    over its turns (model and tool calls, tokens, decision counts by outcome)."""
+    from app.core import test_runs
+    from app.models import ExternalTestRun
+
+    repo.get_agent(session, agent_id)
+    limit = max(1, min(limit, 100))
+    q = select(ExternalTestRun).where(ExternalTestRun.agent_id == agent_id)
+    if status:
+        q = q.where(ExternalTestRun.status == status)
+    total = session.scalar(select(func.count()).select_from(q.subquery()))
+    rows = list(session.scalars(q.order_by(ExternalTestRun.started_at.desc(), ExternalTestRun.id)
+                                .limit(limit).offset(max(0, offset))))
+    response.headers["X-Total-Count"] = str(total or 0)
+    return test_runs.summaries(session, rows)
+
+
+@router.get("/{agent_id}/test-runs/{run_id}")
+def get_test_run(agent_id: int, run_id: str, session: Session = Depends(get_session)):
+    """One Test console run with each of its turns - the agent's own and its hand-off children's."""
+    from app.core import test_runs
+    from app.models import ExternalTestRun
+
+    repo.get_agent(session, agent_id)
+    run = session.get(ExternalTestRun, run_id)
+    if run is None or run.agent_id != agent_id:
+        return _err(404, "not_found", f"test run '{run_id}' not found for agent {agent_id}")
+    return test_runs.detail(session, run)
+
+
 @router.post("/{agent_id}/playground/spawn")
 async def spawn_playground_agent(
     agent_id: int, body: PlaygroundSpawnIn, request: Request, session: Session = Depends(get_session)
@@ -508,11 +643,13 @@ def list_turns(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    traffic: Literal["live", "test"] = "live",
     session: Session = Depends(get_session),
 ):
     repo.get_agent(session, agent_id)
+    # add-external-agent-policy-specs: Test console turns are listed only with `traffic=test`
     turns = repo.list_turns(
-        session, agent_id, session_external_id=session_id, status=status, limit=limit, offset=offset
+        session, agent_id, session_external_id=session_id, status=status, limit=limit, offset=offset, traffic=traffic
     )
     # add-classifier-improvement-loop: whether each routed turn's routing decision was checked, so the list can tell
     # a turn judged only on its routing ("partially evaluated") from one not judged at all

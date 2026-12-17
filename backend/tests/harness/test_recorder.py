@@ -49,7 +49,9 @@ def _simulate(target) -> None:
 def _span_view(spans):
     out = []
     for s in sorted(spans, key=lambda s: (s.parent is not None, s.start_time)):
-        attrs = {k: v for k, v in s.attributes.items() if k not in HARNESS_ATTRS}
+        # `gen_ai.input.messages` is the hosted runtime's only: it records the input after its `pre_model` policies,
+        # which an external agent's SDK never sees (the gateway redacts after it)
+        attrs = {k: v for k, v in s.attributes.items() if k not in HARNESS_ATTRS and k != "gen_ai.input.messages"}
         out.append((s.name, s.kind.name, attrs, s.status.status_code.name, s.parent is not None))
     return out
 
@@ -160,3 +162,29 @@ def test_a_chat_span_names_its_provider_only_when_known():
              if s.attributes.get("gen_ai.operation.name") == "chat"}
     assert chats["ollama_chat/qwen3:8b"]["gen_ai.provider.name"] == "ollama"
     assert "gen_ai.provider.name" not in chats["gpt-4o-2024-08-06"]
+
+
+def test_a_model_call_span_records_the_messages_as_sent():
+    """The input as it reached the model - after `pre_model` - on the ledger span and as `gen_ai.input.messages`, so
+    a redaction can be confirmed from the trace; the reply as `gen_ai.output.messages`."""
+    import json
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    rec = TurnRecorder(session_id="s", turn_id="t", input_text="hi", reference=None, system_prompt=None, agent_name="a",
+                       tracer_provider=provider)
+    sent = [{"role": "system", "content": "be brief"}, {"role": "user", "content": "mail [REDACTED_EMAIL]"}]
+    rec.llm_call(model="qwen3:8b", output="ok", input_messages=sent)
+    rec.finish(output="ok", error=None)
+    assert rec.spans[-1]["input_messages"] == sent
+    chat = next(s for s in exporter.get_finished_spans() if s.attributes.get("gen_ai.operation.name") == "chat")
+    assert json.loads(chat.attributes[telemetry.GEN_AI_INPUT_MESSAGES]) == [
+        {"role": "system", "parts": [{"type": "text", "content": "be brief"}]},
+        {"role": "user", "parts": [{"type": "text", "content": "mail [REDACTED_EMAIL]"}]}]
+    assert json.loads(chat.attributes[telemetry.GEN_AI_OUTPUT_MESSAGES]) == [
+        {"role": "assistant", "parts": [{"type": "text", "content": "ok"}]}]

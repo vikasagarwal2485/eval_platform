@@ -594,23 +594,388 @@ pre.output {
   max-height: 320px;
   overflow: auto;
 }
-/* trace tree (SpanTree.tsx, shared by the case and agent-turn drill-downs): span names and
-   attribute values are raw strings with no natural break points - ids, URLs, serialized args -
-   and the span name sits in a `.row` flex item, which by default won't shrink below its content's
-   width. Without this, one long token pushed the whole drill-down panel (and the page under it)
-   wider than the window instead of wrapping or scrolling in place - found live. `overflow-wrap`
-   gives the text a break point so the flex item can actually shrink; `overflow-x: auto` is the
-   backstop for deep nesting (`marginLeft: depth * 16`) eating into the available width. */
+/* trace view (TraceView.tsx, shared by the case and agent-turn drill-downs), laid out like Grafana
+   Tempo's Explore: a search-result row, then a span waterfall. Span names, ids and attribute values
+   are raw strings with no natural break points, so every column has a fixed width and its text is
+   cut to one line with an ellipsis (`.trunc`, full text in a hover `title`) - without that one long
+   token pushed the whole drill-down panel wider than the window, or wrapped into a ragged block. */
 .trace {
   max-width: 100%;
-  overflow-x: auto;
+  min-width: 0;
 }
-.trace code {
+/* shared by every drill-down detail view (DetailParts.tsx) */
+.trunc {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trace .mono {
+  font-family: var(--mono);
+}
+
+/* search-result table */
+.trace-search {
+  table-layout: fixed;
+}
+.trace-search th,
+.trace-search td {
+  padding: var(--space-2);
+  vertical-align: middle;
+}
+.trace-col-id {
+  width: 30%;
+}
+.trace-col-start {
+  width: 27%;
+}
+.trace-col-service {
+  width: 17%;
+}
+.trace-col-name {
+  width: 16%;
+}
+.trace-col-duration {
+  width: 10%;
+}
+.trace-search-row {
+  cursor: pointer;
+}
+.trace-search-row:hover td,
+.trace-search-row.selected td {
+  background: var(--accent-soft);
+}
+button.trace-id {
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  font-family: var(--mono);
+}
+
+/* trace view */
+.trace-view {
+  margin-top: var(--space-2);
+  padding: var(--space-3);
+}
+.trace-view-head {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-3);
+  min-width: 0;
+}
+.trace-view-title {
+  font-weight: 600;
+  font-size: var(--font-size-h3);
+}
+.trace-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-4);
+  color: var(--text-muted);
+}
+.trace-stats strong {
+  color: var(--text);
+}
+.trace-expand-all {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+/* span waterfall: fixed 40/60 split between the span tree and its timeline */
+.trace-waterfall {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.trace-row {
+  display: grid;
+  grid-template-columns: minmax(0, 40%) minmax(0, 60%);
+  height: 30px;
+  border-bottom: 1px solid var(--border);
+}
+.trace-row:last-child {
+  border-bottom: 0;
+}
+.trace-ruler {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+.trace-ruler .trace-name-col {
+  padding-left: var(--space-2);
+}
+.trace-name-col {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding-left: calc(var(--trace-depth, 0) * 16px);
+  border-right: 1px solid var(--border);
+  border-left: 3px solid transparent;
+}
+.trace-timeline-col {
+  position: relative;
+  min-width: 0;
+  margin: 0 var(--space-5) 0 var(--space-3);
+}
+.trace-span .trace-timeline-col {
+  cursor: pointer;
+}
+.trace-span:hover,
+.trace-span.open {
+  background: var(--accent-soft);
+}
+.trace-tick {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: var(--font-size-micro);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.trace-tick:first-child {
+  transform: translate(0, -50%);
+}
+.trace-tick:last-child {
+  transform: translate(-100%, -50%);
+}
+.trace-bar {
+  position: absolute;
+  top: 50%;
+  height: 10px;
+  min-width: 2px;
+  transform: translateY(-50%);
+  border-radius: 2px;
+}
+.trace-bar-label {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: var(--font-size-micro);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.trace-toggle,
+.trace-span-name {
+  border: 0;
+  background: none;
+  padding: 0 var(--space-1);
+  border-radius: 4px;
+  height: 100%;
+}
+.trace-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 2px;
+  width: 30px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: var(--font-size-micro);
+}
+.trace-toggle-spacer {
+  display: inline-block;
+  width: 30px;
+  flex-shrink: 0;
+}
+.trace-span-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+}
+button.trace-toggle:hover:not(:disabled),
+button.trace-span-name:hover:not(:disabled) {
+  background: none;
+}
+button.trace-span-name:hover .trace-op {
+  text-decoration: underline;
+}
+.trace-service {
+  font-weight: 600;
+  flex-shrink: 0;
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trace-op {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.trace-service + .trace-op {
+  color: var(--text-muted);
+}
+.trace-error-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--bad);
+  flex-shrink: 0;
+}
+.trace-span.error .trace-op {
+  color: var(--bad);
+}
+
+/* span detail */
+.trace-span-detail {
+  padding: var(--space-3);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.trace-span-detail-head {
+  margin-bottom: var(--space-2);
+}
+.trace-span-detail-title {
+  font-weight: 600;
+}
+.kv-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: var(--space-2) var(--space-4);
+  margin: 0 0 var(--space-3);
+}
+.kv-fields > div {
+  min-width: 0;
+}
+.kv-fields dt {
+  font-size: var(--font-size-micro);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+.kv-fields dd {
+  margin: 0;
+  min-width: 0;
+}
+.kv-table {
+  table-layout: fixed;
+  margin: var(--space-1) 0 var(--space-2);
+  background: var(--surface);
+}
+.kv-key {
+  width: 35%;
+}
+.kv-table th,
+.kv-table td {
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--font-size-small);
+  vertical-align: top;
+}
+.kv-table th {
+  font-family: var(--mono);
+  font-weight: 400;
+}
+.kv-table td {
+  cursor: pointer;
+}
+.kv-full code {
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.trace-attrs {
+/* detail tables (hosted run spans and hand-offs, evaluations - RunLedger.tsx, AgentTurnDrilldown.tsx): the same
+   fixed-width, one-line-per-cell treatment as the trace view; a row opens an expanded row under it */
+.detail-table {
+  table-layout: fixed;
+  margin: var(--space-1) 0 var(--space-2);
+  font-size: var(--font-size-small);
+}
+.detail-table th,
+.detail-table td {
+  padding: var(--space-1) var(--space-2);
+  vertical-align: middle;
+}
+.detail-table .w-5 {
+  width: 5%;
+}
+.detail-table .w-10 {
+  width: 10%;
+}
+.detail-table .w-15 {
+  width: 15%;
+}
+.detail-table .w-20 {
+  width: 20%;
+}
+.detail-table .w-25 {
+  width: 25%;
+}
+.detail-row {
+  cursor: pointer;
+}
+.detail-row:hover td,
+.detail-row.selected td {
+  background: var(--accent-soft);
+}
+tr.selected td {
+  background: var(--accent-soft);
+}
+button.detail-row-toggle,
+button.detail-link {
+  width: 100%;
+  padding: 0;
+  text-align: left;
+  text-decoration: none;
+}
+button.detail-row-toggle:hover:not(:disabled),
+button.detail-link:hover:not(:disabled) {
+  background: none;
+  text-decoration: underline;
+}
+.detail-expanded > td {
+  background: var(--surface-2);
+  padding: var(--space-2) var(--space-3);
+}
+.detail-expanded .output {
+  max-height: 240px;
+}
+.detail-section > summary {
+  padding: var(--space-1) 0;
+}
+.detail-section[open] > summary {
+  margin-bottom: var(--space-1);
+}
+.run-detail {
+  min-width: 0;
+}
+.run-detail-id {
+  flex: 1;
+}
+.badge.trunc {
+  display: inline-block;
+  vertical-align: middle;
+}
+.text-warn {
+  color: var(--warn);
+}
+h3.detail-subhead {
+  margin: var(--space-2) 0 0;
+  font-size: var(--font-size-h3);
+}
+.routing-signal .kv-fields {
+  margin-bottom: var(--space-1);
+}
+.run-detail .mono,
+.detail-table .mono {
+  font-family: var(--mono);
+}
+td.clickable {
+  cursor: pointer;
+}
+.wrap {
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+
 details > summary {
   cursor: pointer;
   color: var(--text-muted);
@@ -1106,3 +1471,13 @@ dialog.modal .modal-actions {
   opacity: 0.6;
 }
 
+
+/* add-external-agent-policy-specs: a revision diff's added and removed lines */
+.diff-added {
+  background: var(--good-soft);
+  color: var(--good);
+}
+.diff-removed {
+  background: var(--bad-soft);
+  color: var(--bad);
+}

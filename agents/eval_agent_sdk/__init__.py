@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -48,6 +49,7 @@ from eval_agent_sdk.tracing import (
     GEN_AI_CONVERSATION_ID,
     GEN_AI_DATA_SOURCE_ID,
     GEN_AI_OPERATION_NAME,
+    GEN_AI_OUTPUT_MESSAGES,
     GEN_AI_PROVIDER_NAME,
     GEN_AI_REQUEST_MODEL,
     GEN_AI_TOOL_CALL_ARGUMENTS,
@@ -252,6 +254,20 @@ class Turn:
         block exits, so this may be called any time before that."""
         self._output = output
 
+    def _gateway_links(self, control: dict | None) -> list:
+        """A link to the gateway's span of this call (D11), which holds the messages as forwarded to the provider."""
+        span_hex = (control or {}).get("x-eval-gateway-span-id")
+        if not span_hex or self._root_span is None:
+            return []
+        try:
+            from opentelemetry.trace import Link, SpanContext, TraceFlags
+
+            root = self._root_span.get_span_context()
+            return [Link(SpanContext(trace_id=root.trace_id, span_id=int(span_hex, 16), is_remote=True,
+                                     trace_flags=TraceFlags(TraceFlags.SAMPLED)))]
+        except (ValueError, TypeError):
+            return []
+
     def llm_call(
         self,
         *,
@@ -327,7 +343,8 @@ class Turn:
         if self._root_span is not None:
             tracer = self._client._tracer_provider.get_tracer("eval_agent_sdk")
             span = tracer.start_span(
-                chat_span_name(model), context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT
+                chat_span_name(model), context=self._root_ctx, start_time=_iso_to_ns(started_at), kind=SpanKind.CLIENT,
+                links=self._gateway_links(control),
             )
             span.set_attribute(GEN_AI_OPERATION_NAME, "chat")
             span.set_attribute(GEN_AI_REQUEST_MODEL, model)
@@ -346,6 +363,9 @@ class Turn:
                 span.set_attribute("eval.ttft_ms", ttft_ms)
             if kind is not None:
                 span.set_attribute(EVAL_KIND, kind)
+            if output:  # the reply as received; the input is not set here (see tracing.GEN_AI_INPUT_MESSAGES)
+                span.set_attribute(GEN_AI_OUTPUT_MESSAGES, json.dumps(
+                    [{"role": "assistant", "parts": [{"type": "text", "content": output}]}], ensure_ascii=False))
             for attr, value in control_attrs.items():
                 span.set_attribute(attr, value)
             if error:
@@ -459,7 +479,7 @@ class AgentClient:
         batch_size: int = 20,
         flush_interval_s: float = 2.0,
         max_queue: int = 2000,
-        timeout_s: float = 5.0,
+        timeout_s: float = 15.0,
         max_attempts: int = 3,
         backoff_s: float = 0.5,
         redact: Callable[[dict], dict] | None = None,
@@ -482,6 +502,11 @@ class AgentClient:
         self._redact = redact
         self._queue: queue.Queue[dict] = queue.Queue(maxsize=max_queue)
         self.dropped = 0  # oldest-dropped counter, for observability
+        # events emitted but not yet delivered (or given up on) - including a batch the background thread has taken
+        # off the queue and is still sending, which `close()` must wait for: an empty queue alone does not mean the
+        # turn's `turn.end` reached the platform
+        self._pending = 0
+        self._pending_cv = threading.Condition()
         self._client = httpx.Client(timeout=timeout_s, transport=transport)
         # Set once per turn's own root span as GenAI semconv's agent-identity attributes (Turn.__init__)
         # - never fabricated: each stays unset unless the caller actually knows it (e.g. this platform's
@@ -546,11 +571,19 @@ class AgentClient:
 
         return connector_tools(self._client, self._base_url, self._token)
 
-    def close(self, timeout_s: float = 5.0) -> None:
-        """Flushes what it can within `timeout_s`, then stops the background thread."""
+    def close(self, timeout_s: float = 60.0) -> None:
+        """Waits up to `timeout_s` until every emitted event has been delivered (or given up on after its retries),
+        then stops the background thread. A busy platform can take several seconds to accept a turn's final batch;
+        stopping before it answers would lose the `turn.end` and leave the turn open until it is abandoned."""
         deadline = time.monotonic() + timeout_s
-        while not self._queue.empty() and time.monotonic() < deadline:
-            time.sleep(0.05)
+        with self._pending_cv:
+            while self._pending > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    print(f"eval-agent-sdk: {self._pending} event(s) not delivered to the platform within "
+                          f"{timeout_s:g}s; the turn may stay open", file=sys.stderr)
+                    break
+                self._pending_cv.wait(timeout=left)
         self._stop.set()
         self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
         self._client.close()
@@ -569,6 +602,7 @@ class AgentClient:
                 pass
         try:
             self._queue.put_nowait(event)
+            self._settle(+1)
             return
         except queue.Full:
             pass
@@ -576,12 +610,20 @@ class AgentClient:
         try:
             self._queue.get_nowait()
             self.dropped += 1
+            self._settle(-1)
         except queue.Empty:
             pass
         try:
             self._queue.put_nowait(event)
+            self._settle(+1)
         except queue.Full:
             self.dropped += 1  # lost the race with another producer thread; still never raises
+
+    def _settle(self, delta: int) -> None:
+        with self._pending_cv:
+            self._pending = max(0, self._pending + delta)
+            if self._pending == 0:
+                self._pending_cv.notify_all()
 
     def _drain_batch(self) -> list[dict]:
         batch: list[dict] = []
@@ -597,7 +639,10 @@ class AgentClient:
         return batch
 
     def _send(self, batch: list[dict]) -> None:
-        headers = {"Authorization": f"Bearer {self._token}"}
+        from eval_agent_sdk.control import test_grant_headers
+
+        # a Test console spawn's turns are test traffic (add-external-agent-policy-specs D6)
+        headers = {"Authorization": f"Bearer {self._token}", **test_grant_headers()}
         for attempt in range(self._max_attempts):
             try:
                 resp = self._client.post(self._url, json=batch, headers=headers)
@@ -607,13 +652,19 @@ class AgentClient:
                 pass
             if attempt + 1 < self._max_attempts:
                 time.sleep(self._backoff_s * (2**attempt))
-        # exhausted retries: the batch is dropped rather than blocking or growing the queue further
+        # exhausted retries: the batch is dropped rather than blocking or growing the queue further - said on stderr,
+        # since a lost `turn.end` otherwise only shows up later as an abandoned turn
+        print(f"eval-agent-sdk: dropped {len(batch)} event(s) after {self._max_attempts} attempts to reach "
+              f"{self._url}", file=sys.stderr)
 
     def _run(self) -> None:
         while not self._stop.is_set():
             batch = self._drain_batch()
             if batch:
-                self._send(batch)
+                try:
+                    self._send(batch)
+                finally:
+                    self._settle(-len(batch))
 
 
 def whoami(platform_url: str, token: str, *, timeout: float = 10.0) -> dict:

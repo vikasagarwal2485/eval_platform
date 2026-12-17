@@ -1,10 +1,8 @@
 import { useState } from 'react';
-import GovernanceFields, { DEFAULT_GOVERNANCE, governanceChanges } from './GovernanceFields';
 import { ApiError } from '../../api/client';
 import { useAgentMutations, useAgents, useModels } from '../../api/hooks';
 import type {
   Agent,
-  AgentGovernance,
   AgentKind,
   DeclaredModels,
   GatewaySyncResult,
@@ -15,6 +13,7 @@ import { useConfirm } from '../ConfirmDialog';
 import { useToast } from '../Toast';
 import DeclaredModelPicker from './DeclaredModelPicker';
 import EvaluatorPicker from './EvaluatorPicker';
+import PlaygroundSettings from './PlaygroundSettings';
 import { Banner, ErrorBox } from '../ui';
 import { DECLARED_MODELS_HINT, TASK_TYPE_OPTIONS } from '../../lib/declaredModelTasks';
 
@@ -251,9 +250,6 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
   const [rubric, setRubric] = useState<RubricCriterion[]>(agent.rubric ?? []);
   const [pendingAcks, setPendingAcks] = useState<string[]>([]);
   const [newToken, setNewToken] = useState<string | null>(null);
-  const [governance, setGovernance] = useState<AgentGovernance>(
-    agent.governance ?? DEFAULT_GOVERNANCE,
-  );
   const [gatewaySync, setGatewaySync] = useState<GatewaySyncResult | undefined>(undefined);
 
   const ackNeeded =
@@ -265,6 +261,15 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
   // (they change by promoting a revision on the Harness tab), so the form shows them read-only and
   // saves only the evaluation settings.
   const hosted = agent.runtime === 'hosted';
+
+  // An external router hands off by spawning the target's own script, so only other external agents can be
+  // targets. A saved target that is hosted or no longer registered stays listed (ticked) so it can be removed.
+  const handoffCandidates = (allAgents ?? []).filter(
+    (a) => a.id !== agent.id && (a.runtime ?? 'external') !== 'hosted',
+  );
+  const unusableHandoffs = allAgents
+    ? (handoffAgentNames ?? []).filter((n) => !handoffCandidates.some((a) => a.name === n))
+    : [];
 
   const save = () => {
     update.mutate(
@@ -278,8 +283,6 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
               // for a router, so changing kind away from it must clear the now-invalid list in the
               // same request - [] unambiguously means "cleared".
               handoff_agent_names: kind === 'router' ? handoffAgentNames : [],
-              // add-shared-control-plane: only what changed, so an unrelated save never re-checks the rest
-              ...governanceChanges(agent.governance ?? DEFAULT_GOVERNANCE, governance),
             }),
         eval_config: {
           evaluators,
@@ -358,6 +361,7 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
                 className="w-220"
               >
                 <option value="chatbot">Chatbot</option>
+                <option value="qa">QA / support (chatbot script)</option>
                 <option value="reasoning">Reasoning</option>
                 <option value="router">Router</option>
               </select>
@@ -381,36 +385,54 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
               <div className="field">
                 <span>Hand-off agents</span>
                 <p className="small muted mt-0">
-                  One or more separate, independently registered agents this router may hand
-                  problems off to - any kind (its own registered kind is purely descriptive; nothing
-                  in the spawn mechanism depends on it). At least one is required for a router-kind
-                  agent; the platform places no limit on how many, though today&apos;s reference
-                  router script only ever uses the first.
+                  One or more separate, independently registered <strong>external</strong> agents
+                  this router may hand problems off to. It hands off by running the target&apos;s
+                  own script with that agent&apos;s playground credentials, so hosted agents
+                  can&apos;t be targets: they have no script. At least one is required for a
+                  router-kind agent.
                 </p>
                 <div className="stack gap-sm" role="group" aria-label="Hand-off agents">
-                  {(allAgents ?? [])
-                    .filter((a) => a.id !== agent.id)
-                    .map((a) => (
-                      <label key={a.id} className="check">
-                        <input
-                          type="checkbox"
-                          checked={handoffAgentNames.includes(a.name)}
-                          onChange={(e) =>
-                            setHandoffAgentNames(
-                              e.target.checked
-                                ? [...handoffAgentNames, a.name]
-                                : handoffAgentNames.filter((n) => n !== a.name),
-                            )
-                          }
-                        />
-                        <span>
-                          {a.name} <span className="muted small">({a.kind})</span>
-                        </span>
-                      </label>
-                    ))}
-                  {(allAgents ?? []).filter((a) => a.id !== agent.id).length === 0 && (
+                  {unusableHandoffs.map((name) => (
+                    <label key={name} className="check">
+                      <input
+                        type="checkbox"
+                        checked
+                        onChange={() =>
+                          setHandoffAgentNames(handoffAgentNames.filter((n) => n !== name))
+                        }
+                      />
+                      <span>
+                        {name}{' '}
+                        <span className="badge warn">
+                          {allAgents?.some((a) => a.name === name)
+                            ? 'hosted - cannot be a target'
+                            : 'no longer registered'}
+                        </span>{' '}
+                        <span className="muted small">untick and save to remove</span>
+                      </span>
+                    </label>
+                  ))}
+                  {handoffCandidates.map((a) => (
+                    <label key={a.id} className="check">
+                      <input
+                        type="checkbox"
+                        checked={handoffAgentNames.includes(a.name)}
+                        onChange={(e) =>
+                          setHandoffAgentNames(
+                            e.target.checked
+                              ? [...handoffAgentNames, a.name]
+                              : handoffAgentNames.filter((n) => n !== a.name),
+                          )
+                        }
+                      />
+                      <span>
+                        {a.name} <span className="muted small">({a.kind})</span>
+                      </span>
+                    </label>
+                  ))}
+                  {allAgents && handoffCandidates.length === 0 && (
                     <p className="small muted">
-                      No other agents are registered yet - register one first.
+                      No other external agents are registered yet - register one first.
                     </p>
                   )}
                 </div>
@@ -419,11 +441,12 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
                 )}
               </div>
             )}
-            <GovernanceFields
-              value={governance}
-              onChange={setGovernance}
-              declaredKeys={declaredModelRows.map((r) => r.key)}
-            />
+            {/* add-external-agent-policy-specs: governance is a versioned spec, changed on its own tab */}
+            <p className="small muted" aria-label="Data governance moved">
+              Data governance (classification, enforcement, policy fallbacks, connectors, policies
+              and budgets) is this agent&apos;s versioned governance spec - change it on the{' '}
+              <a href={`/agents/${agent.id}?tab=governance-spec`}>Governance spec</a> tab.
+            </p>
           </>
         )}
         <div className="row">
@@ -453,7 +476,9 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             <button
               type="button"
               onClick={() =>
-                resume.mutate(undefined, { onSuccess: () => toast.success(`${agent.name} resumed.`) })
+                resume.mutate(undefined, {
+                  onSuccess: () => toast.success(`${agent.name} resumed.`),
+                })
               }
               disabled={resume.isPending}
             >
@@ -498,6 +523,8 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
           </Banner>
         )}
       </section>
+
+      {!hosted && <PlaygroundSettings agent={agent} />}
 
       <section className="card">
         <h2>Evaluation</h2>
@@ -591,7 +618,7 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             `python -m agents.reasoning_agent --gateway-key <virtual-key> \\\n  --platform-url <this platform's URL> --token <TOKEN> --problem "..."`}
           {agent.kind === 'router' &&
             `python -m agents.classifier_router_agent \\\n  --reasoning-agent-token <token> --reasoning-agent-gateway-key <key> \\\n  --platform-url <this platform's URL> --token <TOKEN> --problem "..."`}
-          {agent.kind === 'chatbot' &&
+          {(agent.kind === 'chatbot' || agent.kind === 'qa') &&
             (() => {
               const first = Object.values(agent.declared_models)[0];
               const model = first ? (typeof first === 'string' ? first : first.model) : '<model>';
@@ -599,8 +626,8 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             })()}
         </pre>
         <p className="small muted">
-          Prefer not to run this by hand? Enable this agent for the <strong>Playground</strong> tab
-          above to spawn it from the browser instead.
+          Prefer not to run this by hand? Enable the <strong>Playground</strong> above and run it
+          from the <strong>Test console</strong> tab instead.
         </p>
       </section>
     </div>

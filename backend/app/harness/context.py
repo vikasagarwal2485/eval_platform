@@ -207,6 +207,7 @@ class RunContext:
         result = await self.model_client.chat(
             route.group, outgoing, fallback_group=fallback_group, tools=tools, tool_choice=tool_choice
         )
+        result.sent_messages = [dict(m) for m in outgoing]  # after `pre_model`: what the model actually received
         if substituted_from is not None:
             result.harness_attributes = {**(result.harness_attributes or {}), T.HARNESS_SUBSTITUTED_FROM: substituted_from}
         cost = compute_cost(result.model, result.prompt_tokens, result.completion_tokens)

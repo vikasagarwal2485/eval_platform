@@ -1,6 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useRun, useRuns, type HarnessRunDetail, type PolicyDecision } from '../../api/harness';
+import {
+  useRun,
+  useRuns,
+  type HarnessRunDetail,
+  type PolicyDecision,
+  type RunSpan,
+} from '../../api/harness';
+import { Fields, KeyValueTable, Trunc, type AttrValue } from '../DetailParts';
 import { fmtDate, fmtMs } from '../../lib/format';
 import { Empty, ErrorBox, Spinner } from '../ui';
 import { RoutingSignalView } from './Catalog';
@@ -75,7 +82,113 @@ export function ClassificationView({ run }: { run: HarnessRunDetail }) {
   );
 }
 
-/** One run's detail: its revision and hash, usage, policy decisions, spans and its hand-off links both ways. */
+/** A link to another agent's run: in place when the caller can open it (the run ledger), otherwise to that
+ * agent's Runs tab with the run opened (`/agents/:id?tab=runs&run=:runId`). */
+export function runHref(agentId: number, runId: string): string {
+  return `/agents/${agentId}?tab=runs&run=${encodeURIComponent(runId)}`;
+}
+
+function spanAttributes(s: RunSpan): Record<string, AttrValue> {
+  const out: Record<string, AttrValue> = {};
+  if (s.model) out.model = s.model;
+  if (s.tool) out.tool = s.tool;
+  if (s.kind) out.kind = s.kind;
+  if (s.prompt_tokens != null) out.prompt_tokens = s.prompt_tokens;
+  if (s.completion_tokens != null) out.completion_tokens = s.completion_tokens;
+  for (const [k, v] of Object.entries(s.args ?? {}))
+    out[`args.${k}`] = typeof v === 'string' ? v : JSON.stringify(v);
+  for (const [k, v] of Object.entries(s.harness ?? {})) out[k] = v;
+  return out;
+}
+
+/** One span of a run: a fixed-width row (cut text, full on hover) that opens its tier, attributes and output. */
+function RunSpanRow({ span, index }: { span: RunSpan; index: number }) {
+  const [open, setOpen] = useState(false);
+  const text = span.output || span.result || '';
+  const tool = span.tool ?? (span.type === 'tool' ? span.name : null);
+  const hasTier =
+    !!span.harness &&
+    Object.keys(span.harness).some(
+      (k) => k.startsWith('harness.tier') || k === 'harness.difficulty',
+    );
+  return (
+    <>
+      <tr className={`detail-row${open ? ' selected' : ''}`} onClick={() => setOpen((o) => !o)}>
+        <td className="muted">{index + 1}</td>
+        <td>
+          <button
+            type="button"
+            className="link detail-row-toggle trunc"
+            aria-expanded={open}
+            title={span.name}
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpen((o) => !o);
+            }}
+          >
+            <span aria-hidden="true">{open ? '▾' : '▸'} </span>
+            {span.name}
+          </button>
+        </td>
+        <td>
+          <Trunc text={span.kind ?? span.type} />
+        </td>
+        <td>
+          <Trunc text={span.model ?? '—'} />
+        </td>
+        <td>
+          <Trunc text={tool ?? '—'} />
+        </td>
+        <td>
+          {span.error ? (
+            <span className="badge bad">error</span>
+          ) : (
+            <span className="badge good">ok</span>
+          )}
+        </td>
+      </tr>
+      {open && (
+        <tr className="detail-expanded">
+          <td colSpan={6}>
+            {span.error && <div className="field-error">Error: {span.error}</div>}
+            {hasTier && (
+              <div className="small mb-xs">
+                Tier: <TierChip span={span} />
+              </div>
+            )}
+            <KeyValueTable attributes={spanAttributes(span)} label={`Attributes of ${span.name}`} />
+            {span.input_messages && span.input_messages.length > 0 && (
+              <details>
+                <summary>Messages sent ({span.input_messages.length}, after pre_model policies)</summary>
+                {span.input_messages.map((m, i) => (
+                  <div key={i} className="mb-xs">
+                    <div className="small muted">{m.role}</div>
+                    <pre className="output">{m.content ?? ''}</pre>
+                  </div>
+                ))}
+              </details>
+            )}
+            {span.thinking && (
+              <details>
+                <summary>Reasoning ({span.thinking.length} chars)</summary>
+                <pre className="output">{span.thinking}</pre>
+              </details>
+            )}
+            {text && (
+              <details open>
+                <summary>{span.type === 'tool' ? 'Result' : 'Output'}</summary>
+                <pre className="output">{text}</pre>
+              </details>
+            )}
+          </td>
+        </tr>
+      )}
+    </>
+  );
+}
+
+/** One run's detail: a field grid (revision, hash, usage), its hand-off links both ways, classification, policy
+ * decisions and a span table whose rows open each span's attributes and output. */
 export function RunDetail({
   run,
   onOpen,
@@ -85,84 +198,148 @@ export function RunDetail({
 }) {
   const link = (agentId: number, runId: string, label: string) =>
     onOpen ? (
-      <button type="button" className="link" onClick={() => onOpen(agentId, runId)}>
+      <button
+        type="button"
+        className="link trunc detail-link"
+        title={label}
+        onClick={() => onOpen(agentId, runId)}
+      >
         {label}
       </button>
     ) : (
-      <Link to={`/agents/${agentId}`}>{label}</Link>
+      <Link className="trunc" title={label} to={runHref(agentId, runId)}>
+        {label}
+      </Link>
     );
+  const u = run.usage;
+  const handoffs = [
+    ...(run.parent ? [{ dir: 'From', ...run.parent }] : []),
+    ...run.children.map((c) => ({ dir: 'To', ...c })),
+  ];
   return (
-    <div className="stack" aria-label={`Run ${run.id}`}>
-      <div className="small">
-        <span className={`badge ${STATUS_BADGE[run.status] ?? ''}`}>{run.status}</span>{' '}
-        <span className="badge">{run.traffic}</span> revision {run.revision}{' '}
-        <code className="muted">{run.spec_hash.slice(0, 12)}</code>
-        {run.turn_id !== null && <span className="muted"> - turn #{run.turn_id}</span>}
+    <div className="stack run-detail" aria-label={`Run ${run.id}`}>
+      <div className="row">
+        <span className={`badge ${STATUS_BADGE[run.status] ?? ''}`}>{run.status}</span>
+        <span className="badge">{run.traffic}</span>
+        <Trunc text={`Run ${run.id}`} className="mono small run-detail-id" />
       </div>
-      {run.parent && (
-        <div className="small">
-          Handed off from{' '}
-          {link(
-            run.parent.agent_id,
-            run.parent.id,
-            `${run.parent.agent_name ?? 'agent'} run ${run.parent.id.slice(0, 8)}`,
-          )}
-        </div>
-      )}
-      {run.children.map((c) => (
-        <div key={c.id} className="small">
-          Handed off to{' '}
-          {link(c.agent_id, c.id, `${c.agent_name ?? 'agent'} run ${c.id.slice(0, 8)}`)} ({c.status}
-          )
-        </div>
-      ))}
+      <Fields
+        items={[
+          ['Agent', run.agent_name],
+          ['Revision', run.revision !== null ? String(run.revision) : null],
+          ['Spec hash', run.spec_hash],
+          ['Turn', run.turn_id !== null ? `#${run.turn_id}` : null],
+          ['Started', run.started_at ? fmtDate(run.started_at) : null],
+          ['Duration', fmtMs(u.duration_ms)],
+          ['Model calls', String(u.llm_calls ?? 0)],
+          ['Tool calls', String(u.tool_calls ?? 0)],
+          ['Tokens', String(u.total_tokens ?? 0)],
+          ['Cost', u.cost !== null && u.cost !== undefined ? `$${u.cost.toFixed(4)}` : null],
+          [
+            'Difficulty',
+            run.difficulty !== null && run.difficulty !== undefined
+              ? `${run.difficulty.toFixed(2)} (${run.difficulty_source})`
+              : null,
+          ],
+          [
+            'Routed as',
+            run.route_intent
+              ? run.route_intent + (run.route_domain ? ` · ${run.route_domain}` : '')
+              : null,
+          ],
+        ]}
+      />
       {run.error && <ErrorBox error={run.error} />}
-      <div className="small muted">
-        {run.usage.llm_calls} model call(s), {run.usage.tool_calls} tool call(s),{' '}
-        {run.usage.total_tokens} tokens
-        {run.usage.cost !== null && run.usage.cost !== undefined
-          ? `, $${run.usage.cost.toFixed(4)}`
-          : ''}
-        , {fmtMs(run.usage.duration_ms)}
-        {run.difficulty !== null && run.difficulty !== undefined && (
-          <>
-            , difficulty {run.difficulty.toFixed(2)} ({run.difficulty_source})
-          </>
-        )}
-      </div>
+
+      {handoffs.length > 0 && (
+        <table className="detail-table" aria-label="Hand-offs">
+          <colgroup>
+            <col className="w-15" />
+            <col />
+            <col className="w-20" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>Hand-off</th>
+              <th>Run</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {handoffs.map((h) => (
+              <tr key={`${h.dir}-${h.id}`}>
+                <td className="muted">{h.dir === 'From' ? 'Handed off from' : 'Handed off to'}</td>
+                <td>
+                  {link(h.agent_id, h.id, `${h.agent_name ?? 'agent'} run ${h.id.slice(0, 8)}`)}
+                </td>
+                <td>
+                  <span className={`badge ${STATUS_BADGE[h.status] ?? ''}`}>{h.status}</span>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+
       {run.data_classification && <ClassificationView run={run} />}
       {run.routing_signal && <RoutingSignalView record={run.routing_signal} />}
-      {run.route_intent && (
-        <div className="small muted">
-          Routed here as intent <code>{run.route_intent}</code>
-          {run.route_domain ? (
-            <>
-              , domain <code>{run.route_domain}</code>
-            </>
-          ) : null}
-        </div>
-      )}
       <DecisionList decisions={run.decisions} />
-      <ol className="list-tight" aria-label="Spans">
-        {run.spans.map((s, i) => (
-          <li key={i}>
-            <code>{s.name}</code>
-            {s.kind && <span className="badge">{s.kind}</span>} <TierChip span={s} />{' '}
-            {s.model && <span className="muted small">{s.model}</span>}
-            {s.error && <span className="badge bad">error</span>}
-          </li>
-        ))}
-      </ol>
+
+      {run.spans.length > 0 && (
+        <table className="detail-table" aria-label="Spans">
+          <colgroup>
+            <col className="w-5" />
+            <col className="w-25" />
+            <col className="w-15" />
+            <col className="w-25" />
+            <col className="w-20" />
+            <col className="w-10" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Span</th>
+              <th>Kind</th>
+              <th>Model</th>
+              <th>Tool</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {run.spans.map((s, i) => (
+              <RunSpanRow key={i} span={s} index={i} />
+            ))}
+          </tbody>
+        </table>
+      )}
     </div>
   );
 }
 
 /** The agent page's Runs tab: the run ledger, filterable by traffic type (spec `agent-harness-governance`). */
-export default function RunLedger({ agentId }: { agentId: number }) {
+export default function RunLedger({
+  agentId,
+  initialRunId = null,
+}: {
+  agentId: number;
+  /** a run to open straight away - from a deep link (`?tab=runs&run=...`), e.g. a hand-off link */
+  initialRunId?: string | null;
+}) {
   const [traffic, setTraffic] = useState('');
-  const [open, setOpen] = useState<{ agentId: number; runId: string } | null>(null);
+  const [open, setOpen] = useState<{ agentId: number; runId: string } | null>(
+    initialRunId ? { agentId, runId: initialRunId } : null,
+  );
+  const detailRef = useRef<HTMLElement>(null);
   const { data: runs, isLoading, error } = useRuns(agentId, traffic);
-  const { data: detail } = useRun(open?.agentId ?? agentId, open?.runId ?? null);
+  const { data: detail, error: detailError } = useRun(
+    open?.agentId ?? agentId,
+    open?.runId ?? null,
+  );
+  // a run opened from a link lands below the ledger table: bring it into view once it has loaded
+  const openedId = detail?.id;
+  useEffect(() => {
+    if (openedId && initialRunId) detailRef.current?.scrollIntoView?.({ block: 'start' });
+  }, [openedId, initialRunId]);
 
   return (
     <div className="stack">
@@ -195,7 +372,7 @@ export default function RunLedger({ agentId }: { agentId: number }) {
             </thead>
             <tbody>
               {runs.map((r) => (
-                <tr key={r.id}>
+                <tr key={r.id} className={open?.runId === r.id ? 'selected' : undefined}>
                   <td className="small">{fmtDate(r.started_at)}</td>
                   <td>
                     <span className={`badge ${STATUS_BADGE[r.status] ?? ''}`}>{r.status}</span>
@@ -222,8 +399,9 @@ export default function RunLedger({ agentId }: { agentId: number }) {
           </table>
         </div>
       )}
+      {!!detailError && <ErrorBox error={detailError} title="Could not load this run." />}
       {detail && (
-        <section className="card" aria-label="Run detail">
+        <section className="card" aria-label="Run detail" ref={detailRef}>
           <RunDetail run={detail} onOpen={(a, id) => setOpen({ agentId: a, runId: id })} />
         </section>
       )}

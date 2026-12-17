@@ -21,15 +21,24 @@ reasons, any substitution), which the agent SDK records on the call's span.
   with 503 `control_plane_unavailable`. `EVAL_CONTROL_FAIL_MODE=open` (local development only) lets every request
   through instead.
 
+- **Gateway span (add-external-agent-policy-specs D11).** With `EVAL_OTEL_ENDPOINT` set (an OTLP gRPC endpoint, as for
+  the agents), each decided call gets a `chat <group>` span in the agent's own trace (the SDK sends `traceparent`):
+  the decision, its redaction counts and revision, and `gen_ai.input.messages` - the messages exactly as forwarded to
+  the provider, so after any redaction. The agent cannot record those itself: it only ever has the text it sent. The
+  span's id goes back in `x-eval-gateway-span-id`, and the SDK links its own chat span to it.
+  `EVAL_GATEWAY_CAPTURE_MESSAGES=false` keeps the span but leaves the messages out.
+
 Configuration (the gateway's environment): `EVAL_CONTROL_URL`, `EVAL_CONTROL_TOKEN`, `EVAL_CONTROL_TIMEOUT_S`,
-`EVAL_CONTROL_FAIL_MODE`.
+`EVAL_CONTROL_FAIL_MODE`, `EVAL_OTEL_ENDPOINT`, `EVAL_GATEWAY_CAPTURE_MESSAGES`.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -50,10 +59,73 @@ except ImportError:  # pragma: no cover
 
 log = logging.getLogger("control_guard")
 
-CONTROL_HEADERS = ("x-eval-turn-id", "x-eval-session-id", "x-eval-data-classification", "x-eval-route-id")
+# `x-eval-test-grant` (add-external-agent-policy-specs D4): a Test console spawn's grant - the decision service alone
+# checks it and decides under the staged revision only when it is valid
+CONTROL_HEADERS = ("x-eval-turn-id", "x-eval-session-id", "x-eval-data-classification", "x-eval-route-id",
+                   "x-eval-test-grant")
 MODE_CACHE_S = 60.0
 DECISION_KEY = "control_decision_id"
 ANSWER_KEY = "control_answer_headers"
+SPAN_KEY = "control_gateway_span"  # a string key into the guard's open spans (metadata must stay serialisable)
+SPAN_HEADER = "x-eval-gateway-span-id"
+SPAN_MAX_AGE_S = 900.0  # a span whose call never reported back is ended after this long
+MESSAGES_MAX_CHARS = 64_000
+
+# span attribute names - the same as the agent SDK's (`agents/eval_agent_sdk/tracing.py`) and the hosted runtime's
+GEN_AI_OPERATION_NAME = "gen_ai.operation.name"
+GEN_AI_REQUEST_MODEL = "gen_ai.request.model"
+GEN_AI_RESPONSE_MODEL = "gen_ai.response.model"
+GEN_AI_INPUT_MESSAGES = "gen_ai.input.messages"
+GEN_AI_USAGE_INPUT_TOKENS = "gen_ai.usage.input_tokens"
+GEN_AI_USAGE_OUTPUT_TOKENS = "gen_ai.usage.output_tokens"
+GEN_AI_AGENT_ID = "gen_ai.agent.id"
+CONTROL_DECISION = "control.decision"
+CONTROL_DECISION_ID = "control.decision_id"
+CONTROL_MODE = "control.mode"
+HARNESS_POLICY_REDACTIONS = "harness.policy.redactions"
+HARNESS_GOVERNANCE_REVISION = "harness.governance.revision"
+HARNESS_DATA_CLASSIFICATION = "harness.data_classification"
+HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
+HARNESS_INPUT_MESSAGES_TRUNCATED = "harness.input_messages_truncated"
+ERROR_TYPE = "error.type"
+TURN_ID = "turn.id"
+
+
+def semconv_messages(messages: list[dict]) -> str:
+    """Chat messages in the GenAI semconv JSON form for `gen_ai.input.messages` - the hosted runtime's format
+    (`app/harness/telemetry.py` `semconv_messages`)."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        parts = [{"type": "text", "content": content}] if isinstance(content, str) and content else []
+        if isinstance(content, list):  # content parts: keep the text ones
+            parts = [{"type": "text", "content": p.get("text")} for p in content
+                     if isinstance(p, dict) and p.get("type") == "text" and p.get("text")]
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            parts.append({"type": "tool_call", "id": tc.get("id"), "name": fn.get("name"),
+                          "arguments": fn.get("arguments")})
+        out.append({"role": m.get("role"), "parts": parts})
+    return json.dumps(out, ensure_ascii=False)
+
+
+def _setup_tracer_provider():
+    """The gateway's own tracer provider from `EVAL_OTEL_ENDPOINT`, or None (tracing off, or the OTel SDK missing)."""
+    endpoint = os.environ.get("EVAL_OTEL_ENDPOINT")
+    if not endpoint:
+        return None
+    try:
+        from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+        from opentelemetry.sdk.resources import Resource
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        provider = TracerProvider(resource=Resource.create({"service.name": "llm-gateway"}))
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=endpoint, insecure=True, timeout=2)))
+        return provider
+    except Exception:  # pragma: no cover - a missing or broken OTel SDK never stops the gateway
+        log.warning("gateway tracing is off: the OpenTelemetry SDK could not be set up", exc_info=True)
+        return None
 
 
 def answer_headers(answer: dict) -> dict[str, str]:
@@ -70,6 +142,9 @@ def answer_headers(answer: dict) -> dict[str, str]:
         "x-eval-data-classification-caller-ignored": "true" if answer.get("classification_caller_ignored") else None,
         "x-eval-data-classification-pii-types": answer.get("classification_pii_types"),
         "x-eval-substituted-from": answer.get("substituted_from"),
+        # add-external-agent-policy-specs D7: what the policies redacted, as counts - never any text
+        "x-eval-policy-redactions": answer.get("redactions_header"),
+        "x-eval-governance-revision": answer.get("governance_revision"),
     }
     return {k: str(v) for k, v in fields.items() if v not in (None, "", False)}
 
@@ -95,7 +170,8 @@ def _headers(data: dict) -> dict[str, str]:
 
 class ControlGuard(CustomLogger):
     def __init__(self, *, url: str | None = None, token: str | None = None, timeout_s: float | None = None,
-                 fail_mode: str | None = None, transport: httpx.AsyncBaseTransport | None = None):
+                 fail_mode: str | None = None, transport: httpx.AsyncBaseTransport | None = None,
+                 tracer_provider: Any = None, capture_messages: bool | None = None):
         super().__init__()
         self.url = (url or os.environ.get("EVAL_CONTROL_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.token = token if token is not None else os.environ.get("EVAL_CONTROL_TOKEN", "")
@@ -103,6 +179,12 @@ class ControlGuard(CustomLogger):
         self.fail_mode = (fail_mode or os.environ.get("EVAL_CONTROL_FAIL_MODE") or "closed").lower()
         self._transport = transport
         self._modes: dict[Any, tuple[str, float]] = {}  # agent_id -> (mode, seen at)
+        self._tracer_provider = tracer_provider if tracer_provider is not None else _setup_tracer_provider()
+        if capture_messages is None:
+            capture_messages = os.environ.get("EVAL_GATEWAY_CAPTURE_MESSAGES", "true").lower() not in ("0", "false",
+                                                                                                    "no")
+        self.capture_messages = capture_messages
+        self._spans: dict[str, tuple[Any, float]] = {}  # key -> (open span, started at)
         if self.fail_mode == "open":
             log.warning("EVAL_CONTROL_FAIL_MODE=open: external calls are let through when the control plane is down")
 
@@ -138,6 +220,7 @@ class ControlGuard(CustomLogger):
             self._modes[agent_id] = (answer["mode"], time.monotonic())
         decision = answer.get("decision")
         if decision == "deny":
+            self._deny_span(data, metadata, answer)
             raise HTTPException(status_code=403, detail={
                 "error": {"code": answer.get("code") or "denied", "message": answer.get("reason") or "denied",
                           "decision_id": answer.get("decision_id"), "classification": answer.get("classification")}})
@@ -149,7 +232,101 @@ class ControlGuard(CustomLogger):
         meta = data.setdefault("metadata", {})
         meta[DECISION_KEY] = answer.get("decision_id")
         meta[ANSWER_KEY] = answer_headers(answer)
+        self._start_span(data, metadata, answer)
         return data
+
+    # ---------------------------------------------------------------- the gateway span (D11)
+    def _span(self, data: dict, metadata: dict, answer: dict, *, start_time: int | None = None):
+        if self._tracer_provider is None:
+            return None
+        try:
+            from opentelemetry.trace import SpanKind
+            from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+            raw = ((data.get("proxy_server_request") or {}).get("headers") or {})
+            carrier = {str(k).lower(): str(v) for k, v in raw.items()}
+            parent = TraceContextTextMapPropagator().extract(carrier)
+            span = self._tracer_provider.get_tracer("llm_gateway").start_span(
+                f"chat {data.get('model')}", context=parent, kind=SpanKind.SERVER, start_time=start_time)
+            attrs = {
+                GEN_AI_OPERATION_NAME: "chat", GEN_AI_REQUEST_MODEL: data.get("model"),
+                GEN_AI_AGENT_ID: metadata.get("agent_id"), TURN_ID: carrier.get("x-eval-turn-id"),
+                CONTROL_DECISION: answer.get("decision"), CONTROL_DECISION_ID: answer.get("decision_id"),
+                CONTROL_MODE: answer.get("mode"), HARNESS_POLICY_REDACTIONS: answer.get("redactions_header"),
+                HARNESS_GOVERNANCE_REVISION: answer.get("governance_revision"),
+                HARNESS_DATA_CLASSIFICATION: answer.get("classification"),
+                HARNESS_SUBSTITUTED_FROM: answer.get("substituted_from"),
+            }
+            for k, v in attrs.items():
+                if v not in (None, ""):
+                    span.set_attribute(k, v if isinstance(v, bool | int | float | str) else str(v))
+            return span
+        except Exception:  # tracing never fails a call
+            log.warning("could not start the gateway span", exc_info=True)
+            return None
+
+    def _set_messages(self, span, messages: list[dict]) -> None:
+        if not self.capture_messages or not messages:
+            return
+        text = semconv_messages(messages)
+        if len(text) > MESSAGES_MAX_CHARS:
+            text = text[:MESSAGES_MAX_CHARS]
+            span.set_attribute(HARNESS_INPUT_MESSAGES_TRUNCATED, True)
+        span.set_attribute(GEN_AI_INPUT_MESSAGES, text)
+
+    def _start_span(self, data: dict, metadata: dict, answer: dict) -> None:
+        span = self._span(data, metadata, answer)
+        if span is None:
+            return
+        self._set_messages(span, _messages(data))  # as forwarded: after any redaction or substitution
+        key = uuid.uuid4().hex
+        self._prune()
+        self._spans[key] = (span, time.monotonic())
+        data["metadata"][SPAN_KEY] = key
+        data["metadata"][ANSWER_KEY][SPAN_HEADER] = format(span.get_span_context().span_id, "016x")
+
+    def _deny_span(self, data: dict, metadata: dict, answer: dict) -> None:
+        """A refused call reached no model: its span records the decision only, never the messages."""
+        span = self._span(data, metadata, answer)
+        if span is not None:
+            from opentelemetry.trace import Status, StatusCode
+
+            span.set_attribute(ERROR_TYPE, answer.get("code") or "denied")
+            span.set_status(Status(StatusCode.ERROR, answer.get("reason") or "denied"))
+            span.end()
+
+    def _prune(self) -> None:
+        now = time.monotonic()
+        for key in [k for k, (_, t) in self._spans.items() if now - t > SPAN_MAX_AGE_S]:
+            span, _ = self._spans.pop(key)
+            span.end()
+
+    def _finish_span(self, kwargs: dict, response_obj, error: Any = None) -> None:
+        params = kwargs.get("litellm_params") or {}
+        key = None
+        for meta in (params.get("metadata") or {}, kwargs.get("metadata") or {}):
+            key = key or meta.get(SPAN_KEY)
+        entry = self._spans.pop(key, None) if key else None
+        if entry is None:
+            return
+        span = entry[0]
+        try:
+            if response_obj is not None:
+                if (model := getattr(response_obj, "model", None)) is not None:
+                    span.set_attribute(GEN_AI_RESPONSE_MODEL, str(model))
+                usage = getattr(response_obj, "usage", None)
+                for attr, field in ((GEN_AI_USAGE_INPUT_TOKENS, "prompt_tokens"),
+                                    (GEN_AI_USAGE_OUTPUT_TOKENS, "completion_tokens")):
+                    value = getattr(usage, field, None) if usage is not None else None
+                    if isinstance(value, int):
+                        span.set_attribute(attr, value)
+            if error is not None:
+                from opentelemetry.trace import Status, StatusCode
+
+                span.set_attribute(ERROR_TYPE, type(error).__name__ if isinstance(error, BaseException) else "_OTHER")
+                span.set_status(Status(StatusCode.ERROR, str(error)[:500]))
+        finally:
+            span.end()
 
     def _unavailable(self, data: dict, agent_id, exc: Exception):
         if self.fail_mode == "open" or self._cached_mode(agent_id) == "monitor":
@@ -189,9 +366,11 @@ class ControlGuard(CustomLogger):
         return (((data or {}).get("metadata") or {}).get(ANSWER_KEY)) or None
 
     async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self._finish_span(kwargs, response_obj)
         await self._report(kwargs, response_obj)
 
     async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time):
+        self._finish_span(kwargs, None, error=kwargs.get("exception") or "call failed")
         await self._report(kwargs, None)
 
 

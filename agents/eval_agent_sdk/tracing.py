@@ -70,6 +70,13 @@ GEN_AI_TOOL_TYPE = "gen_ai.tool.type"
 GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
 GEN_AI_TOOL_CALL_ARGUMENTS = "gen_ai.tool.call.arguments"
 GEN_AI_TOOL_CALL_RESULT = "gen_ai.tool.call.result"
+# GenAI semconv: a chat call's messages (JSON). Set by the hosted runtime, with the input as sent after its
+# `pre_model` policies. This SDK does not set the input: an external agent's messages are redacted by the gateway's
+# control plane after the SDK sees them, so the SDK's copy would show the unredacted text, not what the model got.
+# The gateway records them instead, as forwarded, on its own span in the same trace (add-external-agent-policy-specs
+# D11), which the SDK's chat span links to (`HARNESS_GATEWAY_SPAN_ID`).
+GEN_AI_INPUT_MESSAGES = "gen_ai.input.messages"
+GEN_AI_OUTPUT_MESSAGES = "gen_ai.output.messages"
 # "executed on the client-side, where the agent generates parameters for a predefined function, and the client
 # executes the logic" - the default: a local function, e.g. a router's own rule lookup
 TOOL_TYPE_FUNCTION = "function"
@@ -218,6 +225,12 @@ HARNESS_DATA_CLASSIFICATION_CALLER = "harness.data_classification.caller"
 HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED = "harness.data_classification.caller_ignored"
 HARNESS_DATA_CLASSIFICATION_PII_TYPES = "harness.data_classification.pii_types"  # e.g. "email,person" - never values
 HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
+# add-external-agent-policy-specs (D7): what the policies of a decision redacted, as counts - for example
+# `pre_model:request-pii:agent:email=1,person=1` - never any text; and the governance revision it was made under.
+HARNESS_POLICY_REDACTIONS = "harness.policy.redactions"
+HARNESS_GOVERNANCE_REVISION = "harness.governance.revision"
+# the gateway's span for this call (16 hex digits) - it holds the messages as forwarded to the provider
+HARNESS_GATEWAY_SPAN_ID = "harness.gateway.span_id"
 CONTROL_DECISION = "control.decision"  # allow | substitute | redact | deny
 CONTROL_DECISION_ID = "control.decision_id"  # the platform's ledger row
 CONTROL_MODE = "control.mode"  # enforce | monitor
@@ -236,4 +249,17 @@ CONTROL_HEADER_ATTRIBUTES = {
     "x-eval-data-classification-caller-ignored": HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED,
     "x-eval-data-classification-pii-types": HARNESS_DATA_CLASSIFICATION_PII_TYPES,
     "x-eval-substituted-from": HARNESS_SUBSTITUTED_FROM,
+    "x-eval-policy-redactions": HARNESS_POLICY_REDACTIONS,
+    "x-eval-governance-revision": HARNESS_GOVERNANCE_REVISION,
+    "x-eval-gateway-span-id": HARNESS_GATEWAY_SPAN_ID,
 }
+
+
+def redactions_header(items: list[dict] | None) -> str | None:
+    """`[{hook, policy_id, source, type, count}]` (a tool or route answer's `redactions`) in the compact form the
+    gateway's `x-eval-policy-redactions` header uses."""
+    groups: dict[tuple, list[str]] = {}
+    for i in items or []:
+        groups.setdefault((i.get("hook"), i.get("policy_id"), i.get("source")), []).append(
+            f"{i.get('type')}={i.get('count')}")
+    return ";".join(f"{h}:{p}:{s}:{','.join(v)}" for (h, p, s), v in groups.items()) or None

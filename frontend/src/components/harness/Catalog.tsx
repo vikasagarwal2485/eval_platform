@@ -11,12 +11,14 @@ import {
   type CatalogImpactEntry,
   type NormalisedSignal,
   type Producer,
+  type RouteDecision,
   type RoutingRecord,
   type SpecIssue,
 } from '../../api/harness';
 import { fmtDate, fmtPct } from '../../lib/format';
 import { Banner, Empty, ErrorBox, Spinner } from '../ui';
 import { SpecIssueList } from './HostedAgentForm';
+import { Fields, Trunc } from '../DetailParts';
 
 // ------------------------------------------------------------------ the catalog editor (Harness page)
 function ImpactList({ impact }: { impact: CatalogImpactEntry[] }) {
@@ -208,6 +210,10 @@ export function producerText(p?: Producer | null): string {
   return parts.join(' · ');
 }
 
+function confidenceBadge(c: number): string {
+  return c >= 0.8 ? 'good' : c >= 0.5 ? 'warn' : 'bad';
+}
+
 function SignalRow({
   label,
   value,
@@ -221,11 +227,19 @@ function SignalRow({
 }) {
   return (
     <tr>
-      <th scope="row">{label}</th>
-      <td>{value ?? <span className="muted">-</span>}</td>
-      <td className="small muted">{producerText(producer)}</td>
-      <td className="small muted">
-        {confidence !== null && confidence !== undefined ? fmtPct(confidence) : ''}
+      <th scope="row">
+        <Trunc text={label} />
+      </th>
+      <td>{value ? <Trunc text={value} /> : <span className="muted">-</span>}</td>
+      <td className="muted">
+        <Trunc text={producerText(producer)} />
+      </td>
+      <td className="num">
+        {confidence !== null && confidence !== undefined ? (
+          <span className={`badge ${confidenceBadge(confidence)}`}>{fmtPct(confidence)}</span>
+        ) : (
+          ''
+        )}
       </td>
     </tr>
   );
@@ -234,13 +248,21 @@ function SignalRow({
 function SignalTable({ signal, label }: { signal: NormalisedSignal; label: string }) {
   const d = signal.difficulty;
   return (
-    <table aria-label={label}>
+    <table className="detail-table" aria-label={label}>
+      <colgroup>
+        <col className="w-20" />
+        <col className="w-20" />
+        <col />
+        <col className="w-15" />
+      </colgroup>
       <thead>
         <tr>
           <th scope="col">Dimension</th>
           <th scope="col">Value</th>
           <th scope="col">Produced by</th>
-          <th scope="col">Confidence</th>
+          <th scope="col" className="num">
+            Confidence
+          </th>
         </tr>
       </thead>
       <tbody>
@@ -268,8 +290,64 @@ function SignalTable({ signal, label }: { signal: NormalisedSignal; label: strin
   );
 }
 
-/** How a catalog router routed one run: each dimension with its producer and confidence, the decision and the catalog
- * version - and the shadow classifier's signal next to it when the router has one. */
+/** Signal values the router dropped, and why - the same fixed columns as the signal itself. */
+function DiscardedTable({ discarded }: { discarded: NormalisedSignal['discarded'] }) {
+  return (
+    <table className="detail-table" aria-label="Discarded signal">
+      <colgroup>
+        <col className="w-20" />
+        <col className="w-20" />
+        <col className="w-25" />
+        <col />
+        <col className="w-15" />
+      </colgroup>
+      <thead>
+        <tr>
+          <th scope="col">Dimension</th>
+          <th scope="col">Value</th>
+          <th scope="col">Reason</th>
+          <th scope="col">Produced by</th>
+          <th scope="col" className="num">
+            Confidence
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        {discarded.map((x, i) => (
+          <tr key={i}>
+            <th scope="row">
+              <Trunc text={x.dimension} />
+            </th>
+            <td>
+              <Trunc text={String(x.value)} />
+            </td>
+            <td>
+              <span className="badge warn trunc" title={x.reason.replace(/_/g, ' ')}>
+                {x.reason.replace(/_/g, ' ')}
+              </span>
+            </td>
+            <td className="muted">
+              <Trunc text={producerText(x.producer)} />
+            </td>
+            <td className="num muted">
+              {x.confidence !== null && x.confidence !== undefined ? fmtPct(x.confidence) : '—'}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+const ACTION_BADGE: Record<RouteDecision['action'], string> = {
+  handoff: 'good',
+  short_circuit: 'warn',
+  error: 'bad',
+};
+
+/** How a catalog router routed one run: the decision and catalog as a field grid, each dimension with its producer
+ * and confidence in a table, what was discarded - and the shadow classifier's signal next to it when the router has
+ * one. */
 export function RoutingSignalView({ record }: { record: RoutingRecord }) {
   const d = record.decision;
   const outcome =
@@ -281,43 +359,49 @@ export function RoutingSignalView({ record }: { record: RoutingRecord }) {
         ? `short-circuited by guard ${d.guard}`
         : `no route (${d.reason ?? 'error'})`;
   return (
-    <section className="stack" aria-label="Routing signal">
-      <div className="small">
-        <strong>Routing:</strong> {outcome} - catalog <code>{record.catalog.name}</code> v
-        {record.catalog.version}, classifier <code>{record.classifier}</code>
-      </div>
-      <div className="table-wrap">
-        <SignalTable signal={record.signal} label="Signal" />
-      </div>
+    <section className="stack routing-signal" aria-label="Routing signal">
+      <h3 className="detail-subhead">Routing</h3>
+      <Fields
+        items={[
+          [
+            'Decision',
+            <span key="d" className={`badge trunc ${ACTION_BADGE[d.action] ?? ''}`} title={outcome}>
+              {outcome}
+            </span>,
+          ],
+          ['Catalog', `${record.catalog.name} v${record.catalog.version}`],
+          ['Classifier', record.classifier ?? '—'],
+          ['Intent', d.intent ?? null],
+          ['Domain', d.domain ?? null],
+          [
+            'Difficulty',
+            d.difficulty !== null && d.difficulty !== undefined
+              ? `${d.difficulty.toFixed(2)}${d.band ? ` (${d.band})` : ''}`
+              : (d.band ?? null),
+          ],
+        ]}
+      />
+      <SignalTable signal={record.signal} label="Signal" />
       {record.signal.discarded.length > 0 && (
-        <div className="small muted">
-          Discarded:{' '}
-          {record.signal.discarded
-            .map(
-              (x) =>
-                `${x.dimension} ${String(x.value)} (${x.reason.replace(/_/g, ' ')}${
-                  x.producer ? `, ${METHOD_LABEL[x.producer.method] ?? x.producer.method}` : ''
-                })`,
-            )
-            .join('; ')}
-        </div>
+        <details className="small detail-section">
+          <summary>Discarded ({record.signal.discarded.length})</summary>
+          <DiscardedTable discarded={record.signal.discarded} />
+        </details>
       )}
       {record.shadow && (
-        <div className="small stack">
-          <div>
-            <strong>Shadow</strong> <code>{record.shadow.classifier}</code> - recorded, not used
+        <details className="small detail-section">
+          <summary>
+            Shadow <code>{record.shadow.classifier}</code> - recorded, not used{' '}
             {record.shadow.error && <span className="badge bad">error</span>}
             {record.shadow.skipped && <span className="badge warn">skipped</span>}
-          </div>
+          </summary>
           {record.shadow.signal && (
-            <div className="table-wrap">
-              <SignalTable signal={record.shadow.signal} label="Shadow signal" />
-            </div>
+            <SignalTable signal={record.shadow.signal} label="Shadow signal" />
           )}
           {(record.shadow.error || record.shadow.skipped) && (
             <div className="muted">{record.shadow.error ?? record.shadow.skipped}</div>
           )}
-        </div>
+        </details>
       )}
     </section>
   );

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +25,9 @@ from app.models import Agent
 from app.schemas import declared_model_fallback_ref
 
 DEFAULT_SPAWN_TIMEOUT_S = 300.0
+# A router waits for the agent it hands off to: its route (the SDK's 180 s control timeout) plus the hand-off
+# subprocess (the router script's 600 s), with a margin - killed earlier, it never reports its own turn.
+ROUTER_SPAWN_TIMEOUT_S = 840.0
 
 # Task types a reasoning/router-flavor agent may configure a fallback for, and the CLI flag name
 # each one's fallback maps to on that flavor's own script - "<task>-fallback-group" for every
@@ -33,7 +37,11 @@ _FALLBACK_TASKS_BY_KIND: dict[str, list[str]] = {
     "reasoning": ["classification", "reasoning", "generation"],
     "router": [],  # the router script makes no model call of its own: the platform routes it by the task catalog
     "chatbot": [],
+    "qa": [],  # the qa flavor runs the chatbot script
 }
+
+# Flavor kinds whose script is the chatbot (one declared `default` model, answered through the gateway).
+_CHATBOT_SCRIPT_KINDS = ("chatbot", "qa")
 
 
 class SpawnError(Exception):
@@ -48,6 +56,11 @@ class AgentBusy(SpawnError):
 # Agent ids with a spawn currently in flight - in-memory and process-local, the same scope every
 # other piece of in-process state in this codebase already has (e.g. `app.core.events`' hub).
 _in_flight: set[int] = set()
+
+
+def is_busy(agent_id: int) -> bool:
+    """Whether a spawn of this agent is in progress (a second one would be refused as `AgentBusy`)."""
+    return agent_id in _in_flight
 
 
 @dataclass(frozen=True)
@@ -67,10 +80,17 @@ def _decrypt_credentials(agent: Agent, settings: Settings) -> tuple[str, str | N
         raise SpawnError("EVAL_SECRET_KEY is not configured; playground credential storage is off")
     if agent.playground_ingest_token_enc is None:
         raise SpawnError(f"agent '{agent.name}' has no stored ingest token to spawn with")
-    token = decrypt(agent.playground_ingest_token_enc, secret_key=settings.playground_secret_key)
-    key = None
-    if agent.playground_gateway_key_enc is not None:
-        key = decrypt(agent.playground_gateway_key_enc, secret_key=settings.playground_secret_key)
+    try:
+        token = decrypt(agent.playground_ingest_token_enc, secret_key=settings.playground_secret_key)
+        key = None
+        if agent.playground_gateway_key_enc is not None:
+            key = decrypt(agent.playground_gateway_key_enc, secret_key=settings.playground_secret_key)
+    except ValueError as exc:  # stored under a different EVAL_SECRET_KEY than the one configured now
+        raise SpawnError(
+            f"the stored playground credentials of agent '{agent.name}' could not be decrypted with the configured "
+            "EVAL_SECRET_KEY (it changed since they were stored) - rotate them "
+            f"(POST /api/agents/{agent.id}/playground/rotate) to store fresh ones"
+        ) from exc
     return token, key
 
 
@@ -101,12 +121,11 @@ def _fallback_flags(agent: Agent, flavor: agent_catalog.AgentFlavor, slug: str) 
 _HANDOFF_ENV_BY_KIND: dict[str, tuple[str, str]] = {
     "reasoning": ("EVAL_REASONING_AGENT_TOKEN", "EVAL_REASONING_AGENT_GATEWAY_KEY"),
     "chatbot": ("EVAL_CHATBOT_AGENT_TOKEN", "EVAL_CHATBOT_AGENT_GATEWAY_KEY"),
+    "qa": ("EVAL_QA_AGENT_TOKEN", "EVAL_QA_AGENT_GATEWAY_KEY"),
 }
 
 
-def _router_handoff_env(
-    session: Session, agent: Agent, flavor: agent_catalog.AgentFlavor, settings: Settings
-) -> dict[str, str]:
+def handoff_targets(session: Session, agent: Agent, flavor: agent_catalog.AgentFlavor) -> dict[str, Agent]:
     """Resolves `agent`'s own configured `handoff_agent_names` against `flavor.handoff_kinds` - at
     most one target of each kind the flavor's script actually knows how to use, flagged with that
     kind's own credential flags (`_HANDOFF_FLAGS_BY_KIND`). A target whose kind isn't in
@@ -123,8 +142,18 @@ def _router_handoff_env(
         target = repo.get_agent_by_name(session, name)
         if target is None:
             raise SpawnError(f"hand-off target '{name}' no longer exists")
+        if (target.runtime or "external") == "hosted":
+            raise SpawnError(
+                f"hand-off target '{name}' is a hosted agent; an external router can only hand off to external "
+                "agents - remove it from this router's hand-off agents"
+            )
         if target.kind not in flavor.handoff_kinds:
             continue
+        if not target.playground_eligible:
+            raise SpawnError(
+                f"hand-off target '{name}' is not playground-eligible: enable its Playground (flavor "
+                f"'{target.kind}') on its own agent page so the router has credentials to start it with"
+            )
         existing = targets_by_kind.get(target.kind)
         if existing is not None:
             raise SpawnError(
@@ -140,8 +169,15 @@ def _router_handoff_env(
             f"script can use ({', '.join(flavor.handoff_kinds) or 'none'})"
         )
 
+    return targets_by_kind
+
+
+def _router_handoff_env(
+    session: Session, agent: Agent, flavor: agent_catalog.AgentFlavor, settings: Settings
+) -> dict[str, str]:
+    """Each usable hand-off target's credentials (`handoff_targets`), as the environment variables its kind uses."""
     env: dict[str, str] = {}
-    for kind, target in targets_by_kind.items():
+    for kind, target in handoff_targets(session, agent, flavor).items():
         token_var, gateway_key_var = _HANDOFF_ENV_BY_KIND[kind]
         target_token, target_key = _decrypt_credentials(target, settings)
         if not target_key:
@@ -182,7 +218,7 @@ def build_command(
     argv += ["--platform-url", settings.platform_self_url]
     env = {"EVAL_AGENT_TOKEN": ingest_token}
 
-    if flavor.kind == "chatbot" and not (agent.declared_models or {}).get("default"):
+    if flavor.kind in _CHATBOT_SCRIPT_KINDS and not (agent.declared_models or {}).get("default"):
         raise SpawnError(f"agent '{agent.name}' has no 'default' declared model to spawn with")
     if not settings.gateway_url:
         raise SpawnError("no gateway configured (EVAL_GATEWAY_URL unset); cannot spawn a gateway-routed agent")
@@ -205,6 +241,25 @@ def build_command(
     return argv, env
 
 
+def _kill_group(proc) -> None:
+    """Kills the spawned script and everything it started (a router's hand-off subprocess would otherwise run on,
+    orphaned, still calling models for a turn nobody waits for)."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError, TypeError, AttributeError):
+        pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+
+
+def spawn_timeout(agent: Agent) -> float:
+    """How long a spawn of `agent` may run before it is killed."""
+    flavor = agent_catalog.get_flavor(agent.flavor or "")
+    return ROUTER_SPAWN_TIMEOUT_S if flavor is not None and flavor.kind == "router" else DEFAULT_SPAWN_TIMEOUT_S
+
+
 async def spawn_agent(
     session: Session,
     agent: Agent,
@@ -213,7 +268,8 @@ async def spawn_agent(
     system_prompt: str | None,
     skills: list[str],
     task: str,
-    timeout_s: float = DEFAULT_SPAWN_TIMEOUT_S,
+    timeout_s: float | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> SpawnResult:
     """Launches `agent`'s cataloged script as a one-shot subprocess and waits for it to finish (or
     be killed on timeout). The spawned process reports its own turn through the ordinary ingest
@@ -227,18 +283,25 @@ async def spawn_agent(
         raise SpawnError(f"agent '{agent.name}' has no valid catalog flavor configured")
 
     argv, env = build_command(session, agent, flavor, settings, system_prompt=system_prompt, skills=skills, task=task)
+    env = {**env, **(extra_env or {})}  # e.g. a Test console run's grant (add-external-agent-policy-specs D4)
     cwd = agent_catalog.flavor_root(flavor)
+    if timeout_s is None:
+        timeout_s = spawn_timeout(agent)
 
     _in_flight.add(agent.id)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv, cwd=str(cwd), env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv, cwd=str(cwd), env={**os.environ, **env}, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,  # its own process group, so a timeout also stops its hand-off subprocesses
+            )
+        except OSError as exc:  # interpreter or working directory missing / not executable
+            raise SpawnError(f"could not start the script of agent '{agent.name}' ({argv[0]}): {exc}") from exc
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except TimeoutError:
-            proc.kill()
+            _kill_group(proc)
             await proc.wait()
             return SpawnResult("timeout")
         if proc.returncode != 0:

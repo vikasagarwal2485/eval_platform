@@ -16,6 +16,7 @@ import {
 import { fmtDate } from '../../lib/format';
 import { Banner, ErrorBox, Spinner } from '../ui';
 import { SpecIssueList } from './HostedAgentForm';
+import RevisionDiff from './RevisionDiff';
 import { TierTable } from './Tiering';
 
 const STATUS_BADGE: Record<string, string> = {
@@ -325,6 +326,8 @@ export default function HarnessPanel({ agentId }: { agentId: number }) {
           </table>
         </div>
       </section>
+
+      <RevisionDiff agentId={agentId} revisions={revisions ?? []} />
     </div>
   );
 }

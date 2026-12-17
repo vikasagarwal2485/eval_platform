@@ -1,3 +1,7 @@
 # Pinned per design.md's dependency-risk note (companion proposal doc): litellm is a large,
 # fast-moving package. Bump deliberately, not via an unpinned install.
 litellm[proxy]==1.105.1
+# add-external-agent-policy-specs D11: the gateway span (messages as forwarded, after redaction) - the same OTel
+# versions as the agents' venv, so traces from both agree on the wire format
+opentelemetry-sdk==1.45.1
+opentelemetry-exporter-otlp-proto-grpc==1.45.1

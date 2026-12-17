@@ -728,9 +728,9 @@ describe('keyboard-only flow exercising every new shared primitive (5.2)', () =>
       '/agents',
     );
 
-    // toast: rotate the Playground credentials from the Playground tab
-    const playgroundTab = screen.getByRole('tab', { name: 'Playground' });
-    playgroundTab.focus();
+    // toast: rotate the Playground credentials from the Settings tab
+    const settingsTab = screen.getByRole('tab', { name: 'Settings' });
+    settingsTab.focus();
     await user.keyboard('{Enter}');
     const rotateButton = await screen.findByRole('button', { name: 'Rotate credentials' });
     rotateButton.focus();
@@ -738,9 +738,6 @@ describe('keyboard-only flow exercising every new shared primitive (5.2)', () =>
     expect(await screen.findByText('Playground credentials rotated.')).toBeInTheDocument();
 
     // confirm dialog: delete the agent from the Settings tab
-    const settingsTab = screen.getByRole('tab', { name: 'Settings' });
-    settingsTab.focus();
-    await user.keyboard('{Enter}');
     const deleteButton = await screen.findByRole('button', { name: 'Delete agent' });
     deleteButton.focus();
     await user.keyboard('{Enter}');

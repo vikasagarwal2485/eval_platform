@@ -154,8 +154,10 @@ describe('registration', () => {
     await user.click(await screen.findByRole('button', { name: 'Register an external agent' }));
     expect(screen.getByRole('heading', { name: 'Register an external agent' })).toBeInTheDocument();
     const options = within(screen.getByLabelText('Kind')).getAllByRole('option');
+    // qa runs the chatbot script, registered as kind qa
     expect(options.map((o) => (o as HTMLOptionElement).value)).toEqual([
       'chatbot',
+      'qa',
       'reasoning',
       'router',
     ]);

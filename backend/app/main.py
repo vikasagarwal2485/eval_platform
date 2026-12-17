@@ -16,6 +16,7 @@ from app.api import (
     control,
     export,
     harness,
+    harness_batches,
     harness_catalog,
     harness_improvement,
     harness_tiering,
@@ -38,6 +39,7 @@ from app.db import make_engine, make_session_factory
 from app.harness.catalog.store import ensure_catalog_seeded
 from app.harness.org_policy import ensure_seeded as ensure_org_baseline
 from app.harness.runtime import HarnessRuntime
+from app.harness.suite_batch import mark_interrupted as mark_batches_interrupted
 from app.migrate import upgrade_to_head
 from app.ollama.client import HttpOllamaClient, OllamaClient
 from app.providers.backend import ModelRouter
@@ -66,6 +68,12 @@ def create_app(
         from app.harness.policies import entities
 
         await asyncio.to_thread(entities.warm)
+        # add-external-test-run-ledger (D3): a Test console run left `running` by a restart is closed as abandoned
+        from app.core.test_runs import sweep_abandoned
+
+        with app.state.session_factory() as session:
+            sweep_abandoned(session)
+            session.commit()
         await app.state.runner.start()
         await app.state.eval_worker.start()
         await app.state.improvement_worker.start()
@@ -138,6 +146,7 @@ def create_app(
 
     with session_factory() as session:
         seed_starter_suite(session)
+        mark_batches_interrupted(session)  # a suite batch still running when the server last stopped
         ensure_org_baseline(session)  # first start: version 1 of the org baseline, from harness/org-baseline.yaml
         ensure_catalog_seeded(session)  # first start: version 1 of the `tasks` catalog, from harness/catalog/tasks.yaml
         session.commit()
@@ -161,6 +170,7 @@ def create_app(
     app.include_router(harness.router)
     app.include_router(harness_tiering.router)
     app.include_router(harness_improvement.router)
+    app.include_router(harness_batches.router)
     app.include_router(harness_catalog.router)
     app.include_router(traces.router)
     control.install(app)  # add-shared-control-plane
@@ -181,9 +191,12 @@ def _mount_frontend(app: FastAPI, settings: Settings) -> None:
         if path == "api" or path.startswith("api/"):
             raise HTTPException(status_code=404, detail="Not found")
         candidate = (dist / path).resolve()
-        if path and candidate.is_file() and dist in candidate.parents:  # never serve outside dist/
+        # index.html names the hashed bundle of the current build: make the browser revalidate it,
+        # or after a rebuild it keeps loading the previous bundle (the hashed assets can cache freely).
+        index = dist / "index.html"
+        if path and candidate.is_file() and dist in candidate.parents and candidate != index:  # never serve outside dist/
             return FileResponse(candidate)
-        return FileResponse(dist / "index.html")  # client-side routes
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})  # also client-side routes
 
 
 def app_factory() -> FastAPI:  # uvicorn --factory app.main:app_factory

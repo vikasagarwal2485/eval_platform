@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.eligibility import same_model
 from app.harness import audit
-from app.models import HarnessLabellerReport
+from app.models import HarnessLabellerReport, iso_utc
 
 # spec `classifier-improvement-loop`, "The loop is enabled per router, only with a qualified labeller"
 GATES = {"intent_macro_f1": 0.85, "label_macro_f1": 0.80, "difficulty_exact": 0.70, "difficulty_within_one": 0.95}
@@ -86,4 +86,4 @@ def qualifying(session: Session, labeller: str, taxonomy: str) -> HarnessLabelle
 
 def out(row: HarnessLabellerReport) -> dict:
     return {"id": row.id, "model": row.model, "taxonomy_hash": row.taxonomy_hash, "gates": row.gates,
-            "passed": row.passed, "uploaded_by": row.uploaded_by, "created_at": row.created_at.isoformat()}
+            "passed": row.passed, "uploaded_by": row.uploaded_by, "created_at": iso_utc(row.created_at)}

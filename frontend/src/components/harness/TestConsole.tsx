@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ApiError } from '../../api/client';
-import { useHostedAgent, useInvoke, type InvokeResult } from '../../api/harness';
+import { useHostedAgent, useInvoke, useRevision, type InvokeResult } from '../../api/harness';
+import InstructionsFields from '../agents/InstructionsFields';
 import { Banner, ErrorBox } from '../ui';
 
 const STATUS_BADGE: Record<string, string> = {
@@ -13,7 +14,8 @@ const STATUS_BADGE: Record<string, string> = {
 
 /** Invoke a hosted agent from the UI - live (its active revision, recorded and evaluated like any turn) or test (its
  * staged revision on its candidate models, recorded only as a test run). Session continuity is kept until "New
- * session", so a chatbot's history carries across turns. */
+ * session", so a chatbot's history carries across turns. "Try another system prompt or skills" replaces the chosen
+ * revision's instructions for the run, which is then always test traffic (Runs only, never evaluated). */
 export default function TestConsole({
   agentId,
   onOpenRun,
@@ -28,12 +30,36 @@ export default function TestConsole({
   const [mode, setMode] = useState<'live' | 'test'>('live');
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [history, setHistory] = useState<{ input: string; result: InvokeResult }[]>([]);
+  const [override, setOverride] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState('');
+  const [skills, setSkills] = useState<string[]>([]);
+  const revisionNumber =
+    (mode === 'test' ? agent?.staged_revision?.number : agent?.active_revision?.number) ?? null;
+  const { data: revision } = useRevision(agentId, revisionNumber);
+  const instructions = (revision?.spec?.instructions ?? {}) as {
+    system_prompt?: string | null;
+    skills?: string[];
+  };
+  // start from the chosen revision's own instructions, so the override is an edit of them
+  const startOverride = (on: boolean) => {
+    setOverride(on);
+    if (on) {
+      setSystemPrompt(instructions.system_prompt ?? '');
+      setSkills(instructions.skills ?? []);
+    }
+  };
 
   const send = (e: React.FormEvent) => {
     e.preventDefault();
     const text = input;
     invoke.mutate(
-      { input: text, mode, session_id: sessionId ?? undefined, reference: reference || undefined },
+      {
+        input: text,
+        mode,
+        session_id: sessionId ?? undefined,
+        reference: reference || undefined,
+        ...(override ? { system_prompt: systemPrompt, skills } : {}),
+      },
       {
         onSuccess: (result) => {
           setSessionId(result.session_id);
@@ -88,6 +114,30 @@ export default function TestConsole({
           <Banner kind="warn">
             This agent has no staged revision to test - stage one in the Harness tab.
           </Banner>
+        )}
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={override}
+            disabled={!revision}
+            onChange={(e) => startOverride(e.target.checked)}
+          />
+          <span>Try another system prompt or skills on revision {revisionNumber ?? '-'}</span>
+        </label>
+        {override && (
+          <>
+            <InstructionsFields
+              idPrefix="console"
+              systemPrompt={systemPrompt}
+              onSystemPrompt={setSystemPrompt}
+              skills={skills}
+              onSkills={setSkills}
+            />
+            <p className="small muted mt-0">
+              Runs as test traffic: recorded on the Runs tab only, never evaluated or counted in
+              live statistics. To keep the change, save it as a new revision on the Harness tab.
+            </p>
+          </>
         )}
         <div className="field">
           <label htmlFor="console-input">Input</label>

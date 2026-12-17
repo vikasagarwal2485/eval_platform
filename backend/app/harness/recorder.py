@@ -155,9 +155,12 @@ class TurnRecorder:
         error: str | None = None,
         kind: str | None = None,
         attributes: dict | None = None,
+        input_messages: list[dict] | None = None,
     ) -> None:
         """`attributes` (add-tiered-model-routing, design.md D6): additive `harness.*` attributes, set on the OTel span
-        and kept on the ledger span under `harness` - only when given, so untiered spans are unchanged."""
+        and kept on the ledger span under `harness` - only when given, so untiered spans are unchanged.
+        `input_messages`: the messages as sent to the model (after the `pre_model` policies), kept on the ledger span
+        and set as `gen_ai.input.messages` - only when given."""
         now = _now_iso()
         started_at, ended_at = started_at or now, ended_at or now
         cost = compute_cost(model, prompt_tokens, completion_tokens)
@@ -192,6 +195,7 @@ class TurnRecorder:
                 "started_at": started_at,
                 "ended_at": ended_at,
                 **({"harness": attributes} if attributes else {}),
+                **({"input_messages": input_messages} if input_messages is not None else {}),
             }
         )
         if self._root_span is not None:
@@ -218,6 +222,11 @@ class TurnRecorder:
                     span.set_attribute(T.EVAL_COST, cost)
                 if kind is not None:
                     span.set_attribute(T.EVAL_KIND, kind)
+                if input_messages is not None:
+                    span.set_attribute(T.GEN_AI_INPUT_MESSAGES, T.semconv_messages(input_messages))
+                if output:
+                    span.set_attribute(T.GEN_AI_OUTPUT_MESSAGES,
+                                       T.semconv_messages([{"role": "assistant", "content": output}]))
                 if error:
                     span.set_attribute(T.ERROR_TYPE, "_OTHER")
                 span.set_status(_status_for(error))

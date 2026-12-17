@@ -186,8 +186,8 @@ def register_hosted(
         rubric=None,
         provider_acks=provider_acks,
         handoff_agent_names=handoff,
+        runtime="hosted",
     )
-    agent.runtime = "hosted"
     org = current_baseline(session)
     needs_gate = gate_required(spec, org)
     now = utcnow()

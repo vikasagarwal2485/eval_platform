@@ -24,6 +24,7 @@ from app.models import (
     HarnessLabelItem,
     HarnessRun,
     HarnessRunLabel,
+    iso_utc,
     utcnow,
 )
 
@@ -194,6 +195,6 @@ def due(cfg: HarnessImprovementConfig, now: datetime) -> bool:
 
 
 def out(row: HarnessClassifierReport) -> dict:
-    return {"id": row.id, "trigger": row.trigger, "window_start": row.window_start.isoformat() if row.window_start else None,
-            "window_end": row.window_end.isoformat(), "body": row.body, "findings": row.findings,
-            "created_by": row.created_by, "created_at": row.created_at.isoformat()}
+    return {"id": row.id, "trigger": row.trigger, "window_start": iso_utc(row.window_start),
+            "window_end": iso_utc(row.window_end), "body": row.body, "findings": row.findings,
+            "created_by": row.created_by, "created_at": iso_utc(row.created_at)}

@@ -1,12 +1,14 @@
 /** add-config-first-agent-harness tasks 11.2-11.6: hosted registration, runtime badges and hosted tabs, the Harness
  * tab's promotion flow and gate display, the test console, and the run ledger. */
-import { screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { jsonError, mockApi, renderApp } from '../../test/utils';
 import AgentPage from '../../pages/AgentPage';
 import AgentsPage from '../../pages/AgentsPage';
 import HarnessPanel from './HarnessPanel';
 import HostedAgentForm from './HostedAgentForm';
+import RevisionDiff from './RevisionDiff';
 import RunLedger from './RunLedger';
 import TestConsole from './TestConsole';
 
@@ -168,10 +170,62 @@ describe('runtime badges', () => {
     expect(screen.getAllByText('hosted').length).toBeGreaterThan(0);
   });
 
-  it('keeps the playground for an external agent', async () => {
+  it('opens the Runs tab with a run opened from a ?tab=runs&run= link', async () => {
+    const { calls } = mockApi({
+      'GET /agents/7': agent(),
+      'GET /harness/agents/7/runs': [],
+      'GET /harness/agents/7/runs/run-deep-1': {
+        id: 'run-deep-1',
+        agent_id: 7,
+        revision: 2,
+        spec_hash: 'abc',
+        traffic: 'live',
+        turn_external_id: 't',
+        session_id: 's',
+        parent_run_id: 'p',
+        depth: 1,
+        status: 'ok',
+        error: null,
+        usage: {
+          llm_calls: 1,
+          tool_calls: 0,
+          prompt_tokens: 2,
+          completion_tokens: 1,
+          total_tokens: 3,
+          cost: null,
+          duration_ms: 10,
+        },
+        decision_count: 0,
+        started_at: null,
+        ended_at: null,
+        input: '',
+        reference: null,
+        output: '',
+        decisions: [],
+        spans: [],
+        agent_name: 'reasoning-tiered',
+        turn_id: null,
+        children: [],
+        parent: null,
+      },
+    });
+    renderApp(<AgentPage />, {
+      route: '/agents/7?tab=runs&run=run-deep-1',
+      path: '/agents/:id',
+    });
+    expect(await screen.findByRole('tab', { name: 'Runs' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(await screen.findByLabelText('Run run-deep-1')).toBeInTheDocument();
+    expect(calls.some((c) => c.path === '/harness/agents/7/runs/run-deep-1')).toBe(true);
+  });
+
+  it('gives an external agent the Test console, not the Playground or the harness', async () => {
     mockApi({ 'GET /agents/7': agent({ runtime: 'external' }), 'GET /agents/7/turns': [] });
     renderApp(<AgentPage />, { route: '/agents/7', path: '/agents/:id' });
-    expect(await screen.findByRole('tab', { name: 'Playground' })).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: 'Test console' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Playground' })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Harness' })).not.toBeInTheDocument();
   });
 });
@@ -198,6 +252,46 @@ describe('harness tab', () => {
     const table = screen.getByRole('table');
     expect(within(table).getByText('staged')).toBeInTheDocument();
     expect(within(table).getByText('active')).toBeInTheDocument();
+  });
+
+  it('compares two revisions, the two newest by default', async () => {
+    setup([rev(1, 'active'), rev(2, 'staged')], {
+      'GET /harness/agents/7/revisions/2': {
+        ...rev(2, 'staged'),
+        spec_yaml: 'apiVersion: harness/v1\nname: support-bot\ndescription: terse\n',
+      },
+    });
+    const diff = await screen.findByLabelText('Revision diff');
+    await waitFor(() =>
+      expect(diff.querySelector('.diff-added')).toHaveTextContent('description: terse'),
+    );
+    expect(screen.getByLabelText('From')).toHaveValue('1');
+    expect(screen.getByLabelText('To')).toHaveValue('2');
+  });
+
+  it('compares revisions when the revision list arrives after the panel first renders', async () => {
+    mockApi({
+      'GET /harness/agents/7/revisions/1': {
+        ...rev(1, 'retired'),
+        spec_yaml: 'apiVersion: harness/v1\nname: support-bot\n',
+      },
+      'GET /harness/agents/7/revisions/2': {
+        ...rev(2, 'active'),
+        spec_yaml: 'apiVersion: harness/v1\nname: support-bot\ndescription: v2\n',
+      },
+    });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const ui = (revisions: ReturnType<typeof rev>[]) => (
+      <QueryClientProvider client={qc}>
+        <RevisionDiff agentId={7} revisions={revisions as never} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(ui([]));
+    rerender(ui([rev(1, 'retired'), rev(2, 'active')]));
+    const diff = await screen.findByLabelText('Revision diff');
+    await waitFor(() =>
+      expect(diff.querySelector('.diff-added')).toHaveTextContent('description: v2'),
+    );
   });
 
   it('promotes a staged revision', async () => {
@@ -351,6 +445,44 @@ describe('test console', () => {
     expect(posts[1].body.session_id).toBe('sess-1234abcd');
   });
 
+  it('tries another system prompt and skills on the chosen revision, as test traffic', async () => {
+    const { calls } = mockApi({
+      'GET /harness/agents/7': hosted(),
+      'GET /skills': [
+        { id: 1, name: 'terse', description: '', instructions: 'x' },
+        { id: 2, name: 'polite', description: '', instructions: 'y' },
+      ],
+      'GET /harness/agents/7/revisions/1': {
+        ...rev(1, 'active'),
+        spec: { instructions: { system_prompt: 'You help.', skills: ['polite'] } },
+      },
+      'POST /harness/agents/7/invoke': result('ok', { traffic: 'test' }),
+    });
+    renderApp(<TestConsole agentId={7} />);
+    const user = userEvent.setup();
+    const toggle = await screen.findByLabelText(/Try another system prompt or skills on revision 1/);
+    await waitFor(() => expect(toggle).toBeEnabled());
+    await user.click(toggle);
+    // starts from the revision's own instructions
+    const prompt = screen.getByLabelText('System prompt (optional)');
+    expect(prompt).toHaveValue('You help.');
+    expect(await screen.findByLabelText('polite')).toBeChecked();
+    expect(screen.getByText(/Runs as test traffic/)).toBeInTheDocument();
+    await user.clear(prompt);
+    await user.type(prompt, 'Be a pirate.');
+    await user.click(screen.getByLabelText('terse'));
+    await user.type(screen.getByLabelText('Input'), 'hi');
+    await user.click(screen.getByRole('button', { name: 'Send' }));
+    await waitFor(() =>
+      expect(calls.find((c) => c.method === 'POST')?.body).toEqual({
+        input: 'hi',
+        mode: 'live',
+        system_prompt: 'Be a pirate.',
+        skills: ['polite', 'terse'],
+      }),
+    );
+  });
+
   it('shows why an invocation was rejected', async () => {
     mockApi({
       'GET /harness/agents/7': hosted(),
@@ -425,11 +557,95 @@ describe('run ledger', () => {
     await user.click(await screen.findByRole('button', { name: 'run-aaaa' }));
     const decisions = await screen.findByRole('list', { name: 'Policy decisions' });
     expect(within(decisions).getByText('pii')).toBeInTheDocument();
-    expect(screen.getByText(/1 model call\(s\), 0 tool call\(s\), 15 tokens/)).toBeInTheDocument();
+    const fields = screen.getByRole('region', { name: 'Run detail' });
+    expect(within(fields).getByText('Model calls').nextSibling).toHaveTextContent('1');
+    expect(within(fields).getByText('Tool calls').nextSibling).toHaveTextContent('0');
+    expect(within(fields).getByText('Tokens', { selector: 'dt' }).nextSibling).toHaveTextContent(
+      '15',
+    );
+    // a span row opens to its attributes
+    const spans = within(fields).getByRole('table', { name: 'Spans' });
+    await user.click(within(spans).getByRole('button', { name: 'gen_ai.chat' }));
+    expect(
+      within(fields).getByRole('table', { name: 'Attributes of gen_ai.chat' }),
+    ).toHaveTextContent('ollama_chat/qwen3:8b');
     await user.click(screen.getByRole('button', { name: /reasoner run child-ru/ }));
     expect(await screen.findByRole('button', { name: /router run run-aaaa/ })).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText('Traffic'), 'test');
     expect(await screen.findByRole('button', { name: 'run-test' })).toBeInTheDocument();
     expect(calls.some((c) => c.path === '/harness/agents/7/runs?traffic=test')).toBe(true);
+  });
+
+  it("shows a model call's messages as sent, so a pre_model redaction can be confirmed", async () => {
+    mockApi({
+      'GET /harness/agents/7/runs': [run('run-aaaa1111')],
+      'GET /harness/agents/7/runs/run-aaaa1111': detail('run-aaaa1111', {
+        spans: [
+          {
+            name: 'gen_ai.chat',
+            type: 'llm',
+            kind: 'answer',
+            model: 'ollama_chat/qwen3:8b',
+            input_messages: [{ role: 'user', content: 'mail me at [REDACTED_EMAIL]' }],
+          },
+        ],
+      }),
+    });
+    renderApp(<RunLedger agentId={7} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'run-aaaa' }));
+    const fields = await screen.findByRole('region', { name: 'Run detail' });
+    await user.click(within(fields).getByRole('button', { name: 'gen_ai.chat' }));
+    expect(within(fields).getByText(/Messages sent \(1, after pre_model policies\)/)).toBeInTheDocument();
+    expect(within(fields).getByText('mail me at [REDACTED_EMAIL]')).toBeInTheDocument();
+  });
+});
+
+describe('hand-off links outside the run ledger', () => {
+  it("link to the other agent's Runs tab with that run opened", async () => {
+    const { RunDetail, runHref } = await import('./RunLedger');
+    renderApp(
+      <RunDetail
+        run={{
+          id: 'run-parent-1',
+          agent_id: 7,
+          revision: 1,
+          spec_hash: 'abc',
+          traffic: 'live',
+          turn_external_id: 't',
+          session_id: 's',
+          parent_run_id: null,
+          depth: 0,
+          status: 'ok',
+          error: null,
+          usage: {
+            llm_calls: 1,
+            tool_calls: 0,
+            prompt_tokens: 2,
+            completion_tokens: 1,
+            total_tokens: 3,
+            cost: null,
+            duration_ms: 10,
+          },
+          decision_count: 0,
+          started_at: null,
+          ended_at: null,
+          input: '',
+          reference: null,
+          output: '',
+          decisions: [],
+          spans: [],
+          agent_name: 'router',
+          turn_id: 1,
+          children: [
+            { id: 'e5db49b1-aaaa', agent_id: 9, agent_name: 'reasoning-tiered', status: 'ok' },
+          ],
+          parent: null,
+        }}
+      />,
+    );
+    const link = screen.getByRole('link', { name: 'reasoning-tiered run e5db49b1' });
+    expect(link).toHaveAttribute('href', '/agents/9?tab=runs&run=e5db49b1-aaaa');
+    expect(runHref(9, 'a b')).toBe('/agents/9?tab=runs&run=a%20b');
   });
 });

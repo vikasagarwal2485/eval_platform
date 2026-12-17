@@ -710,7 +710,7 @@ def _check_provider_acks(session: Session, refs: list[str], acks: dict) -> None:
 
 
 def _check_handoff_agent_names(
-    session: Session, *, own_name: str, kind: str, handoff_agent_names: list[str]
+    session: Session, *, own_name: str, kind: str, handoff_agent_names: list[str], runtime: str = "external"
 ) -> None:
     """`add-agent-playground`: a `router`-kind agent SHALL declare at least one hand-off target - a
     router with none configured could never actually hand a problem off to anything, so this is
@@ -726,7 +726,11 @@ def _check_handoff_agent_names(
     registry's validation, the same mistake already corrected for `handoff_kinds` (a flavor-specific,
     spawn-time concern - which kinds of hand-off target a given script actually knows how to use -
     never a registry-wide limit). The *platform* places no limit on how many a router may declare,
-    nor any constraint on their kind."""
+    nor any constraint on their kind.
+
+    An *external* router may only name external agents: it hands off by spawning the target's own catalog script
+    with the target's own playground credentials, and a hosted agent has neither (it runs in the platform's harness,
+    and its playground cannot be enabled)."""
     if kind != "router":
         if handoff_agent_names:
             raise ValueError("handoff_agent_names is only meaningful for a 'router'-kind agent")
@@ -741,6 +745,11 @@ def _check_handoff_agent_names(
         target = get_agent_by_name(session, name)
         if target is None:
             raise ValueError(f"handoff_agent_names '{name}' does not name a registered agent")
+        if runtime != "hosted" and (target.runtime or "external") == "hosted":
+            raise ValueError(
+                f"handoff_agent_names '{name}' is a hosted agent; an external router can only hand off to external "
+                "agents (it spawns the target's own script, which a hosted agent does not have)"
+            )
 
 
 def _check_kind_change(agent: Agent, new_kind: str) -> None:
@@ -786,6 +795,7 @@ def create_agent(
     rubric: list[dict] | None,
     provider_acks: list[str] | None = None,
     handoff_agent_names: list[str] | None = None,
+    runtime: str = "external",
 ) -> tuple[Agent, str]:
     """Returns (agent, raw_token). The raw token is generated here and never stored - only its hash is kept."""
     if session.scalar(select(Agent).where(Agent.name == name)):
@@ -794,7 +804,8 @@ def create_agent(
     _check_no_self_evaluator(declared_models, eval_config.evaluators, local)
     _check_distinct_evaluators(eval_config.evaluators, local)
     handoff_names = handoff_agent_names or []
-    _check_handoff_agent_names(session, own_name=name, kind=kind, handoff_agent_names=handoff_names)
+    _check_handoff_agent_names(session, own_name=name, kind=kind, handoff_agent_names=handoff_names,
+                               runtime=runtime)
     acks = _merge_acks({}, provider_acks or [])
     declared_refs = _declared_model_refs(declared_models)
     _check_provider_acks(session, eval_config.evaluators + declared_refs, acks)
@@ -810,6 +821,7 @@ def create_agent(
         rubric=rubric,
         provider_acks=acks,
         handoff_agent_names=handoff_names,
+        runtime=runtime,
     )
     session.add(agent)
     session.flush()
@@ -850,7 +862,8 @@ def update_agent_settings(session: Session, agent_id: int, body: AgentSettingsUp
     handoff_agent_names = (
         body.handoff_agent_names if body.handoff_agent_names is not None else agent.handoff_agent_names
     )
-    _check_handoff_agent_names(session, own_name=agent.name, kind=new_kind, handoff_agent_names=handoff_agent_names)
+    _check_handoff_agent_names(session, own_name=agent.name, kind=new_kind, handoff_agent_names=handoff_agent_names,
+                               runtime=agent.runtime or "external")
     acks = _merge_acks(agent.provider_acks or {}, body.provider_acks)
     declared_refs = _declared_model_refs(declared)
     _check_provider_acks(session, evaluators + declared_refs, acks)
@@ -995,8 +1008,11 @@ def list_turns(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    traffic: str | None = "live",
 ) -> list[AgentTurn]:
     q = select(AgentTurn).where(AgentTurn.agent_id == agent_id)
+    if traffic:  # add-external-agent-policy-specs D6: test traffic is listed only when asked for
+        q = q.where(AgentTurn.traffic == traffic)
     if status:
         q = q.where(AgentTurn.status == status)
     if session_external_id:
@@ -1068,12 +1084,19 @@ def apply_turn_end(session: Session, turn: AgentTurn, event, *, was_truncated: b
     return duplicate
 
 
+# A router's turn stays open while the agent it handed off to answers (up to the router script's 600 s hand-off
+# timeout, after its route), so it is never counted as abandoned before this, whatever its own timeout says.
+ROUTER_ABANDON_AFTER_S = 900.0
+
+
 def sweep_abandoned_turns(session: Session, *, default_abandon_after_s: float = 600.0) -> list[AgentTurn]:
     """Marks open turns past their agent's abandonment timeout as abandoned (spec `trace-ingestion`)."""
     now = utcnow()
     abandoned: list[AgentTurn] = []
     for t in session.scalars(select(AgentTurn).where(AgentTurn.status == "open")):
         timeout = float((t.agent.eval_config or {}).get("abandon_after_s") or default_abandon_after_s)
+        if t.agent.kind == "router":
+            timeout = max(timeout, ROUTER_ABANDON_AFTER_S)
         started = _aware(t.started_at) or _aware(t.created_at)
         if now - started > timedelta(seconds=timeout):
             t.status = "abandoned"
@@ -1124,6 +1147,8 @@ def maybe_queue_evaluation(
     (spec `live-evaluation`: an unsampled turn gets no row and is shown as not sampled)."""
     from app.core.eval_context import resolve_rubric  # local import: avoids a persistence <-> core cycle
 
+    if getattr(turn, "traffic", "live") == "test":
+        return None  # add-external-agent-policy-specs D6: a Test console turn is never evaluated
     rate = float((agent.eval_config or {}).get("sample_rate", 1.0))
     if rate <= 0:
         return None
@@ -1326,7 +1351,8 @@ def reevaluate_agent_turns(
     rubric: list[dict] | None = None,
 ) -> list[TurnEvaluation]:
     """Bulk re-evaluation over a time window and/or a score threshold (spec `live-evaluation`)."""
-    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok")
+    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok",
+                                AgentTurn.traffic == "live")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     if until is not None:

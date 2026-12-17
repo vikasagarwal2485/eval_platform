@@ -19,6 +19,10 @@ GEN_AI_TOOL_TYPE = "gen_ai.tool.type"
 GEN_AI_TOOL_CALL_ID = "gen_ai.tool.call.id"
 GEN_AI_TOOL_CALL_ARGUMENTS = "gen_ai.tool.call.arguments"
 GEN_AI_TOOL_CALL_RESULT = "gen_ai.tool.call.result"
+# GenAI semconv: a chat call's messages, as JSON `[{"role", "parts": [{"type": "text", "content"}]}]`. The input is
+# recorded as sent - after the `pre_model` policies - so a redaction is visible in the trace.
+GEN_AI_INPUT_MESSAGES = "gen_ai.input.messages"
+GEN_AI_OUTPUT_MESSAGES = "gen_ai.output.messages"
 GEN_AI_AGENT_NAME = "gen_ai.agent.name"
 GEN_AI_AGENT_ID = "gen_ai.agent.id"
 GEN_AI_AGENT_DESCRIPTION = "gen_ai.agent.description"
@@ -45,6 +49,8 @@ HARNESS_RUN_ID = "harness.run_id"
 HARNESS_REVISION = "harness.revision"
 HARNESS_SPEC_HASH = "harness.spec_hash"
 HARNESS_TRAFFIC = "harness.traffic"
+# a Test console run whose system prompt / skills replaced the revision's own (test traffic only)
+HARNESS_INSTRUCTIONS_OVERRIDE = "harness.instructions.override"
 # add-tiered-model-routing (design.md D6): additive attributes on the routing span and on tiered calls.
 HARNESS_DIFFICULTY = "harness.difficulty"
 HARNESS_DIFFICULTY_SOURCE = "harness.difficulty_source"
@@ -74,6 +80,11 @@ HARNESS_DATA_CLASSIFICATION_CALLER = "harness.data_classification.caller"  # the
 HARNESS_DATA_CLASSIFICATION_CALLER_IGNORED = "harness.data_classification.caller_ignored"  # true: looser than the agent
 HARNESS_DATA_CLASSIFICATION_PII_TYPES = "harness.data_classification.pii_types"  # e.g. "email,person" - never values
 HARNESS_SUBSTITUTED_FROM = "harness.model.substituted_from"
+# add-external-agent-policy-specs (D7): a decision's policy redactions as counts, and its governance revision
+HARNESS_POLICY_REDACTIONS = "harness.policy.redactions"
+HARNESS_GOVERNANCE_REVISION = "harness.governance.revision"
+# D11: an external agent's chat span names the gateway span that recorded the messages as forwarded
+HARNESS_GATEWAY_SPAN_ID = "harness.gateway.span_id"
 # and, per dimension (design.md D15): harness.route.<intent|domain|difficulty>.method / .model
 
 SDK_CONSTANT_NAMES = (
@@ -89,6 +100,11 @@ SDK_CONSTANT_NAMES = (
     "GEN_AI_TOOL_CALL_ID",
     "GEN_AI_TOOL_CALL_ARGUMENTS",
     "GEN_AI_TOOL_CALL_RESULT",
+    "GEN_AI_INPUT_MESSAGES",
+    "GEN_AI_OUTPUT_MESSAGES",
+    "HARNESS_POLICY_REDACTIONS",
+    "HARNESS_GOVERNANCE_REVISION",
+    "HARNESS_GATEWAY_SPAN_ID",
     "GEN_AI_AGENT_NAME",
     "GEN_AI_AGENT_ID",
     "GEN_AI_AGENT_DESCRIPTION",
@@ -146,3 +162,19 @@ _PROVIDER_BY_LITELLM_PREFIX = {
 def provider_name(model: str | None) -> str | None:
     prefix, sep, _ = (model or "").partition("/")
     return _PROVIDER_BY_LITELLM_PREFIX.get(prefix) if sep else None
+
+
+def semconv_messages(messages: list[dict]) -> str:
+    """Chat messages (`{"role", "content"}`) in the GenAI semconv's JSON form for `gen_ai.*.messages`."""
+    import json
+
+    out = []
+    for m in messages:
+        content = m.get("content")
+        parts = [{"type": "text", "content": content}] if isinstance(content, str) and content else []
+        for tc in m.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            parts.append({"type": "tool_call", "id": tc.get("id"), "name": fn.get("name"),
+                          "arguments": fn.get("arguments")})
+        out.append({"role": m.get("role"), "parts": parts})
+    return json.dumps(out, ensure_ascii=False)

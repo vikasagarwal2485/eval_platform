@@ -57,3 +57,14 @@ def _fresh_classifier_versions():
     classifier_versions.clear_cache()
     yield
     classifier_versions.clear_cache()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_governance_spec_cache():
+    """The governance-spec resolver caches parsed specs per (agent id, revision id) for the process. Revision ids are
+    never reused within one database, but every test builds a new one, so each starts from an empty cache."""
+    from app.control import governance_spec
+
+    governance_spec.clear_cache()
+    yield
+    governance_spec.clear_cache()

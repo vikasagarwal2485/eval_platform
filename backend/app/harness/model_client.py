@@ -49,6 +49,9 @@ class ChatResult:
     latency_ms: float = 0.0
     # add-tiered-model-routing (design.md D6): `harness.tier.*` attributes a tiered call's span carries.
     harness_attributes: dict = field(default_factory=dict)
+    # The messages as they were actually sent - after the `pre_model` policies - so the call's span shows exactly
+    # what the model saw (set by `RunContext.chat`).
+    sent_messages: list[dict] | None = None
 
 
 def _now_iso() -> str:

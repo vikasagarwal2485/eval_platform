@@ -52,7 +52,9 @@ Open <http://127.0.0.1:8000>. For development with hot reload use `make dev` (UI
 
 1. **Run setup** - tick the models to compare, grouped as *Local (Ollama)* and one group per registered provider (an
    enterprise model with no key available is shown disabled, naming the missing variable) - then choose what to send:
-   - a **test suite** (the built-in *Starter suite* has 6 classification, 6 reasoning and 3 generation cases), or
+   - a **test suite**. Three are built in: *Starter suite* (6 classification, 12 reasoning and 3 generation cases), and
+     *Starter suite - low complexity* / *Starter suite - high complexity*, which cover classification, reasoning,
+     question answering (reasoning cases tagged `qa`) and generation with short or multi-step requests; or
    - an **ad-hoc prompt**: type text, pick a category, optionally give the expected answer. You can save it into a suite.
 2. Choose how generated text is **judged** if you have generation cases (see *Cross-model judging* and *Limitations*):
    no judge, a single judge model (any available local or enterprise model), or cross-model judging. If the run uses an
@@ -154,25 +156,26 @@ turn. See `openspec/changes/archive/2026-09-27-add-live-agent-evaluation/` for t
 ### Playground: spawn an agent from the browser
 
 Running an agent by hand (step 3 above) is still exactly how it works today - the Playground is an
-alternative to that, not a replacement for it; the same turn shows up in the agent's **Live** feed
-either way (`add-agent-playground`).
+alternative to that, not a replacement for it (`add-agent-playground`). It is enabled under the agent's
+**Settings** and used from its **Test console** tab, which replaced the old Playground tab: a Test console run is
+test traffic (listed under Conversations' *Traffic: Test console*, never evaluated).
 
 1. Set `EVAL_SECRET_KEY` before starting the backend (see *Configuration* below) - this is a
    one-time, deliberate exception to "every credential this platform holds is hash-only": a
    playground-eligible agent's ingest token and gateway virtual key are stored encrypted, not
    hashed, specifically because spawning a subprocess needs a *usable* secret, not just a hash of
    one.
-2. On an agent's page, open the **Playground** tab and pick the catalog flavor (`chatbot`,
+2. On an agent's **Settings** tab, in the **Playground** section, pick the catalog flavor (`chatbot`,
    `reasoning`, or `router` - see `agents/catalog.yaml`) that matches its own script. This captures
    a fresh ingest token and mints a gateway virtual key scoped to this agent's own model groups,
    both automatically - nothing to copy-paste.
 3. Write a system prompt (optional - overrides the chatbot's hardcoded default; for the router it is
    appended to the built-in routing instructions, never replacing them), pick zero or more
-   skills to prepend to it, type a task, and spawn. The platform launches that agent's *real*
+   skills to prepend to it, type an input and run it from the **Test console**, against the agent's live or
+   staged governance revision. The platform launches that agent's *real*
    script (`agents/chatbot.py`/`reasoning_agent.py`/`classifier_router_agent.py`) as a one-shot
    subprocess from `agents/.venv` (run `make agents-setup` first if you haven't) - never a
-   reimplementation - and the resulting turn appears in the same Live feed a terminal-run instance
-   would use.
+   reimplementation - and the Test console shows the resulting turn, its control-plane decisions and its trace.
 4. A `router`-flavor agent additionally needs at least one **hand-off agent** set (at registration,
    or later on its Settings tab) - any other separate, independently registered agent, of any kind,
    it may hand problems off to (a target's own registered kind is purely descriptive; nothing about
@@ -256,7 +259,8 @@ make harness-seed   # registers the hosted reference agents (equivalents of agen
 ```
 
 Hosted agents appear under **Agents** with a `hosted` badge, and their pages gain Harness, Test console and Runs
-tabs. Connectors, the org baseline policy and the audit log live under **Harness**. See
+tabs. The Harness tab compares any two revisions line by line; the Test console can try another system prompt or
+skills on the active or staged revision, which runs as test traffic (Runs only, never evaluated). Connectors, the org baseline policy and the audit log live under **Harness**. See
 [`harness/README.md`](harness/README.md) for the spec reference, policies, connectors, the governance lifecycle and
 the documented parity differences from the script agents.
 
@@ -270,8 +274,10 @@ One set of rules governs every agent, hosted or external, whichever team built i
 | Data classification (agent level, caller label, `classify_as` policies) | in the hosted runtime, per request | at the gateway, per model call |
 | Allowed providers per classification, policy fallbacks | same rules, same code (`app/control/`) | same rules, same code, applied by the gateway's control guard |
 | Org `pii` / `pattern_guard` policies, per-turn budgets | yes | yes (on outgoing messages; budgets per turn id) |
+| The agent's own policies and budgets | its agent spec | its **governance spec** (see below) |
+| Versioned, staged, tested changes | spec revisions, Test console | governance revisions, Test console |
 | Shared task catalog routing | `rules: catalog` routers | `POST /api/control/v1/route` (the reference router's default) |
-| Registered connectors | declared in the spec | `POST /api/control/v1/connectors/{name}/tools/{tool}`, per-agent allowlist |
+| Registered connectors | declared in the spec | `POST /api/control/v1/connectors/{name}/tools/{tool}`, allowed by the governance spec |
 | Decision ledger, audit | yes | yes - each agent's **Governance** tab |
 
 - **Every external agent's model call goes through the gateway**, whose control guard (`gateway/control_guard.py`)
@@ -283,6 +289,60 @@ One set of rules governs every agent, hosted or external, whichever team built i
   control plane never decided - a direct provider call - is marked `ungoverned`, and so is its agent on the Agents
   list. Lock provider endpoints down to the gateway as well (see `gateway/README.md`, "Deployment").
 - **Reference agents** call models only through the gateway; their credentials come from the environment.
+
+### An external agent's governance spec
+
+An external agent's governance - data classification, enforcement mode, policy fallbacks, allowed connectors, its
+own **policies** and per-turn **budgets** - is a versioned spec, like a hosted agent's
+(openspec change `add-external-agent-policy-specs`). Registration creates revision 1 from the form; afterwards it
+changes only on the agent's **Governance spec** tab (or `POST /api/harness/agents/{id}/revisions`): save a draft,
+stage it, try it in the **Test console**, promote it, roll back if needed. No evaluation gate is required. Agent
+settings no longer edit governance: a settings update with those fields gets `409 governance_in_spec`.
+
+```yaml
+apiVersion: harness/v1
+kind: ExternalGovernanceSpec
+data_classification: internal
+enforcement_mode: enforce
+policy_fallbacks: {default: gemma4:e4b}
+connectors: [kb-search]
+budgets: {max_llm_calls: 6}            # each bounded by the org baseline's cap
+policies:                              # same types and fields as a hosted spec's; run after the org's
+- {id: request-pii, type: pii, hooks: [pre_model, pre_tool], action: redact, config: {types: [email, person]}}
+- {id: output-pii, type: pii, hooks: [output], action: redact}   # audit only
+```
+
+| Hook | Where the platform checks it | Effect |
+|---|---|---|
+| `input` | each model call through the gateway; each catalog route | enforced |
+| `pre_model` | each model call through the gateway | enforced |
+| `pre_tool`, `post_tool` | each connector tool call | enforced |
+| `output` | the final answer, when the turn is reported | **audit only**: redacts the stored copy and flags the turn, but cannot stop the user from seeing it |
+| `post_model` | - | rejected: the control plane never sees a model's reply before the agent |
+
+- **Redactions are visible on traces, never their text.** The gateway returns `x-eval-policy-redactions`
+  (`pre_model:request-pii:agent:email=1,person=1`), which the SDK records as `harness.policy.redactions` on the
+  call's span; tool and route spans get the same attribute.
+- **What the model actually received is on the gateway's span.** With `EVAL_OTEL_ENDPOINT` set on the gateway, each
+  model call gets a `chat <group>` span from service `llm-gateway` in the agent's own trace (the SDK sends
+  `traceparent`). It carries the decision, the redaction counts, the revision and `gen_ai.input.messages`: the
+  messages exactly as forwarded to the provider, after redaction. The agent's own chat span links to it
+  (`harness.gateway.span_id`). The agent cannot record this itself: it only has the text it sent.
+- **The Test console** spawns the agent's real script (its Playground must be enabled under Settings), with an
+  optional system prompt and skills, against the live or staged revision, under a short-lived **test grant** the platform issues for that run (`EVAL_TEST_GRANT`, sent by the SDK
+  as `x-eval-test-grant`). Only a valid grant makes the control plane decide under the staged revision - an agent
+  cannot pick its staged spec by itself. A run of the **live** revision with no system prompt or skills is an ordinary
+  live turn (Live feed, evaluated), as on a hosted agent's console. A **staged** run, or any run with a system prompt or
+  skills, is test traffic: never evaluated or counted in live statistics, listed on Conversations under *Traffic: Test
+  console*.
+- **The Runs tab** keeps every Test console run (`add-external-test-run-ledger`): who ran it, the revision requested
+  and the one it ran under, the input, system prompt and skills (stored as typed), the process outcome and stderr,
+  and its turns with their decisions, output findings and trace. Each row sums the run's model and tool calls,
+  tokens and decisions by outcome; `?tab=runs&run=<id>` opens one run. A router's run issues one grant per hand-off
+  target too, so its children's turns have the run's traffic and are listed in the run as hand-offs. A run
+  left `running` by a backend restart is closed as `abandoned` at startup. Runs are deleted with their agent.
+- **Bypass is still only detected**: calls that skip the gateway or the connectors are not governed; their turns
+  are marked `partial` / `ungoverned`.
 
 ## How scoring works
 
@@ -454,6 +514,8 @@ page itself (not as environment variables).
 | `EVAL_CONTROL_TOKEN` | the backend's value | Shared secret for `/api/control/v1/decide` and `/usage` |
 | `EVAL_CONTROL_TIMEOUT_S` | `2` | How long the guard waits for a decision before failing closed |
 | `EVAL_CONTROL_FAIL_MODE` | `closed` | `open` lets calls through when the platform is down - local development only |
+| `EVAL_OTEL_ENDPOINT` | `http://localhost:4317` | OTLP gRPC collector for the gateway's own span of each external agent call, in the agent's trace: the decision, redaction counts and `gen_ai.input.messages` as forwarded (after redaction). Unset: no gateway spans |
+| `EVAL_GATEWAY_CAPTURE_MESSAGES` | `true` | `false` keeps the gateway span but leaves the messages out |
 
 ### Observability stack (`observability/`, `docker compose up -d`)
 

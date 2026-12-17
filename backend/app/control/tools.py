@@ -1,9 +1,10 @@
 """Registered connectors for external agents (add-shared-control-plane D10, spec `agent-control-plane`).
 
 An external agent calls a tool of a registered connector through the platform, which applies the same checks a
-hosted agent's `RunContext.tool` does: the agent's own connector allowlist (instead of a spec's declared
-connectors), the org's `allowed_connectors`, the connector's own tool allowlist and enabled flag, and the org's
-`pre_tool` / `post_tool` policies. The connector's credentials are resolved by the platform and never reach the
+hosted agent's `RunContext.tool` does: the connectors of the governance revision the call is decided under (its
+active one, or its staged one under a valid test grant - add-external-agent-policy-specs), the org's
+`allowed_connectors`, the connector's own tool allowlist and enabled flag, the org's `pre_tool` / `post_tool`
+policies followed by the revision's, and the turn's tool-call budget. The connector's credentials are resolved by the platform and never reach the
 agent. Every call, allowed or refused, is a `kind: tool` ledger row. A refused call never contacts the connector.
 """
 
@@ -27,35 +28,44 @@ class ToolOutcome:
     result: str | None
     decision_id: int
     decision: str = "deny"
+    redactions: list = None  # type: ignore[assignment]  # [{hook, policy_id, source, type, count}] (D7)
 
 
 def _ledger(session: Session, agent: Agent, *, connector: str, tool: str, turn: str | None, decision: str,
-            code: str | None, reason: str, records: list, baseline_version: int | None) -> ControlDecision:
+            code: str | None, reason: str, records: list, baseline_version: int | None,
+            resolved=None) -> ControlDecision:
+    gov = resolved.spec if resolved is not None else None
     row = ControlDecision(
         agent_id=agent.id, runtime=agent.runtime or "external", kind="tool", turn_external_id=turn,
         group=f"{connector}.{tool}", model=None, provider=connector, decision=decision,
-        mode=agent.enforcement_mode or "enforce", code=code, reason=reason,
-        classification=agent.data_classification or "internal", reasons={}, policies=records,
-        baseline_version=baseline_version, ts=utcnow())
+        mode=(gov.enforcement_mode if gov else agent.enforcement_mode) or "enforce", code=code, reason=reason,
+        classification=(gov.data_classification if gov else agent.data_classification) or "internal", reasons={},
+        policies=records, baseline_version=baseline_version,
+        governance_revision=resolved.revision if resolved is not None else None,
+        test_grant=resolved.grant if resolved is not None else None, ts=utcnow())
     session.add(row)
     session.flush()
     return row
 
 
 async def call_external_tool(session: Session, agent: Agent, connector: str, tool: str, arguments: dict[str, Any],
-                             *, turn: str | None = None) -> ToolOutcome:
+                             *, turn: str | None = None, test_grant: str | None = None) -> ToolOutcome:
+    from app.control import budgets, governance_spec
+    from app.control.service import redactions
     from app.harness.org_policy import current
 
     org, org_row = current(session)
+    resolved = governance_spec.resolve(session, agent, test_grant)
+    gov = resolved.spec
 
     def refuse(code: str, reason: str, records=()) -> ToolOutcome:
         row = _ledger(session, agent, connector=connector, tool=tool, turn=turn, decision="deny", code=code,
-                      reason=reason, records=list(records), baseline_version=org_row.version)
-        return ToolOutcome(False, code, reason, None, row.id)
+                      reason=reason, records=list(records), baseline_version=org_row.version, resolved=resolved)
+        return ToolOutcome(False, code, reason, None, row.id, redactions=redactions(records))
 
-    if connector not in (agent.connector_allowlist or []):
+    if connector not in gov.connectors:
         return refuse("connector_not_allowed", f"connector '{connector}' is not in agent '{agent.name}''s connector "
-                      f"allowlist ({', '.join(agent.connector_allowlist or []) or 'empty'})")
+                      f"allowlist ({', '.join(gov.connectors) or 'empty'})")
     if not org.connector_allowed(connector):
         return refuse("org_connectors", f"connector '{connector}' is not allowed by the org baseline")
     row = connector_mod.get_by_name(session, connector)
@@ -67,7 +77,11 @@ async def call_external_tool(session: Session, agent: Agent, connector: str, too
     if tool not in target.tools:
         return refuse("connector_allowlist", f"tool '{tool}' is not on connector '{connector}'s allowlist")
 
-    engine = PolicyEngine(org.policies, [])
+    refusal = budgets.check_and_reserve_tool(session, agent.id, turn, budgets.effective(gov.budgets,
+                                                                                         org.budget_caps))
+    if refusal is not None:
+        return refuse("budget_exceeded", refusal.reason)
+    engine = PolicyEngine(org.policies, list(gov.policies))
     try:
         args = engine.check_value("pre_tool", arguments)
     except PolicyDenied as exc:
@@ -77,8 +91,9 @@ async def call_external_tool(session: Session, agent: Agent, connector: str, too
     except connector_mod.ConnectorError as exc:
         led = _ledger(session, agent, connector=connector, tool=tool, turn=turn, decision="allow", code="tool_error",
                       reason=str(exc), records=[d.as_dict() for d in engine.decisions],
-                      baseline_version=org_row.version)
-        return ToolOutcome(False, "tool_error", str(exc), None, led.id)
+                      baseline_version=org_row.version, resolved=resolved)
+        return ToolOutcome(False, "tool_error", str(exc), None, led.id,
+                           redactions=redactions([d.as_dict() for d in engine.decisions]))
     try:
         result = engine.check_value("post_tool", result)
     except PolicyDenied as exc:
@@ -86,19 +101,21 @@ async def call_external_tool(session: Session, agent: Agent, connector: str, too
     records = [d.as_dict() for d in engine.decisions]
     led = _ledger(session, agent, connector=connector, tool=tool, turn=turn,
                   decision="redact" if any(r["decision"] == "redact" for r in records) else "allow", code=None,
-                  reason="", records=records, baseline_version=org_row.version)
-    return ToolOutcome(True, None, "", result, led.id, led.decision)
+                  reason="", records=records, baseline_version=org_row.version, resolved=resolved)
+    return ToolOutcome(True, None, "", result, led.id, led.decision, redactions=redactions(records))
 
 
-async def list_external_tools(session: Session, agent: Agent) -> list[dict[str, Any]]:
+async def list_external_tools(session: Session, agent: Agent, *, test_grant: str | None = None
+                              ) -> list[dict[str, Any]]:
     """The connector tools `agent` may call - its allowlist, the org's `allowed_connectors`, each connector enabled
     and its own tool allowlist applied - with their input schemas, asked of each connector (D10). A connector that
     cannot be reached is left out rather than failing the listing."""
+    from app.control import governance_spec
     from app.harness.org_policy import current
 
     org, _ = current(session)
     out: list[dict[str, Any]] = []
-    for name in agent.connector_allowlist or []:
+    for name in governance_spec.resolve(session, agent, test_grant).spec.connectors:
         row = connector_mod.get_by_name(session, name)
         if row is None or not org.connector_allowed(name):
             continue

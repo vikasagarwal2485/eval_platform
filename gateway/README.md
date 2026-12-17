@@ -277,6 +277,8 @@ budget. Keys whose metadata says `runtime: hosted` (the hosted runtime's, decide
 | `EVAL_CONTROL_TOKEN` | - (required) | Shared secret; the backend's `EVAL_CONTROL_TOKEN` must match |
 | `EVAL_CONTROL_TIMEOUT_S` | `2` | Wait for a decision before failing |
 | `EVAL_CONTROL_FAIL_MODE` | `closed` | `closed`: an enforced agent's call is refused with 503 `control_plane_unavailable` when no decision arrives (a monitored agent's goes through); `open` lets every call through - local development only |
+| `EVAL_OTEL_ENDPOINT` | `http://localhost:4317` | OTLP gRPC collector for the gateway's own span of each external agent call, in the agent's trace: the decision, redaction counts and `gen_ai.input.messages` as forwarded (after redaction). Unset: no gateway spans |
+| `EVAL_GATEWAY_CAPTURE_MESSAGES` | `true` | `false` keeps the gateway span but leaves the messages out |
 
 An agent sends these headers so the platform can classify and budget its calls (the SDK's governed client and the
 reference agents do it for you): `x-eval-turn-id`, `x-eval-session-id`, `x-eval-data-classification` (can only raise

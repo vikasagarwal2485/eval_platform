@@ -301,7 +301,7 @@ export const useSkills = () =>
     queryFn: () => api.get<Skill[]>(`/skills?limit=${UNPAGINATED_LIMIT}`),
   });
 
-/** The Skills list view's own paginated page - every picker (`RunSetupPage`, `PlaygroundPanel`)
+/** The Skills list view's own paginated page - every picker (`RunSetupPage`, the Test consoles)
  * needs the full list to choose from, so it keeps using `useSkills()` above; only the dedicated
  * list view paginates (spec `frontend-design-system`). */
 export const useSkillsPage = ({ limit, offset }: { limit: number; offset: number }) =>
@@ -470,13 +470,23 @@ export const useAgentDecisions = (
     refetchInterval: 15_000,
   });
 
-export const useAgentTurns = (id: number, sessionId?: string | null, status?: string | null) =>
+export const useAgentTurns = (
+  id: number,
+  sessionId?: string | null,
+  status?: string | null,
+  traffic: 'live' | 'test' = 'live',
+) =>
   useQuery({
-    queryKey: keys.agentTurns(id, sessionId, status),
+    queryKey:
+      traffic === 'test'
+        ? [...keys.agentTurns(id, sessionId, status), 'test']
+        : keys.agentTurns(id, sessionId, status),
     queryFn: () => {
       const p = new URLSearchParams();
       if (sessionId) p.set('session_id', sessionId);
       if (status) p.set('status', status);
+      // add-external-agent-policy-specs: Test console turns are listed only when asked for
+      if (traffic === 'test') p.set('traffic', 'test');
       const qs = p.toString();
       return api.get<AgentTurn[]>(`/agents/${id}/turns${qs ? `?${qs}` : ''}`);
     },

@@ -551,9 +551,46 @@ describe('add-classifier-improvement-loop: improvement tab', () => {
     ).toBeInTheDocument();
   });
 
+  it('is offered to an external router too, which routes through the platform by the same catalog', async () => {
+    setup({ 'GET /agents/1': { ...AGENT, kind: 'router', runtime: 'external' } });
+    expect(await screen.findByRole('tab', { name: 'Improvement' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Test console' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Suite batches' })).not.toBeInTheDocument();
+  });
+
+  it('gives an external agent the Governance spec and Test console tabs', async () => {
+    // add-external-agent-policy-specs: governance is a versioned spec, tried in the Test console
+    setup({ 'GET /agents/1': { ...AGENT, runtime: 'external' } });
+    expect(await screen.findByRole('tab', { name: 'Governance spec' })).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Test console' })).toBeInTheDocument();
+    // add-external-test-run-ledger: and a Runs tab of its Test console runs
+    expect(screen.getByRole('tab', { name: 'Runs' })).toBeInTheDocument();
+    // the Test console replaced the Playground tab; enabling it is part of Settings
+    expect(screen.queryByRole('tab', { name: 'Playground' })).not.toBeInTheDocument();
+  });
+
+  it('is not offered to an external agent that does not route', async () => {
+    setup({ 'GET /agents/1': { ...AGENT, runtime: 'external' } });
+    expect(await screen.findByRole('tab', { name: 'Test console' })).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Improvement' })).not.toBeInTheDocument();
+  });
+
   it('is not offered to a hosted agent that does not route', async () => {
     setup({ 'GET /agents/1': { ...AGENT, runtime: 'hosted' } });
     expect(await screen.findByRole('tab', { name: 'Tiering' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Improvement' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Suite batches' })).not.toBeInTheDocument();
+  });
+
+  it('gives a hosted router a Suite batches tab', async () => {
+    const { user } = setup({
+      'GET /agents/1': { ...AGENT, kind: 'router', runtime: 'hosted' },
+      'GET /suites': [],
+      'GET /harness/agents/1/batches': [],
+    });
+    await user.click(await screen.findByRole('tab', { name: 'Suite batches' }));
+    expect(
+      await screen.findByRole('heading', { name: 'Run suites in batches' }),
+    ).toBeInTheDocument();
   });
 });
