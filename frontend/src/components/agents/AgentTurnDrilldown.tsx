@@ -6,11 +6,13 @@ import type {
   EvaluatorExclusion,
 } from '../../api/types';
 import { useAgent, useEvaluateTurn } from '../../api/hooks';
-import { useTurnRun } from '../../api/harness';
+import { Link } from 'react-router-dom';
+import { useTurnControl, useTurnRun } from '../../api/harness';
 import { RunDetail } from '../harness/RunLedger';
 import { fmtDate, fmtMs, fmtPct } from '../../lib/format';
 import TraceView from '../TraceView';
-import { Trunc } from '../DetailParts';
+import { Fields, Trunc } from '../DetailParts';
+import { TurnDecisionsTable } from './TestTurnCard';
 import RoutingCheck from './RoutingCheck';
 import { OutputFindings } from './OutputFindings';
 import { OutcomeBadge } from '../ui';
@@ -147,6 +149,54 @@ function HostedRunLink({ agentId, turnId }: { agentId: number; turnId: number })
           ` · ${run.children.length} hand-off${run.children.length > 1 ? 's' : ''}`}
       </summary>
       <RunDetail run={run} />
+    </details>
+  );
+}
+
+/** An external agent's turn, shown like a hosted turn's run: the governance revision and traffic it ran under, the Test
+ * console run it belongs to, its usage, and each control-plane decision with its policies. */
+function ExternalRunLink({ agentId, turnId }: { agentId: number; turnId: number }) {
+  const { data: agent } = useAgent(agentId);
+  const external = agent !== undefined && agent.runtime !== 'hosted';
+  const { data: ctl } = useTurnControl(agentId, turnId, external);
+  if (!external || !ctl) return null;
+  const counts = Object.entries(ctl.decision_counts)
+    .map(([d, n]) => `${d} ${n}`)
+    .join(', ');
+  const u = ctl.usage;
+  return (
+    <details className="mt-sm small detail-section">
+      <summary>
+        External run · {ctl.traffic} traffic
+        {ctl.governance_revision !== null && ` · revision ${ctl.governance_revision}`} ·{' '}
+        {ctl.decisions.length} decision{ctl.decisions.length === 1 ? '' : 's'}
+        {counts && ` (${counts})`}
+      </summary>
+      <div className="stack run-detail" aria-label={`Governance of turn ${turnId}`}>
+        <Fields
+          items={[
+            ['Traffic', ctl.traffic],
+            ['Revision', ctl.governance_revision !== null ? String(ctl.governance_revision) : null],
+            [
+              'Test console run',
+              ctl.test_run_id ? (
+                <Link to={`/agents/${agentId}?tab=runs&run=${ctl.test_run_id}`}>
+                  {ctl.test_run_id.slice(0, 8)}
+                </Link>
+              ) : null,
+            ],
+            ['Model calls', String(u.llm_calls)],
+            ['Tool calls', String(u.tool_calls)],
+            ['Tokens', String(u.tokens)],
+            ['Cost', u.cost ? `$${u.cost.toFixed(4)}` : null],
+          ]}
+        />
+        {ctl.decisions.length > 0 ? (
+          <TurnDecisionsTable decisions={ctl.decisions} />
+        ) : (
+          <p className="muted mt-0">No control-plane decisions were recorded for this turn.</p>
+        )}
+      </div>
     </details>
   );
 }
@@ -325,6 +375,7 @@ export default function AgentTurnDrilldown({
       )}
 
       <HostedRunLink agentId={agentId} turnId={turn.id} />
+      <ExternalRunLink agentId={agentId} turnId={turn.id} />
 
       <h2 className="eval-heading">Evaluation</h2>
       {/* a routed turn is judged twice, separately: the answer by live evaluation, the routing decision by the

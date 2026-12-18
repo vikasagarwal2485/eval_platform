@@ -412,3 +412,38 @@ def test_a_live_grant_never_opens_the_staged_revision(settings, file_session_fac
     with file_session_factory() as s:
         with pytest.raises(ValueError):
             test_grants.issue(s, s.get(Agent, a["id"]), revision_id=1, ttl_s=60, actor="t", traffic="live")
+
+
+# ------------------------------------------------------------------ a turn's governance on its turn page
+def test_a_turns_control_lists_its_decisions_usage_and_run(settings, file_session_factory, monkeypatch):
+    """The external counterpart of a hosted turn's run: a live turn shows its decisions and usage, and a Test console
+    turn also names its run."""
+    from app.core.playground_spawn import SpawnResult
+    from app.models import AgentTurn
+
+    with new_client(settings, file_session_factory, FakeOllama()) as c:
+        a = _eligible(c, file_session_factory)
+        for _ in range(2):
+            _decide(file_session_factory, a["id"], "support-agent__default", "live-1", "hi", None)
+        _ingest(file_session_factory, a["id"], "live-1")
+
+        def behaviour(agent, env, task):
+            _decide(file_session_factory, agent.id, "support-agent__default", "test-1", "hi", env["EVAL_TEST_GRANT"])
+            _ingest(file_session_factory, agent.id, "test-1", grant=env["EVAL_TEST_GRANT"])
+            return SpawnResult("ok", returncode=0)
+
+        _fake_spawn(monkeypatch, file_session_factory, behaviour)
+        run_id = c.post(f"/api/agents/{a['id']}/test-runs", json={"input": "x", "system_prompt": "Be brief."}).json()
+        with file_session_factory() as s:
+            ids = {t.external_id: t.id for t in s.query(AgentTurn).filter_by(agent_id=a["id"])}
+        live = c.get(f"/api/agents/{a['id']}/turns/{ids['live-1']}/control").json()
+        test = c.get(f"/api/agents/{a['id']}/turns/{ids['test-1']}/control").json()
+        other = _eligible(c, file_session_factory, name="other-agent")
+        missing = c.get(f"/api/agents/{other['id']}/turns/{ids['live-1']}/control")
+
+    assert live["traffic"] == "live" and live["test_run_id"] is None and live["governance_revision"] == 1
+    assert live["usage"]["llm_calls"] == 2 and live["usage"]["tokens"] == 200
+    assert live["decision_counts"] == {"allow": 2} and [d["decision"] for d in live["decisions"]] == ["allow"] * 2
+    assert test["traffic"] == "test" and test["test_run_id"] == run_id.get("run_id")
+    assert test["decision_counts"] == {"allow": 1} and test["decisions"][0]["test_grant"] == "valid"
+    assert missing.status_code == 404

@@ -111,7 +111,7 @@ async def ingest_events(
     if agent is None:
         return _err(401, "unauthorized", "Unknown or missing ingest token.")
     if agent.status == "paused":
-        return _err(403, "agent_paused", "This agent is paused; stop sending events until it is resumed.")
+        return _err(403, "agent_paused", "This agent is inactive; stop sending events until it is activated.")
 
     try:
         # add-config-first-agent-harness (design.md D2): the per-event loop is shared with the hosted-agent

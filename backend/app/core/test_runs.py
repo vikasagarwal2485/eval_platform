@@ -175,6 +175,45 @@ def _decision_counts(session: Session, keys: list[tuple[int, str]]) -> dict[tupl
     return out
 
 
+def _decisions(session: Session, keys: list[tuple[int, str]]) -> dict[tuple[int, str], list[dict]]:
+    """Each turn's control-plane decisions, oldest first - the agent's own calls, never the evaluator's."""
+    from app.api.control import decision_out
+
+    out: dict[tuple[int, str], list[dict]] = defaultdict(list)
+    if not keys:
+        return out
+    rows = session.scalars(
+        select(ControlDecision).where(ControlDecision.turn_external_id.in_({k[1] for k in keys}),
+                                      ControlDecision.runtime != "evaluation").order_by(ControlDecision.id)
+    ).all()
+    wanted = set(keys)
+    for row in rows:
+        if (row.agent_id, row.turn_external_id) in wanted:
+            out[(row.agent_id, row.turn_external_id)].append(decision_out(row))
+    return out
+
+
+def turn_control(session: Session, turn: AgentTurn) -> dict:
+    """How the control plane governed one external turn, for its turn page (the external counterpart of a hosted
+    turn's run): the revision and traffic, the Test console run it belongs to, its usage and its decisions."""
+    key = (turn.agent_id, turn.external_id)
+    cost = session.scalar(select(func.sum(ControlTurnUsage.cost)).where(
+        ControlTurnUsage.agent_id == turn.agent_id, ControlTurnUsage.turn_external_id == turn.external_id))
+    run_id = (session.scalar(select(ControlTestGrant.test_run_id).where(ControlTestGrant.id == turn.test_grant_id))
+              if turn.test_grant_id is not None else None)
+    decisions = _decisions(session, [key]).get(key, [])
+    counts: dict[str, int] = defaultdict(int)
+    for d in decisions:
+        counts[d["decision"]] += 1
+    return {
+        "turn_id": turn.id, "traffic": turn.traffic or "live", "governance_revision": turn.governance_revision,
+        "test_run_id": run_id,
+        "usage": {**_usage(session, [key]).get(key, {"llm_calls": 0, "tool_calls": 0, "tokens": 0}),
+                  "cost": float(cost) if cost is not None else None},
+        "decision_counts": dict(counts), "decisions": decisions,
+    }
+
+
 def _run_out(run: ExternalTestRun) -> dict:
     return {
         "id": run.id, "agent_id": run.agent_id, "actor": run.actor, "requested_revision": run.requested_revision,
@@ -209,23 +248,12 @@ def summaries(session: Session, runs: list[ExternalTestRun]) -> list[dict]:
 def detail(session: Session, run: ExternalTestRun) -> dict:
     """One run with each of its turns: the agent, `own` or `handoff`, status, answer, output findings, decisions (with
     revision and grant result), usage and trace id."""
-    from app.api.control import decision_out
-
     turns = turns_of(session, [run.id]).get(run.id, [])
     keys = _keys(turns)
     usage = _usage(session, keys)
     names = dict(session.execute(select(Agent.id, Agent.name).where(Agent.id.in_({t.agent_id for t in turns}
                                                                                   or {run.agent_id}))).all())
-    decisions: dict[tuple[int, str], list[dict]] = defaultdict(list)
-    if keys:
-        rows = session.scalars(
-            select(ControlDecision).where(ControlDecision.turn_external_id.in_({k[1] for k in keys}),
-                                          ControlDecision.runtime != "evaluation").order_by(ControlDecision.id)
-        ).all()
-        wanted = set(keys)
-        for row in rows:
-            if (row.agent_id, row.turn_external_id) in wanted:
-                decisions[(row.agent_id, row.turn_external_id)].append(decision_out(row))
+    decisions = _decisions(session, keys)
     return {
         **_run_out(run), "stderr": run.stderr,
         "turns": [{

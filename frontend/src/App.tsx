@@ -68,7 +68,7 @@ export default function App() {
         <header className="app-header">
           <span className="brand">
             <BrandMark />
-            Model Eval Platform
+            Agent Platform
           </span>
           <nav className="nav" aria-label="Main">
             <Link to="/" aria-current={runEvaluationActive ? 'page' : undefined}>

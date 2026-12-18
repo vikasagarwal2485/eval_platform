@@ -485,7 +485,9 @@ class AgentSpec(_Strict):
 
 # ------------------------------------------------------------------ external agents (add-external-agent-policy-specs)
 EnforcementMode = Literal["enforce", "monitor"]
-EXTERNAL_SPEC_KIND = "ExternalGovernanceSpec"
+EXTERNAL_SPEC_KIND = "ExternalAgentSpec"
+# The kind before its rename: a document written with it is still read, and saved under the new name.
+LEGACY_EXTERNAL_SPEC_KIND = "ExternalGovernanceSpec"
 # Hooks the platform cannot enforce for an external agent: `post_model` is never seen by the control plane (out of
 # scope), and `output` is checked only when the turn is reported - accepted, but audit only (D8).
 EXTERNAL_UNENFORCED_HOOKS: tuple[str, ...] = ("post_model",)
@@ -502,12 +504,12 @@ class ExternalBudgets(_Strict):
     max_cost_usd: float | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
 
 
-class ExternalGovernanceSpec(_Strict):
+class ExternalAgentSpec(_Strict):
     """An external agent's versioned governance (spec `external-agent-governance-specs`): only what the control plane
     enforces for it. Declared models, hand-off agents, evaluators and the kind stay in the agent's settings."""
 
     apiVersion: str = Field(description=f"Always `{API_VERSION}`.")
-    kind: Literal["ExternalGovernanceSpec"]
+    kind: Literal["ExternalAgentSpec"]
     data_classification: DataClassification = "internal"
     enforcement_mode: EnforcementMode = "enforce"
     policy_fallbacks: dict[str, str] = Field(
@@ -522,6 +524,11 @@ class ExternalGovernanceSpec(_Strict):
         if v != API_VERSION:
             raise ValueError(f"unsupported apiVersion {v!r}; the supported version is {API_VERSION!r}")
         return v
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _legacy_kind(cls, v):
+        return EXTERNAL_SPEC_KIND if v == LEGACY_EXTERNAL_SPEC_KIND else v
 
     def audit_only_policies(self) -> list[str]:
         """Ids of the policies with an `output` hook: checked when the turn is reported, never enforced."""

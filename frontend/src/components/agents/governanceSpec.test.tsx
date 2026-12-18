@@ -1,4 +1,4 @@
-/** add-external-agent-policy-specs tasks 9.1, 9.3 and 9.4: the Governance spec tab, the external Test console, and
+/** add-external-agent-policy-specs tasks 9.1, 9.3 and 9.4: the external Harness tab, the external Test console, and
  * audit-only output findings and test traffic on an agent's turns. */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render as rtlRender, screen, waitFor, within } from '@testing-library/react';
@@ -61,7 +61,7 @@ function agent(over: Partial<Agent> = {}): Agent {
 
 const SPEC_1 = {
   apiVersion: 'harness/v1',
-  kind: 'ExternalGovernanceSpec',
+  kind: 'ExternalAgentSpec',
   data_classification: 'internal',
   enforcement_mode: 'enforce',
   policy_fallbacks: {},
@@ -88,19 +88,19 @@ const rev = (number: number, status: string, over = {}) => ({
   ...over,
 });
 
-describe('Governance spec tab', () => {
+describe('external Harness tab', () => {
   it('shows the active governance, marks output policies audit only, and stages and promotes', async () => {
     const api = mockApi({
       'GET /harness/agents/1/revisions': [rev(1, 'active'), rev(2, 'staged')],
       'GET /harness/agents/1/revisions/1': {
         ...rev(1, 'active'),
         spec: SPEC_1,
-        spec_yaml: 'kind: ExternalGovernanceSpec\ndata_classification: internal\n',
+        spec_yaml: 'kind: ExternalAgentSpec\ndata_classification: internal\n',
       },
       'GET /harness/agents/1/revisions/2': {
         ...rev(2, 'staged'),
         spec: { ...SPEC_1, data_classification: 'confidential' },
-        spec_yaml: 'kind: ExternalGovernanceSpec\ndata_classification: confidential\n',
+        spec_yaml: 'kind: ExternalAgentSpec\ndata_classification: confidential\n',
       },
       'POST /harness/agents/1/revisions/2/promote': {
         status: 'promoted',

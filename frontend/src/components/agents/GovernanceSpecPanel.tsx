@@ -167,7 +167,7 @@ function SpecEditor({
         . <code>post_model</code> is not enforced for external agents.
       </p>
       <div className="field">
-        <label htmlFor="gov-spec">Governance spec</label>
+        <label htmlFor="gov-spec">Agent spec</label>
         <textarea
           id="gov-spec"
           rows={18}
@@ -202,7 +202,7 @@ function SpecEditor({
   );
 }
 
-/** An external agent's Governance spec tab (add-external-agent-policy-specs): its data classification, enforcement
+/** An external agent's Harness tab (add-external-agent-policy-specs): its spec (`ExternalAgentSpec`) - data classification, enforcement
  * mode, policy fallbacks, connectors, policies and budgets as versioned revisions - staged, tested in the Test
  * console, then promoted (no evaluation gate) - enforced by the control plane after the org baseline. */
 export default function GovernanceSpecPanel({ agent }: { agent: Agent }) {

@@ -1,0 +1,584 @@
+<!doctype html><html><head><meta charset=utf8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><style>:root{color-scheme:light;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}html{scroll-padding-top:env(safe-area-inset-top,0px)}body{margin:0;padding:0;font:14px -apple-system,BlinkMacSystemFont,sans-serif;background:#fff;color:#000}img{max-width:100%}[hidden]:not([hidden=until-found i]){display:none!important}</style></head><body>
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Hosted vs External Agents</title>
+<meta name="claude:search" content="An enterprise agent runtime strategy comparing platform-hosted agents with externally run agents. It explains a shared control plane and a two-level harness (enterprise and agent), with an architecture diagram, decision factors, six domain use cases, trade-offs against industry practice, and what the eval platform has delivered. Reads like a technical decision brief or architecture strategy paper.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f6f7f9; --surface: #ffffff; --ink: #17212b; --muted: #5a6876; --line: #d9dfe6;
+  --accent: #1f5fa8; --accent-soft: #e3edf8; --hosted: #1f5fa8;
+  --external: #8a5a00; --external-soft: #f7eedb;
+  --good: #1d7a4f; --good-soft: #e1f2e9; --bad: #a83a32; --bad-soft: #f8e4e2; --code-bg: #eef1f5;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f151b; --surface: #161e26; --ink: #e4e9ee; --muted: #9aa8b5; --line: #2a3541;
+    --accent: #7fb2ec; --accent-soft: #1b2b3d; --hosted: #7fb2ec; --external: #e0b45c; --external-soft: #2e2615;
+    --good: #6cc99a; --good-soft: #15291f; --bad: #ec8b83; --bad-soft: #2f1a18; --code-bg: #1d2731;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f151b; --surface: #161e26; --ink: #e4e9ee; --muted: #9aa8b5; --line: #2a3541;
+  --accent: #7fb2ec; --accent-soft: #1b2b3d; --hosted: #7fb2ec; --external: #e0b45c; --external-soft: #2e2615;
+  --good: #6cc99a; --good-soft: #15291f; --bad: #ec8b83; --bad-soft: #2f1a18; --code-bg: #1d2731;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; min-width: 0; }
+html { scroll-padding-top: 72px; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.6 var(--font-body); overflow-x: clip;
+  padding: 40px max(16px, env(safe-area-inset-right, 0px)) 64px max(16px, env(safe-area-inset-left, 0px));
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 60px; }
+h1, h2, h3 { font-family: var(--font-display); line-height: 1.1; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(2.1rem, 5vw, 3.2rem); font-weight: 700; letter-spacing: -0.01em; }
+h2 { font-size: clamp(1.5rem, 3vw, 1.9rem); font-weight: 600; }
+h3 { font-size: 1.15rem; font-weight: 600; }
+p { margin: 0; max-width: 70ch; }
+code { font-family: var(--font-mono); font-size: 0.86em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; }
+.muted { color: var(--muted); }
+section { display: flex; flex-direction: column; gap: 18px; }
+.kicker { color: var(--accent); font-weight: 600; font-size: 0.95rem; }
+.lede { font-size: 1.17rem; color: var(--muted); max-width: 64ch; }
+
+header { display: flex; flex-direction: column; gap: 18px; }
+.verdict { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.verdict > div { padding: 20px 22px; display: flex; flex-direction: column; gap: 6px; border-top: 4px solid var(--hosted); }
+.verdict > div + div { border-left: 1px solid var(--line); }
+.verdict .v-ext { border-top-color: var(--external); }
+.verdict .v-plane { border-top-color: var(--good); }
+.verdict strong { font-family: var(--font-display); font-size: 1.3rem; font-weight: 600; }
+.verdict span { color: var(--muted); font-size: 0.95rem; }
+
+nav.scroll { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 4px; }
+nav.scroll a { flex: none; color: var(--ink); text-decoration: none; border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 8px 14px; font-size: 0.92rem; min-height: 40px; display: inline-flex; align-items: center; }
+nav.scroll a:hover { border-color: var(--accent); color: var(--accent); }
+@media (min-width: 900px) { nav.scroll { position: sticky; top: 0; z-index: 2; background: var(--bg); padding-block: 10px; } }
+
+.problem { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+.problem div, .card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+.problem b { font-family: var(--font-display); font-size: 1.1rem; }
+.thesis { font-family: var(--font-display); font-size: clamp(1.25rem, 2.6vw, 1.6rem); font-weight: 600; line-height: 1.25; border-left: 4px solid var(--accent); padding: 4px 0 4px 18px; max-width: 62ch; }
+
+figure { margin: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+figure svg { display: block; width: 100%; height: auto; max-width: 1000px; margin: 0 auto; }
+figcaption { color: var(--muted); font-size: 0.92rem; margin-top: 12px; max-width: 90ch; }
+.dg text { fill: var(--ink); font-family: var(--font-body); font-size: 12.5px; }
+.dg .h { font-family: var(--font-display); font-size: 15px; font-weight: 600; }
+.dg .t { font-weight: 600; font-size: 13px; }
+.dg .s { fill: var(--muted); font-size: 11.5px; }
+.dg .lbl { fill: var(--muted); font-size: 11.5px; font-style: italic; }
+.dg .box { fill: var(--surface); stroke: var(--line); stroke-width: 1.5; }
+.dg .ent { fill: var(--bg); stroke: var(--ink); stroke-width: 1.5; }
+.dg .cp { fill: var(--good-soft); stroke: var(--good); stroke-width: 2; }
+.dg .cpbox { fill: var(--surface); stroke: var(--good); stroke-width: 1.5; }
+.dg .host { fill: var(--accent-soft); stroke: var(--hosted); stroke-width: 2; }
+.dg .ext { fill: var(--external-soft); stroke: var(--external); stroke-width: 2; stroke-dasharray: 7 5; }
+.dg .gw { fill: var(--surface); stroke: var(--ink); stroke-width: 2; }
+.dg .ev { fill: var(--bg); stroke: var(--line); stroke-width: 1.5; }
+.dg .ar { stroke: var(--muted); stroke-width: 1.6; fill: none; }
+.dg .ar.strong { stroke: var(--good); stroke-width: 2; }
+.dg .ar.dot { stroke-dasharray: 3 4; }
+.dg .tip { fill: var(--muted); }
+.dg .tip.g { fill: var(--good); }
+
+.levels { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.levels .card { border-top: 4px solid var(--ink); }
+.levels .card.agent { border-top-color: var(--hosted); }
+.card ul { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+.rule { background: var(--accent-soft); border-radius: 8px; padding: 12px 16px; max-width: none; }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+table { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
+th, td { text-align: left; vertical-align: top; padding: 11px 14px; border-bottom: 1px solid var(--line); }
+tbody tr:last-child td { border-bottom: 0; }
+thead th { font-size: 0.82rem; color: var(--muted); font-weight: 600; background: var(--bg); }
+td:first-child { font-weight: 500; }
+.pill { font-size: 0.78rem; padding: 1px 8px; border-radius: 999px; white-space: nowrap; font-weight: 500; display: inline-block; }
+.pill.h { background: var(--accent-soft); color: var(--hosted); }
+.pill.e { background: var(--external-soft); color: var(--external); }
+.pill.ok { background: var(--good-soft); color: var(--good); }
+.pill.no { background: var(--bad-soft); color: var(--bad); }
+.pill.mid { background: var(--code-bg); color: var(--muted); }
+
+.path { display: flex; flex-direction: column; gap: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.path div { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; padding: 14px 18px; border-bottom: 1px solid var(--line); align-items: start; }
+.path div:last-child { border-bottom: 0; }
+.path b { font-weight: 600; }
+.path span { font-size: 0.93rem; color: var(--muted); }
+@media (max-width: 600px) { .path div { grid-template-columns: minmax(0, 1fr); gap: 4px; } }
+
+.cases { display: grid; grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); gap: 16px; }
+.case { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+.case .tags { display: flex; flex-wrap: wrap; gap: 6px; }
+.case p { font-size: 0.94rem; }
+.case dl { margin: 0; display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 4px 10px; font-size: 0.9rem; }
+.case dt { color: var(--muted); }
+.case dd { margin: 0; }
+
+.practice { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.practice div { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; font-size: 0.92rem; display: flex; flex-direction: column; gap: 4px; }
+.practice b { font-family: var(--font-display); font-size: 1.02rem; }
+.practice .st { margin-top: auto; padding-top: 6px; }
+
+.themes { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+.theme { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; display: flex; flex-direction: column; gap: 8px; }
+.theme .fig { font-family: var(--font-display); font-size: 1.7rem; font-weight: 700; line-height: 1; color: var(--accent); }
+.theme ul { margin: 0; padding-left: 18px; font-size: 0.92rem; display: flex; flex-direction: column; gap: 3px; }
+
+.gaps { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; }
+.gaps div { border-left: 4px solid var(--bad); background: var(--surface); border-radius: 0 8px 8px 0; padding: 12px 16px; font-size: 0.92rem; }
+.gaps b { display: block; }
+
+footer { border-top: 1px solid var(--line); padding-top: 18px; font-size: 0.88rem; color: var(--muted); }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (max-width: 560px) { .verdict > div + div { border-left: 0; } body { padding-block: 24px 48px; } }
+@media (max-width: 600px) {
+  table { font-size: 13px; }
+  .stack thead { display: none; }
+  .stack tr { display: grid; padding-block: 10px; border-bottom: 1px solid var(--line); }
+  .stack td { display: flow-root; border: 0; padding: 3px 12px; padding-inline-start: 8.5em; }
+  .stack td::before { content: attr(data-l); float: inline-start; width: 7.8em; margin-inline-start: -8em; color: var(--muted); font-weight: 500; }
+  .stack td:empty { display: none; }
+}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <span class="kicker">Agent runtime strategy for the enterprise · December 2026</span>
+  <h1>Run agents anywhere, govern them in one place</h1>
+  <p class="lede">Enterprises will run agents in two ways: as specs their platform executes (hosted), and as their own programs (external). The runtime is a deployment choice. Governance is not: one shared control plane and a two-level harness apply the same rules to every model, tool and route call, whichever runtime makes it.</p>
+  <div class="verdict" role="list" aria-label="Strategy at a glance">
+    <div role="listitem"><strong>Hosted by default</strong><span>Chat, retrieve-then-answer, classification, generation, routing and pipelines run as versioned specs, with every call prevented or allowed at one chokepoint.</span></div>
+    <div role="listitem" class="v-ext"><strong>External by exception</strong><span>For complex control flow, a required framework, edge or customer environments, or large existing code, approved with a written reason and a governance spec.</span></div>
+    <div role="listitem" class="v-plane"><strong>One control plane</strong><span>Same classification, allowed providers, policies, budgets, catalog, connectors, evaluators and audit for both. Moving between runtimes changes nothing about the rules.</span></div>
+  </div>
+</header>
+
+<nav class="scroll" aria-label="Sections">
+  <a href="#problem">Problem</a>
+  <a href="#platform">One platform</a>
+  <a href="#decide">Decision factors</a>
+  <a href="#cases">Use cases</a>
+  <a href="#tradeoffs">Trade-offs</a>
+  <a href="#delivered">Delivered</a>
+  <a href="#next">Recommendations</a>
+</nav>
+
+<section id="problem" aria-labelledby="problem-h">
+  <h2 id="problem-h">Why hosted versus external matters</h2>
+  <p>Agents spread faster than the controls around them. Every business unit can build one in a week, on a different framework, calling a different provider with a different key. Three pressures make the runtime question a governance question:</p>
+  <div class="problem">
+    <div><b>Regulators expect provable control</b><span>The EU AI Act requires automatic logging for high-risk systems, and NIST AI RMF and ISO/IEC 42001 expect governed, measured and managed AI. "The agent's code is supposed to redact" is not evidence; a recorded decision is.</span></div>
+    <div><b>Teams need real freedom</b><span>Research assistants, planners and agents that live in a customer's environment don't fit a fixed set of drivers. A platform that only runs its own specs pushes them into shadow deployments.</span></div>
+    <div><b>Cost and data drift silently</b><span>Without a shared layer, each team picks providers, keys and budgets on its own. The first sign of personal data sent to a cloud model is an evaluation report after the fact.</span></div>
+  </div>
+  <p class="thesis">Where an agent runs decides whether governance is preventive or merely observed. The strategy is to make it preventive for both.</p>
+  <p>A <b>hosted agent</b> is a versioned spec the platform runs itself: every call passes one chokepoint that applies the rules before anything is sent. An <b>external agent</b> is a team's own program: the platform sits only on the calls routed through it (the gateway, connectors and catalog routes) and on what it reports. The rest of this brief is about closing that gap.</p>
+</section>
+
+<section id="platform" aria-labelledby="platform-h">
+  <h2 id="platform-h">One platform, one governance layer, clear boundaries</h2>
+  <p>The platform separates <b>who sets the rules</b> from <b>where the agent runs</b>. Rules live at two levels of one harness. A single shared control plane turns them into a decision for every call. Both runtimes reach models only through the gateway, and everything they do lands in the same evidence.</p>
+
+  <figure>
+    <svg class="dg" viewBox="0 0 1000 660" role="img" aria-label="Architecture: the enterprise harness supplies rules to one shared control plane, which decides every call of hosted agents in-process and of external agents through the LLM gateway's control guard; both runtimes reach models only through the gateway and write decisions, runs, audit, traces and evaluations to the same evidence.">
+      <defs>
+        <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="tip" d="M0,0 L10,5 L0,10 z"/></marker>
+        <marker id="ahg" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="tip g" d="M0,0 L10,5 L0,10 z"/></marker>
+      </defs>
+
+      <!-- Enterprise harness -->
+      <rect class="ent" x="20" y="20" width="960" height="124" rx="10"/>
+      <text class="h" x="36" y="44">Enterprise harness</text>
+      <text class="s" x="180" y="44">level 1 · one per organisation · set by the platform team · versioned and audited</text>
+      <rect class="box" x="36" y="58" width="220" height="72" rx="6"/>
+      <text class="t" x="50" y="82">Org baseline</text>
+      <text class="s" x="50" y="101">classification → allowed providers</text>
+      <text class="s" x="50" y="118">org + required policies · caps</text>
+      <rect class="box" x="272" y="58" width="220" height="72" rx="6"/>
+      <text class="t" x="286" y="82">Task catalog</text>
+      <text class="s" x="286" y="101">guards · intents · agent kinds</text>
+      <text class="s" x="286" y="118">difficulty producers · versions</text>
+      <rect class="box" x="508" y="58" width="220" height="72" rx="6"/>
+      <text class="t" x="522" y="82">Connector registry</text>
+      <text class="s" x="522" y="101">MCP servers · tool allowlists</text>
+      <text class="s" x="522" y="118">credentials stay server-side</text>
+      <rect class="box" x="744" y="58" width="220" height="72" rx="6"/>
+      <text class="t" x="758" y="82">Evaluators and gates</text>
+      <text class="s" x="758" y="101">judges · rubrics · eval gates</text>
+      <text class="s" x="758" y="118">a model never judges its own work</text>
+
+      <line class="ar strong" x1="430" y1="144" x2="430" y2="168" marker-end="url(#ahg)"/>
+      <text class="lbl" x="440" y="161">rules</text>
+
+      <!-- Shared control plane -->
+      <rect class="cp" x="20" y="170" width="820" height="112" rx="10"/>
+      <text class="h" x="36" y="193">Shared control plane</text>
+      <text class="s" x="200" y="193">one decision service for both runtimes · fails closed when enforced</text>
+      <rect class="cpbox" x="36" y="206" width="142" height="60" rx="6"/>
+      <text class="t" x="46" y="228">Classify</text>
+      <text class="s" x="46" y="246">agent + caller level</text>
+      <text class="s" x="46" y="260">+ PII detection</text>
+      <rect class="cpbox" x="196" y="206" width="142" height="60" rx="6"/>
+      <text class="t" x="206" y="228">Allowed providers</text>
+      <text class="s" x="206" y="246">per classification</text>
+      <text class="s" x="206" y="260">→ fallback or refuse</text>
+      <rect class="cpbox" x="356" y="206" width="142" height="60" rx="6"/>
+      <text class="t" x="366" y="228">Policies</text>
+      <text class="s" x="366" y="246">org first, then agent</text>
+      <text class="s" x="366" y="260">classify, redact, deny</text>
+      <rect class="cpbox" x="516" y="206" width="142" height="60" rx="6"/>
+      <text class="t" x="526" y="228">Budgets</text>
+      <text class="s" x="526" y="246">calls · tokens · cost</text>
+      <text class="s" x="526" y="260">min(agent, org cap)</text>
+      <rect class="cpbox" x="676" y="206" width="142" height="60" rx="6"/>
+      <text class="t" x="686" y="228">Decision</text>
+      <text class="s" x="686" y="246">allow · substitute</text>
+      <text class="s" x="686" y="260">· deny, with reasons</text>
+      <line class="ar strong" x1="178" y1="236" x2="194" y2="236" marker-end="url(#ahg)"/>
+      <line class="ar strong" x1="338" y1="236" x2="354" y2="236" marker-end="url(#ahg)"/>
+      <line class="ar strong" x1="498" y1="236" x2="514" y2="236" marker-end="url(#ahg)"/>
+      <line class="ar strong" x1="658" y1="236" x2="674" y2="236" marker-end="url(#ahg)"/>
+
+      <!-- Hosted runtime -->
+      <rect class="host" x="20" y="310" width="400" height="190" rx="10"/>
+      <text class="h" x="36" y="333">Hosted runtime</text>
+      <text class="s" x="156" y="333">inside the platform</text>
+      <rect class="box" x="36" y="346" width="300" height="58" rx="6"/>
+      <text class="t" x="50" y="370">AgentSpec · harness/v1</text>
+      <text class="s" x="50" y="390">level 2 · draft → staged → gated → active</text>
+      <rect class="box" x="36" y="424" width="368" height="58" rx="6"/>
+      <text class="t" x="50" y="448">RunContext chokepoint</text>
+      <text class="s" x="50" y="468">every model, tool and hand-off call · six policy hooks</text>
+      <line class="ar" x1="186" y1="404" x2="186" y2="422" marker-end="url(#ah)"/>
+      <line class="ar" x1="300" y1="346" x2="300" y2="284" marker-end="url(#ah)"/>
+      <text class="lbl" x="306" y="301">agent rules</text>
+      <line class="ar strong" x1="380" y1="284" x2="380" y2="422" marker-start="url(#ahg)" marker-end="url(#ahg)"/>
+      <text class="lbl" transform="rotate(-90 394 378)" x="394" y="378" text-anchor="middle">in-process</text>
+
+      <!-- External agent -->
+      <rect class="ext" x="440" y="310" width="400" height="190" rx="10"/>
+      <text class="h" x="456" y="333">External agent</text>
+      <text class="s" x="570" y="333">outside the boundary</text>
+      <rect class="box" x="456" y="346" width="320" height="58" rx="6"/>
+      <text class="t" x="470" y="370">ExternalAgentSpec</text>
+      <text class="s" x="470" y="390">level 2 · class · enforce or monitor · budgets</text>
+      <rect class="box" x="456" y="424" width="320" height="58" rx="6"/>
+      <text class="t" x="470" y="448">Team code + agent SDK</text>
+      <text class="s" x="470" y="468">any framework · runs anywhere</text>
+      <line class="ar" x1="740" y1="346" x2="740" y2="284" marker-end="url(#ah)"/>
+      <text class="lbl" x="746" y="301">agent rules</text>
+
+      <!-- Gateway and models -->
+      <rect class="gw" x="120" y="540" width="400" height="58" rx="8"/>
+      <text class="t" x="136" y="564">LLM gateway (LiteLLM)</text>
+      <text class="s" x="136" y="584">scoped key per agent · control guard asks first</text>
+      <line class="ar" x1="220" y1="482" x2="220" y2="538" marker-end="url(#ah)"/>
+      <text class="lbl" x="226" y="520">model calls</text>
+      <line class="ar" x1="480" y1="482" x2="480" y2="538" marker-end="url(#ah)"/>
+      <text class="lbl" x="486" y="520">model calls + headers</text>
+      <line class="ar strong" x1="430" y1="540" x2="430" y2="284" marker-end="url(#ahg)"/>
+      <text class="lbl" x="436" y="301">decide before send</text>
+
+      <rect class="box" x="560" y="530" width="280" height="80" rx="8"/>
+      <text class="t" x="576" y="552">Models</text>
+      <text class="s" x="576" y="572">local: Ollama on private GPU nodes</text>
+      <text class="s" x="576" y="592">cloud: only where classification allows</text>
+      <line class="ar" x1="520" y1="569" x2="558" y2="569" marker-end="url(#ah)"/>
+
+      <!-- Evidence -->
+      <rect class="ev" x="860" y="170" width="120" height="470" rx="10"/>
+      <text class="h" x="874" y="193">Evidence</text>
+      <rect class="box" x="870" y="208" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="231">Decision</text><text class="t" x="880" y="249">ledger</text>
+      <rect class="box" x="870" y="278" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="301">Run ledger</text><text class="s" x="880" y="319">revision, spans</text>
+      <rect class="box" x="870" y="348" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="371">Audit log</text><text class="s" x="880" y="389">append-only</text>
+      <rect class="box" x="870" y="418" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="441">OTel traces</text><text class="s" x="880" y="459">→ Tempo</text>
+      <rect class="box" x="870" y="488" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="511">Live</text><text class="t" x="880" y="529">evaluation</text>
+      <rect class="box" x="870" y="558" width="100" height="56" rx="6"/>
+      <text class="t" x="880" y="581">Governance</text><text class="s" x="880" y="599">status</text>
+      <line class="ar dot" x1="840" y1="236" x2="868" y2="236" marker-end="url(#ah)"/>
+      <line class="ar dot" x1="840" y1="453" x2="868" y2="453" marker-end="url(#ah)"/>
+      <path class="ar dot" d="M60 500 V630 H858" marker-end="url(#ah)"/>
+      <text class="lbl" x="560" y="626">turns, runs and spans from both runtimes</text>
+    </svg>
+    <figcaption>Rules flow down from the enterprise harness (level 1) and each agent's own spec (level 2) into one control plane. A hosted agent's calls are decided in-process at the <code>RunContext</code> chokepoint; an external agent's model calls are decided by the gateway's control guard before they are sent, and its tool and route calls go through the platform. Both write to the same evidence. The dashed line is the platform boundary: what an external agent does outside the gateway, connectors and catalog is its own code.</figcaption>
+  </figure>
+
+  <h3>The two-level harness</h3>
+  <div class="levels">
+    <article class="card">
+      <h3>Level 1: Enterprise harness</h3>
+      <p class="muted">One per organisation, owned by the platform or risk team. Edited through the Org baseline; every change is a new version, audited, and applies from the next turn.</p>
+      <ul>
+        <li><b>Data classification rules</b>: which providers may see <code>public</code>, <code>internal</code>, <code>confidential</code> and <code>restricted</code> data (shipped: sensitive data only to local and custom models).</li>
+        <li><b>Org policies</b> run before any agent's own, for example <code>pii-confidential</code>, which raises any request with personal data to <code>confidential</code>.</li>
+        <li><b>Required policies</b> every spec must declare and keep enabled.</li>
+        <li><b>Budget caps</b>: model and tool calls, tokens, cost, timeout, hand-off depth, concurrency.</li>
+        <li><b>Allowed connectors</b>, the <b>task catalog</b>, gate requirements on promotion and rollback, and the <b>minimum enforcement</b> for external agents.</li>
+      </ul>
+    </article>
+    <article class="card agent">
+      <h3>Level 2: Agent harness</h3>
+      <p class="muted">One per agent, owned by its team, in the same draft → staged → active lifecycle for both runtimes.</p>
+      <ul>
+        <li><b>Hosted: <code>AgentSpec</code></b> (harness/v1, published JSON Schema) is the whole agent: models and tiers, driver (<code>single_shot</code>, <code>pipeline</code>, <code>router</code>), instructions and skills, connectors and tools, policies, budgets, owner, classification and eval gate.</li>
+        <li><b>External: <code>ExternalAgentSpec</code></b> is the agent's governance only: classification, <code>enforce</code> or <code>monitor</code>, a policy fallback per model, allowed connectors, policies and per-turn budgets. The code stays the team's.</li>
+        <li>Validated in three layers (structure, cross-field rules, platform state) and reporting every problem at once; unknown fields are rejected, so a typo can't switch a policy off.</li>
+      </ul>
+    </article>
+  </div>
+  <p class="rule"><b>The inheritance rule:</b> an agent can only tighten what the enterprise allows. Org policies run first; the effective budget is <code>min(agent, org cap)</code>; a spec that asks for a disallowed provider, a connector the org doesn't allow, or more than a cap is rejected when saved, and the compliance report lists live revisions a tighter baseline would invalidate.</p>
+
+  <h3>Where the boundary is</h3>
+  <p>The same policy behaves differently depending on whether the platform sits on that call. This is the honest boundary of the external runtime:</p>
+  <div class="table-wrap">
+    <table class="stack">
+      <thead><tr><th scope="col">Hook or call</th><th scope="col">Hosted agent</th><th scope="col">External agent</th></tr></thead>
+      <tbody>
+        <tr><td><code>input</code>, <code>pre_model</code></td><td><span class="pill ok">enforced</span> at <code>RunContext</code></td><td><span class="pill ok">enforced</span> on every model call through the gateway and every catalog route</td></tr>
+        <tr><td>Provider choice by classification</td><td><span class="pill ok">enforced</span> with policy fallback</td><td><span class="pill ok">enforced</span> at the gateway; fallback or refusal</td></tr>
+        <tr><td><code>pre_tool</code>, <code>post_tool</code></td><td><span class="pill ok">enforced</span></td><td><span class="pill ok">enforced</span> for registered connectors called through the platform</td></tr>
+        <tr><td><code>post_model</code></td><td><span class="pill ok">enforced</span></td><td><span class="pill no">not available</span> the response goes straight to the agent's code</td></tr>
+        <tr><td><code>output</code></td><td><span class="pill ok">enforced</span> before the answer is returned</td><td><span class="pill mid">audit only</span> recorded when the turn is reported; the user may already have seen it</td></tr>
+        <tr><td>Per-turn budgets</td><td><span class="pill ok">enforced</span> before each call</td><td><span class="pill ok">enforced</span> on gateway calls</td></tr>
+        <tr><td>A call that bypasses the gateway</td><td><span class="pill ok">impossible</span> the runtime makes every call</td><td><span class="pill mid">detected</span> the turn and agent are marked <code>ungoverned</code>; preventing it needs egress rules</td></tr>
+        <tr><td>Control plane unavailable</td><td>The turn fails</td><td><code>enforce</code>: refused (<code>control_plane_unavailable</code>); <code>monitor</code>: sent and recorded</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="decide" aria-labelledby="decide-h">
+  <h2 id="decide-h">Choosing hosted or external</h2>
+  <p>Start hosted. Each question below is a reason that can justify external, and the control that must come with it.</p>
+  <div class="path" role="list">
+    <div role="listitem"><b>Must it run outside our environment: at the edge, in a customer's VPC, on-prem, air-gapped?</b><span>External, with an <code>ExternalAgentSpec</code> in <code>enforce</code> and a gateway it can reach. Later, a packaged hosted runtime.</span></div>
+    <div role="listitem"><b>Does its logic need loops, planners, long-running jobs, streaming or custom state that <code>single_shot</code>, <code>pipeline</code> and <code>router</code> can't express?</b><span>External, gateway-only model calls, tools through registered connectors.</span></div>
+    <div role="listitem"><b>Is there a large existing codebase or a framework the team must keep?</b><span>External first for visibility, then a parity run decides whether it moves to hosted.</span></div>
+    <div role="listitem"><b>Does it handle <code>confidential</code> or <code>restricted</code> data?</b><span>Strongly prefer hosted: <code>post_model</code> and <code>output</code> are only enforceable there. External only with <code>enforce</code>, egress rules and an output review.</span></div>
+    <div role="listitem"><b>None of the above?</b><span>Hosted. It is faster to ship, cheaper to run, and every change is staged, gated and reversible.</span></div>
+  </div>
+  <div class="table-wrap">
+    <table class="stack">
+      <thead><tr><th scope="col">Factor</th><th scope="col">Points to hosted</th><th scope="col">Points to external</th></tr></thead>
+      <tbody>
+        <tr><td>Regulatory exposure</td><td><span class="pill h">strongly</span> personal, financial, health or residency-bound data; prevention at every hook</td><td>Only with <code>enforce</code>, egress control and audit of the output</td></tr>
+        <tr><td>Shape of the logic</td><td>Chat, retrieve-then-answer, classify, route, ordered pipelines</td><td>Tool loops, planners, multi-agent graphs, long-running or streaming work</td></tr>
+        <tr><td>How it changes</td><td>Prompt, model and threshold tuning: revisions, test mode, sweeps, gates</td><td>Code logic: the team's own CI and review</td></tr>
+        <tr><td>Where it runs</td><td>The central platform</td><td>Edge, customer environment, on-prem</td></tr>
+        <tr><td>Existing investment</td><td>New build</td><td>Large existing code, framework-heavy</td></tr>
+        <tr><td>Scale of reuse</td><td>Many teams building similar agents</td><td>A few specialist teams</td></tr>
+        <tr><td>Runtime accountability</td><td>The platform team runs it</td><td>The product team owns it end to end, with on-call</td></tr>
+        <tr><td>Cost control</td><td>Central tiers, per-turn ceilings, sweeps</td><td>Per-turn budgets at the gateway; the rest is the team's</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section id="cases" aria-labelledby="cases-h">
+  <h2 id="cases-h">Six domain use cases</h2>
+  <p>Realistic patterns, each with the runtime it should use, the platform controls that carry the weight, and what remains a risk.</p>
+  <div class="cases" id="case-list"></div>
+</section>
+
+<section id="tradeoffs" aria-labelledby="trade-h">
+  <h2 id="trade-h">Trade-offs</h2>
+  <p>Weighed against common industry practice, not only against what this platform does today.</p>
+  <div class="table-wrap">
+    <table class="stack">
+      <thead><tr><th scope="col">Dimension</th><th scope="col">Hosted</th><th scope="col">External</th><th scope="col">Industry practice</th></tr></thead>
+      <tbody id="trade-rows"></tbody>
+    </table>
+  </div>
+
+  <h3>Controls every agent needs, whichever runtime</h3>
+  <p>These are the practices large organisations converge on (OWASP Top 10 for LLM applications, NIST AI RMF, ISO/IEC 42001, zero-trust networking). The marker shows where this platform stands.</p>
+  <div class="practice" id="practice-list"></div>
+</section>
+
+<section id="delivered" aria-labelledby="del-h">
+  <h2 id="del-h">Delivered in this project</h2>
+  <p>The strategy is not a slide: each theme below is built, specified and tested in the eval platform.</p>
+  <div class="themes" id="theme-list"></div>
+</section>
+
+<section id="next" aria-labelledby="next-h">
+  <h2 id="next-h">Recommendations</h2>
+  <p>Known gaps first, then the investments that remove them, in priority order.</p>
+  <div class="gaps">
+    <div><b>Hosted turns share the API process</b>One slow agent competes with others under one concurrency ceiling, and the decision service the gateway depends on lives in the same process.</div>
+    <div><b>No user sign-in or roles yet</b>The UI and admin API trust the network; the audit actor comes from an <code>X-Actor</code> header that nothing verifies.</div>
+    <div><b>Bypass is detected, not prevented</b>An external agent can still call a provider directly; it is marked <code>ungoverned</code> after the fact.</div>
+    <div><b>Single-node state</b>SQLite, one backend instance, local-disk Tempo; agent trace export is unencrypted.</div>
+  </div>
+  <div class="table-wrap">
+    <table class="stack">
+      <thead><tr><th scope="col">Priority</th><th scope="col">Investment</th><th scope="col">Why</th></tr></thead>
+      <tbody id="next-rows"></tbody>
+    </table>
+  </div>
+</section>
+
+<footer>Based on the eval platform as built in December 2026: the harness (<code>backend/app/harness/</code>), the shared control plane (<code>backend/app/control/</code>), the LiteLLM gateway and control guard (<code>gateway/</code>), the agent SDK (<code>agents/eval_agent_sdk/</code>), the observability stack (<code>observability/</code>) and the capability specs in <code>openspec/specs/</code>. Hosted for control, reuse and operability; external for flexibility; governance in the shared layer for both.</footer>
+
+</div>
+
+<script>
+{
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const code = s => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  const cases = [
+    { title: 'Retail bank customer support', tags: [['h','Hosted'],['mid','chatbot']],
+      body: 'High-volume questions on cards, transfers and fees, answered from the policy knowledge base. Customers paste account numbers and emails into chat.',
+      uses: '`single_shot` chatbot with history, `kb-search` connector, org `pii-confidential` policy, `output` redaction, live evaluation.',
+      why: 'Personal data raises the request to `confidential`, so the cloud slot is skipped and the local fallback answers, with the substitution recorded.',
+      risk: 'Recall of name detection (English only); keep the agent level at `internal` or higher as the floor.' },
+    { title: 'Insurance claims intake front door', tags: [['h','Hosted'],['mid','router + tiers']],
+      body: 'One entry point triages incoming claims and questions, then hands off to motor, property or general agents by intent, domain and difficulty.',
+      uses: 'Catalog router with guards, hand-offs to hosted agents, tiered models, per-turn cost ceiling, routing checks by the improvement loop.',
+      why: 'Routing, tiers and policy fallbacks are where the platform adds most and what each team would otherwise rebuild.',
+      risk: 'Classifier drift; the improvement loop surfaces disagreements for review before retraining.' },
+    { title: 'Hospital discharge summary drafting', tags: [['h','Hosted'],['mid','pipeline · restricted']],
+      body: 'Drafts discharge summaries from structured notes for a clinician to review and sign.',
+      uses: '`pipeline` with retrieval and drafting steps, classification `restricted` (local models only), `output_schema` and `output` redaction, `eval_gate` on promotion.',
+      why: 'Every hook is enforceable and every revision is gated, which a clinical safety case needs.',
+      risk: 'Clinical accuracy is judged by evaluators, not guaranteed; keep a human sign-off and a reference suite.' },
+    { title: 'Investment research analyst', tags: [['e','External'],['mid','LangGraph']],
+      body: 'A multi-step research agent that plans, searches filings, runs calculations and streams a report.',
+      uses: '`ExternalAgentSpec` in `enforce`, gateway-only model calls with a scoped key, market-data tools through registered connectors, SDK traces.',
+      why: 'Planning loops and streaming don\'t fit the three drivers; forcing them would cripple the agent.',
+      risk: '`post_model` and `output` aren\'t enforceable; add egress rules and review outputs before publication.' },
+    { title: 'Plant maintenance assistant at the edge', tags: [['e','External'],['h','same specs later']],
+      body: 'Runs on the factory network with intermittent connectivity, answering technicians from equipment manuals on local models.',
+      uses: 'External agent with a site gateway and local Ollama, `monitor` during pilot then `enforce`, events and traces buffered by the SDK.',
+      why: 'It must run where the plant is; the platform still owns its rules and sees its turns.',
+      risk: 'Offline periods mean late evidence and the SDK drops the oldest events under backpressure; a packaged hosted runtime would close this.' },
+    { title: 'Telecom billing agents from an acquisition', tags: [['e','External first'],['h','then hosted']],
+      body: 'An acquired company\'s billing-dispute and plan-change agents, built on its own stack.',
+      uses: 'Onboard with the SDK and a governance spec in days; `monitor` to measure would-deny decisions; Test console runs against staged revisions.',
+      why: 'Visibility and governance first, without a rewrite. Simple agents move to hosted specs once a parity run matches their evaluation scores.',
+      risk: 'Exceptions linger; give every external agent a review date and a migration owner.' },
+  ];
+  document.getElementById('case-list').innerHTML = cases.map(c => `
+    <article class="case">
+      <div class="tags">${c.tags.map(([k,t]) => `<span class="pill ${k}">${esc(t)}</span>`).join('')}</div>
+      <h3>${esc(c.title)}</h3>
+      <p>${code(c.body)}</p>
+      <dl><dt>Uses</dt><dd>${code(c.uses)}</dd><dt>Why</dt><dd>${code(c.why)}</dd><dt>Watch</dt><dd>${code(c.risk)}</dd></dl>
+    </article>`).join('');
+
+  const trade = [
+    ['Strength of control', 'Preventive at every hook; nothing leaves without a decision', 'Preventive only on calls through the gateway, connectors and catalog; the rest is observed', 'Enforce at a chokepoint the agent cannot route around: gateway plus network egress'],
+    ['Flexibility', 'Bounded by the drivers the platform offers', 'Any framework, control flow and deployment target', 'Offer a sandboxed custom-code step inside the governed runtime'],
+    ['Change safety', 'Immutable revisions, test mode, eval gates, one-step rollback', 'The team\'s CI; governance spec revisions are staged and gated', 'Treat prompts, models and policies as code: versioned, reviewed, evaluated before release'],
+    ['Blast radius', 'Shared runtime and concurrency ceiling', 'Isolated process; its own outages', 'Per-tenant or per-agent isolation with quotas and circuit breakers'],
+    ['Time to first agent', 'Hours: write a spec, test, promote', 'Days: wire the SDK, keys, deployment', 'Golden paths and reference templates for both'],
+    ['Operating cost', 'One platform team, one on-call', 'N pipelines, N security reviews, N on-call rotations', 'Central FinOps: per-agent cost attribution, budgets and tiering'],
+    ['Portability and lock-in', 'Specs tied to the platform\'s format', 'Portable code; open APIs (OpenAI-compatible gateway, OTel)', 'Standard interfaces: MCP for tools, OpenTelemetry GenAI conventions, agent-to-agent protocols'],
+    ['Observability', 'Complete and consistent by construction', 'As complete as what the agent reports', 'OpenTelemetry GenAI spans from every agent into one backend'],
+    ['Security surface', 'Credentials never leave the platform', 'Each agent holds a scoped gateway key and an ingest token', 'Workload identity per agent, short-lived credentials, secrets in a vault'],
+    ['Data residency', 'Data must reach the platform', 'Runs where the data is', 'A packaged governed runtime for regulated regions and customer environments'],
+  ];
+  document.getElementById('trade-rows').innerHTML = trade.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('');
+
+  const practice = [
+    ['Identity per agent', 'Every agent has its own credential, scoped to its own models; an unmanaged key is refused.', 'ok', 'in place'],
+    ['Data classification before any model call', 'Classify from local information, then allow providers by level.', 'ok', 'in place'],
+    ['Least-privilege tools', 'Tools are allowlisted per agent, connector and org; credentials stay server-side.', 'ok', 'in place'],
+    ['Policy as versioned code', 'Baseline and specs are versioned, validated and audited; storing them in Git with CI is next.', 'mid', 'partly'],
+    ['Evaluation before release', 'Eval gates on promotion, tier sweeps, live evaluation with independent judges.', 'ok', 'in place'],
+    ['Unbounded consumption limits', 'Per-turn call, token, cost and time budgets under org caps; hand-off depth capped.', 'ok', 'in place'],
+    ['Kill switch and rollback', 'Pause an agent; roll back to any earlier revision in one step.', 'ok', 'in place'],
+    ['Network egress control', 'Provider endpoints reachable only from the gateway.', 'no', 'recommended'],
+    ['Human approval for irreversible actions', 'A hold-for-approval step before tools that move money, send messages or change records.', 'no', 'recommended'],
+    ['Authenticated operators and roles', 'Single sign-on, role-based access, a verified audit actor.', 'no', 'recommended'],
+    ['Standard telemetry', 'OpenTelemetry GenAI semantic conventions from both runtimes into Tempo.', 'ok', 'in place'],
+    ['Red-teaming and incident response', 'Prompt-injection and data-leak testing per release; a playbook using the decision ledger.', 'mid', 'partly'],
+  ];
+  document.getElementById('practice-list').innerHTML = practice.map(([t,d,k,s]) => `
+    <div><b>${esc(t)}</b><span>${esc(d)}</span><span class="st"><span class="pill ${k}">${esc(s)}</span></span></div>`).join('');
+
+  const themes = [
+    ['1 service', 'Shared control plane', 'One decision service (`app/control/`) for hosted and external agents.', [
+      'The gateway control guard asks before every external model call',
+      '`enforce` and `monitor` modes; fails closed when enforced',
+      'Catalog routes and connector calls for external agents',
+      'Decision ledger with every reason; `governed` / `monitored` / `ungoverned` status']],
+    ['2 levels', 'Two-level harness', 'Enterprise baseline plus one spec per agent, for both runtimes.', [
+      'Org baseline: classification → providers, org and required policies, caps',
+      '`AgentSpec` (harness/v1) for hosted, `ExternalAgentSpec` for external',
+      'Draft → staged → gated → active, test grants, one-step rollback',
+      'Provider data-sharing acknowledgments before staging']],
+    ['38 specs', 'Specifications', 'Published schemas and spec-driven development.', [
+      'JSON Schemas for agent specs and the task catalog',
+      'Three-layer validation, content hash, unknown fields rejected',
+      '38 capability specs with 283 requirements in `openspec/specs/`',
+      '29 changes proposed, designed, built and archived']],
+    ['30+ actions', 'Audit', 'Every control-plane change appended to a log the API can\'t edit or delete.', [
+      'Revisions, stage, gate, promote, rollback',
+      'Org baseline, connectors, catalog, classifier releases',
+      'Key rotation, provider acknowledgments, tiering sweeps',
+      'Run ledger per invocation with revision, hash, usage and decisions']],
+    ['OTel', 'Traces', 'OpenTelemetry GenAI spans from the runner, hosted turns and the agent SDK.', [
+      'Collector → Tempo, read through the backend\'s own proxy',
+      'Tempo-style trace view: nested spans, attributes, resources',
+      'Hand-offs traced inside the parent\'s span and linked in the run ledger',
+      '`harness.tier.*` attributes on every tiered call']],
+    ['4 levels', 'Data protection', 'Classification-aware routing with four levels.', [
+      'PII patterns plus local name and address detection',
+      '`classify`, `redact` or `deny` at six hooks',
+      'Policy fallback to local models instead of refusal',
+      'A failed detection counts as personal data']],
+    ['3 tiers', 'Routing and cost', 'Task catalog routing and tiered models.', [
+      'Catalog router: guards, intents, difficulty, hand-offs',
+      'Low / medium / high tiers with a per-turn cost ceiling',
+      'Sweeps recommend thresholds as a reviewable draft revision',
+      'Improvement loop checks routing decisions and exports training data']],
+    ['No self-scoring', 'Evaluation', 'Live evaluation with independent judges.', [
+      'Sampling, rubrics, cross-model judges per turn',
+      'A model never scores an answer it helped write',
+      'Routing decisions checked separately from the answer',
+      'Attention dashboard for scores below threshold']],
+  ];
+  document.getElementById('theme-list').innerHTML = themes.map(([n,t,d,l]) => `
+    <article class="theme"><span class="fig">${esc(n)}</span><h3>${esc(t)}</h3><p class="muted">${code(d)}</p>
+    <ul>${l.map(x => `<li>${code(x)}</li>`).join('')}</ul></article>`).join('');
+
+  const next = [
+    ['1', 'Move hosted execution and the decision service into a worker pool: queue, per-agent isolation, autoscaling, a highly available control plane', 'Removes shared fate; the gateway fails closed, so control-plane availability gates every external call'],
+    ['2', 'Single sign-on, roles (viewer, agent owner, risk approver, platform admin) and a verified audit actor', 'Makes the audit log evidence rather than a record of what a header claimed'],
+    ['3', 'Network egress rules so provider endpoints are reachable only from the gateway', 'Turns bypass detection into prevention for external agents'],
+    ['4', 'A sandboxed custom-code driver step, still called through `RunContext`', 'Lifts the expressiveness limit, so most "must be external" agents become hosted'],
+    ['5', 'Specs as code: Git, CI validation and gates, promotion from pipelines', 'Familiar review and history; removes the workflow objection to hosted'],
+    ['6', 'Human approval steps for irreversible tool actions', 'Addresses excessive agency, the risk that grows fastest with tool-using agents'],
+    ['7', 'Production state: Postgres, Tempo on object storage, TLS and auth on trace export', 'Durability, retention and transport security for regulated use'],
+    ['8', 'A packaged governed runtime for edge and customer environments', 'Same specs and policies everywhere, for residency-bound deals'],
+  ];
+  document.getElementById('next-rows').innerHTML = next.map(r => `<tr><td>${esc(r[0])}</td><td>${code(r[1])}</td><td>${esc(r[2])}</td></tr>`).join('');
+}
+</script>
+</body>
+</html>
+
+</body></html>

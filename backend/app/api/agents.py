@@ -366,6 +366,14 @@ def _audit_hosted(session: Session, agent: Agent, action: str, actor: str) -> No
                              details={"name": agent.name})
 
 
+def _inactive(agent: Agent):
+    """An inactive (paused) agent runs nothing - no Test console run and no spawn - until it is activated again."""
+    from app.control.service import INACTIVE_CODE, inactive_reason
+
+    reason = inactive_reason(agent)
+    return _err(409, INACTIVE_CODE, reason) if reason is not None else None
+
+
 @router.post("/{agent_id}/pause")
 def pause_agent(agent_id: int, actor: str = Depends(get_actor), session: Session = Depends(get_session)):
     # For a hosted agent this is its kill switch: further invocations and hand-offs to it are rejected.
@@ -512,6 +520,8 @@ async def create_test_run(agent_id: int, body: TestRunIn, request: Request, acto
     agent = repo.get_agent(session, agent_id)
     if (agent.runtime or "external") == "hosted":
         return _err(422, "not_external", "a hosted agent is tested through POST /api/harness/agents/{id}/invoke")
+    if (inactive := _inactive(agent)) is not None:
+        return inactive
     if not agent.playground_eligible:
         return _err(422, "not_playground_eligible", f"agent '{agent.name}' cannot be spawned: enable its Playground "
                     "first (the Test console runs its real script)")
@@ -619,6 +629,8 @@ async def spawn_playground_agent(
     this agent's existing live-event feed or conversation history for that."""
     settings = request.app.state.settings
     agent = repo.get_agent(session, agent_id)
+    if (inactive := _inactive(agent)) is not None:
+        return inactive
     try:
         result = await spawn_agent(
             session, agent, settings, system_prompt=body.system_prompt, skills=body.skills, task=body.task
@@ -661,6 +673,15 @@ def list_turns(
 def get_turn(agent_id: int, turn_id: int, session: Session = Depends(get_session)):
     turn = _get_owned_turn(session, agent_id, turn_id)
     return _turn_out(session, turn, detail=True)
+
+
+@router.get("/{agent_id}/turns/{turn_id}/control")
+def get_turn_control(agent_id: int, turn_id: int, session: Session = Depends(get_session)):
+    """An external turn's governance: revision, traffic, Test console run, usage and every control-plane decision."""
+    from app.core import test_runs
+
+    turn = _get_owned_turn(session, agent_id, turn_id)
+    return test_runs.turn_control(session, turn)
 
 
 # ------------------------------------------------------------------ evaluation (spec live-evaluation)

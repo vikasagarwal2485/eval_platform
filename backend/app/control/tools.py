@@ -51,7 +51,7 @@ def _ledger(session: Session, agent: Agent, *, connector: str, tool: str, turn: 
 async def call_external_tool(session: Session, agent: Agent, connector: str, tool: str, arguments: dict[str, Any],
                              *, turn: str | None = None, test_grant: str | None = None) -> ToolOutcome:
     from app.control import budgets, governance_spec
-    from app.control.service import redactions
+    from app.control.service import INACTIVE_CODE, inactive_reason, redactions
     from app.harness.org_policy import current
 
     org, org_row = current(session)
@@ -63,6 +63,8 @@ async def call_external_tool(session: Session, agent: Agent, connector: str, too
                       reason=reason, records=list(records), baseline_version=org_row.version, resolved=resolved)
         return ToolOutcome(False, code, reason, None, row.id, redactions=redactions(records))
 
+    if (reason := inactive_reason(agent)) is not None:
+        return refuse(INACTIVE_CODE, reason)
     if connector not in gov.connectors:
         return refuse("connector_not_allowed", f"connector '{connector}' is not in agent '{agent.name}''s connector "
                       f"allowlist ({', '.join(gov.connectors) or 'empty'})")

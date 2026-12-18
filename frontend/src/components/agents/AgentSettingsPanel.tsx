@@ -444,8 +444,8 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
             {/* add-external-agent-policy-specs: governance is a versioned spec, changed on its own tab */}
             <p className="small muted" aria-label="Data governance moved">
               Data governance (classification, enforcement, policy fallbacks, connectors, policies
-              and budgets) is this agent&apos;s versioned governance spec - change it on the{' '}
-              <a href={`/agents/${agent.id}?tab=governance-spec`}>Governance spec</a> tab.
+              and budgets) is this agent&apos;s versioned spec - change it on the{' '}
+              <a href={`/agents/${agent.id}?tab=harness`}>Harness</a> tab.
             </p>
           </>
         )}
@@ -465,24 +465,38 @@ export default function AgentSettingsPanel({ agent }: { agent: Agent }) {
           {agent.status === 'active' ? (
             <button
               type="button"
-              onClick={() =>
-                pause.mutate(undefined, { onSuccess: () => toast.success(`${agent.name} paused.`) })
-              }
+              className="danger"
+              onClick={async () => {
+                if (
+                  await confirm({
+                    title: `Deactivate "${agent.name}"?`,
+                    body:
+                      'No live conversation or test can run while it is inactive: its model, tool and route ' +
+                      'calls are refused, its events are rejected, and the Test console is closed. Turns already ' +
+                      'running finish. Activate it again at any time.',
+                    confirmLabel: 'Deactivate',
+                    danger: true,
+                  })
+                )
+                  pause.mutate(undefined, {
+                    onSuccess: () => toast.success(`${agent.name} is inactive.`),
+                  });
+              }}
               disabled={pause.isPending}
             >
-              Pause
+              Deactivate
             </button>
           ) : (
             <button
               type="button"
               onClick={() =>
                 resume.mutate(undefined, {
-                  onSuccess: () => toast.success(`${agent.name} resumed.`),
+                  onSuccess: () => toast.success(`${agent.name} is active.`),
                 })
               }
               disabled={resume.isPending}
             >
-              Resume
+              Activate
             </button>
           )}
           <button

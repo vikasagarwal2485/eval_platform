@@ -221,12 +221,12 @@ describe('runtime badges', () => {
     expect(calls.some((c) => c.path === '/harness/agents/7/runs/run-deep-1')).toBe(true);
   });
 
-  it('gives an external agent the Test console, not the Playground or the harness', async () => {
+  it('gives an external agent the Test console and its own Harness (its spec), not the Playground', async () => {
     mockApi({ 'GET /agents/7': agent({ runtime: 'external' }), 'GET /agents/7/turns': [] });
     renderApp(<AgentPage />, { route: '/agents/7', path: '/agents/:id' });
     expect(await screen.findByRole('tab', { name: 'Test console' })).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: 'Playground' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('tab', { name: 'Harness' })).not.toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: 'Harness' })).toBeInTheDocument();
   });
 });
 

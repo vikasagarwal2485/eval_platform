@@ -3,7 +3,6 @@ import { useAgent } from '../api/hooks';
 import type { DeclaredModels } from '../api/types';
 import AgentQualityPanel from '../components/agents/AgentQualityPanel';
 import AgentSettingsPanel from '../components/agents/AgentSettingsPanel';
-import GovernancePanel from '../components/agents/GovernancePanel';
 import AgentTurnsPanel from '../components/agents/AgentTurnsPanel';
 import Breadcrumb from '../components/Breadcrumb';
 import HarnessPanel from '../components/harness/HarnessPanel';
@@ -16,7 +15,7 @@ import GovernanceSpecPanel from '../components/agents/GovernanceSpecPanel';
 import SuiteBatchesPanel from '../components/harness/SuiteBatches';
 import TieringPanel from '../components/harness/Tiering';
 import RuntimeBadge from '../components/harness/RuntimeBadge';
-import { ErrorBox, Spinner } from '../components/ui';
+import { Banner, ErrorBox, Spinner } from '../components/ui';
 
 /** The model reference out of one declared_models entry, whichever shape it is (mirrors the backend's
  * `declared_model_ref` - `app/schemas.py`). */
@@ -24,17 +23,18 @@ function declaredModelRef(entry: DeclaredModels[string]): string {
   return typeof entry === 'string' ? entry : entry.model;
 }
 
-// add-external-agent-policy-specs: an external agent's governance is a versioned spec (Governance spec tab), tried in
-// the Test console against its live or staged revision. The Test console replaced the Playground tab: it spawns the
-// agent's script (enabled under Settings) with an input, a system prompt and skills.
+// add-external-agent-policy-specs: an external agent's governance is a versioned spec, shown on its Harness tab like a
+// hosted agent's spec, and tried in the Test console against its live or staged revision. The Test console replaced
+// the Playground tab: it spawns the agent's script (enabled under Settings) with an input, a system prompt and skills.
+// Each turn's control-plane decisions are on its turn page (and a Test console run's on Runs), so there is no separate
+// Governance tab.
 const EXTERNAL_TABS = [
   'live',
   'conversations',
   'quality',
+  'harness',
   'console',
   'runs',
-  'governance-spec',
-  'governance',
   'settings',
 ] as const;
 // add-config-first-agent-harness: a hosted agent has no script to spawn, so no Playground - it has the harness
@@ -66,8 +66,6 @@ const TAB_LABEL: Record<Tab, string> = {
   runs: 'Runs',
   tiering: 'Tiering',
   improvement: 'Improvement',
-  'governance-spec': 'Governance spec',
-  governance: 'Governance',
   settings: 'Settings',
 };
 
@@ -78,7 +76,9 @@ export default function AgentPage() {
   // the open tab (and, on Runs, the open run) live in the URL - `?tab=runs&run=<id>` - so a link from elsewhere,
   // such as a hand-off from another agent's run, opens exactly that run, and back/forward moves between tabs
   const [params, setParams] = useSearchParams();
-  const tab = (params.get('tab') as Tab | null) ?? 'live';
+  // `governance-spec` was the external Harness tab's earlier name: old links still open it
+  const requested = params.get('tab');
+  const tab = ((requested === 'governance-spec' ? 'harness' : requested) as Tab | null) ?? 'live';
   const runParam = params.get('run');
   const setTab = (t: Tab) => setParams(t === 'live' ? {} : { tab: t });
 
@@ -86,10 +86,13 @@ export default function AgentPage() {
   if (error) return <ErrorBox error={error} title="Could not load this agent." />;
   if (!agent) return null;
   const hosted = agent.runtime === 'hosted';
+  // an inactive (paused) agent runs nothing - no live conversation and no test - until it is activated in Settings
+  const inactive = agent.status === 'paused';
   const TABS: readonly Tab[] = hosted
     ? HOSTED_TABS.filter((t) => agent.kind === 'router' || !ROUTER_ONLY_TABS.includes(t))
     : agent.kind === 'router'
-      ? [...EXTERNAL_TABS.slice(0, 3), 'improvement' as const, ...EXTERNAL_TABS.slice(3)]
+      ? // an external router's Improvement follows Runs, as on a hosted router
+        EXTERNAL_TABS.flatMap((t) => (t === 'runs' ? [t, 'improvement' as const] : [t]))
       : EXTERNAL_TABS;
   const current: Tab = TABS.includes(tab) ? tab : 'live';
 
@@ -101,9 +104,9 @@ export default function AgentPage() {
           <h1>
             {agent.name} <span className="badge">{agent.kind}</span> <RuntimeBadge agent={agent} />{' '}
             <span
-              className={`badge ${agent.liveness === 'live' ? 'good' : agent.liveness === 'offline' ? 'warn' : ''}`}
+              className={`badge ${agent.liveness === 'live' ? 'good' : agent.liveness === 'offline' || inactive ? 'warn' : ''}`}
             >
-              {agent.liveness}
+              {inactive ? 'inactive' : agent.liveness}
             </span>
           </h1>
           <p className="muted">
@@ -146,14 +149,24 @@ export default function AgentPage() {
               {t === 'live' && <AgentTurnsPanel agentId={agent.id} mode="live" />}
               {t === 'conversations' && <AgentTurnsPanel agentId={agent.id} mode="conversations" />}
               {t === 'quality' && <AgentQualityPanel agentId={agent.id} hosted={hosted} />}
-              {t === 'harness' && <HarnessPanel agentId={agent.id} />}
-              {t === 'console' &&
+              {t === 'harness' &&
                 (hosted ? (
+                  <HarnessPanel agentId={agent.id} />
+                ) : (
+                  <GovernanceSpecPanel agent={agent} />
+                ))}
+              {t === 'console' &&
+                (inactive ? (
+                  <Banner kind="warn">
+                    This agent is inactive: no live conversation or test can run until it is
+                    activated again, under <a href={`/agents/${agent.id}?tab=settings`}>Settings</a>
+                    .
+                  </Banner>
+                ) : hosted ? (
                   <TestConsole agentId={agent.id} />
                 ) : (
                   <ExternalTestConsole agent={agent} />
                 ))}
-              {t === 'governance-spec' && <GovernanceSpecPanel agent={agent} />}
               {t === 'batches' && <SuiteBatchesPanel agentId={agent.id} />}
               {t === 'runs' &&
                 (hosted ? (
@@ -168,7 +181,6 @@ export default function AgentPage() {
                 ))}
               {t === 'tiering' && <TieringPanel agentId={agent.id} />}
               {t === 'improvement' && <ImprovementPanel agentId={agent.id} />}
-              {t === 'governance' && <GovernancePanel agent={agent} />}
               {t === 'settings' && <AgentSettingsPanel agent={agent} />}
             </div>
           ),

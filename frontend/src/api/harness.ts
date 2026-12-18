@@ -1311,8 +1311,7 @@ export const useTestRun = (id: number) => {
       revision: 'live' | 'staged';
       system_prompt?: string | null;
       skills?: string[];
-    }) =>
-      api.post<TestRunResult>(`/agents/${id}/test-runs`, body),
+    }) => api.post<TestRunResult>(`/agents/${id}/test-runs`, body),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['agent-decisions', id] });
       qc.invalidateQueries({ queryKey: ['external-test-runs', id] });
@@ -1333,12 +1332,7 @@ export const useTurnDecisions = (id: number, turnExternalId: string | null) =>
 
 // ------------------------------------------------------------------ add-external-test-run-ledger
 export type ExternalTestRunStatus =
-  | 'running'
-  | 'ok'
-  | 'error'
-  | 'timeout'
-  | 'spawn_failed'
-  | 'abandoned';
+  'running' | 'ok' | 'error' | 'timeout' | 'spawn_failed' | 'abandoned';
 
 export interface TestRunUsage {
   llm_calls: number;
@@ -1387,8 +1381,10 @@ export interface ExternalTestRunTurn {
   decisions: ControlDecisionRow[];
 }
 
-export interface ExternalTestRunDetail
-  extends Omit<ExternalTestRun, 'turns' | 'usage' | 'decisions' | 'has_stderr'> {
+export interface ExternalTestRunDetail extends Omit<
+  ExternalTestRun,
+  'turns' | 'usage' | 'decisions' | 'has_stderr'
+> {
   stderr: string | null;
   turns: ExternalTestRunTurn[];
 }
@@ -1407,4 +1403,24 @@ export const useExternalTestRun = (agentId: number, runId: string | null) =>
     queryKey: ['external-test-run', agentId, runId ?? ''] as const,
     queryFn: () => api.get<ExternalTestRunDetail>(`/agents/${agentId}/test-runs/${runId}`),
     enabled: runId !== null,
+  });
+
+/** How the control plane governed one external turn - the external counterpart of a hosted turn's run: its revision
+ * and traffic, the Test console run it belongs to (if any), its usage and every decision. */
+export interface ExternalTurnControl {
+  turn_id: number;
+  traffic: 'live' | 'test';
+  governance_revision: number | null;
+  test_run_id: string | null;
+  usage: TestRunUsage & { cost: number | null };
+  decision_counts: Record<string, number>;
+  decisions: ControlDecisionRow[];
+}
+
+export const useTurnControl = (agentId: number, turnId: number, enabled: boolean) =>
+  useQuery({
+    queryKey: ['turn-control', agentId, turnId] as const,
+    queryFn: () => api.get<ExternalTurnControl>(`/agents/${agentId}/turns/${turnId}/control`),
+    enabled,
+    retry: false,
   });

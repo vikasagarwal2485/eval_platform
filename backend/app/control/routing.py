@@ -88,6 +88,7 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
                          gateway_transport: httpx.AsyncBaseTransport | None = None,
                          classifier_transport: httpx.AsyncBaseTransport | None = None,
                          test_grant: str | None = None) -> RouteResult:
+    from app.control.service import INACTIVE_CODE, inactive_reason
     from app.harness.catalog.store import CatalogNotFound
     from app.harness.catalog.store import current as current_catalog
     from app.harness.org_policy import current as current_org
@@ -95,6 +96,8 @@ async def route_external(session: Session, agent: Agent, text: str, *, settings,
 
     if (agent.runtime or "external") != "external" or agent.kind != "router":
         raise RouteRejected(422, "not_an_external_router", f"'{agent.name}' is not an external router-kind agent")
+    if (reason := inactive_reason(agent)) is not None:
+        raise RouteRejected(403, INACTIVE_CODE, reason)
     if agent.control_key_enc is None or not settings.playground_secret_key:
         raise RouteRejected(409, "no_control_key", f"agent '{agent.name}' has no control key; rotate its control key "
                             "once the gateway is reachable")

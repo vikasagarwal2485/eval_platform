@@ -20,6 +20,7 @@ import { Banner, Empty, ErrorBox, Spinner } from '../components/ui';
 import { DECLARED_MODELS_HINT, TASK_TYPE_OPTIONS } from '../lib/declaredModelTasks';
 
 function LivenessBadge({ agent }: { agent: Agent }) {
+  if (agent.status === 'paused') return <span className="badge warn">inactive</span>;
   const kind = agent.liveness === 'live' ? 'good' : agent.liveness === 'offline' ? 'warn' : '';
   return <span className={`badge ${kind}`}>{agent.liveness}</span>;
 }

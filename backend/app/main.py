@@ -86,7 +86,7 @@ def create_app(
         if app.state.tempo is not None:
             await app.state.tempo.aclose()
 
-    app = FastAPI(title="Model Eval Platform", lifespan=lifespan)
+    app = FastAPI(title="Agent Platform", lifespan=lifespan)
     app.state.settings = settings
     app.state.ollama = ollama or HttpOllamaClient(settings.ollama_base_url, settings.request_timeout_s)
     app.state.discovery = ModelDiscovery(app.state.ollama)

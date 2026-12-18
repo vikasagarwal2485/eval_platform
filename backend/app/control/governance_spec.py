@@ -1,7 +1,7 @@
 """An external agent's versioned governance spec (openspec change `add-external-agent-policy-specs`; spec
 `external-agent-governance-specs`, design.md D1, D2, D5, D10).
 
-    parse / validate   an `ExternalGovernanceSpec` document, checked against the org baseline and the agent
+    parse / validate   an `ExternalAgentSpec` document, checked against the org baseline and the agent
     from_agent         the spec equivalent to an agent's governance columns (registration, migration)
     lifecycle          create, stage, unstage, promote, rollback - stored in `agent_spec_revision` like a hosted
                        spec, audited with the same actions
@@ -31,7 +31,7 @@ from app.harness.spec import (
     EXTERNAL_SPEC_KIND,
     EXTERNAL_UNENFORCED_HOOKS,
     POLICY_HOOKS,
-    ExternalGovernanceSpec,
+    ExternalAgentSpec,
 )
 from app.harness.validate import Issue, SpecInvalid, _schema_issues, parse_document
 from app.models import Agent, AgentSpecRevision, utcnow
@@ -76,11 +76,11 @@ def from_values(values: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def normalized(spec: ExternalGovernanceSpec) -> dict[str, Any]:
+def normalized(spec: ExternalAgentSpec) -> dict[str, Any]:
     return spec.model_dump(mode="json")
 
 
-def validate(session: Session, source, *, declared_models: dict) -> tuple[ExternalGovernanceSpec | None, list[Issue]]:
+def validate(session: Session, source, *, declared_models: dict) -> tuple[ExternalAgentSpec | None, list[Issue]]:
     """Every problem at once: schema, org floor, connectors, fallbacks, budget caps and policy hooks."""
     from app.harness import connectors as connector_mod
     from app.harness.org_policy import current_baseline
@@ -90,7 +90,7 @@ def validate(session: Session, source, *, declared_models: dict) -> tuple[Extern
     if doc is None:
         return None, issues
     try:
-        spec = ExternalGovernanceSpec.model_validate(doc)
+        spec = ExternalAgentSpec.model_validate(doc)
     except ValidationError as exc:
         return None, _schema_issues(exc)
     org = current_baseline(session)
@@ -138,14 +138,14 @@ def validate(session: Session, source, *, declared_models: dict) -> tuple[Extern
     return (spec if not issues else None), issues
 
 
-def require_valid(session: Session, source, *, declared_models: dict) -> tuple[ExternalGovernanceSpec, str]:
+def require_valid(session: Session, source, *, declared_models: dict) -> tuple[ExternalAgentSpec, str]:
     spec, issues = validate(session, source, declared_models=declared_models)
     if spec is None:
         raise SpecInvalid(issues)
     return spec, content_hash(normalized(spec))
 
 
-def report(spec: ExternalGovernanceSpec) -> dict[str, Any]:
+def report(spec: ExternalAgentSpec) -> dict[str, Any]:
     """What a client shows next to a valid spec: the audit-only policies."""
     return {"audit_only_policies": spec.audit_only_policies()}
 
@@ -188,7 +188,7 @@ def create_revision(session: Session, agent: Agent, source, *, actor: str, note:
 
 def create_active(session: Session, agent: Agent, doc: dict, *, actor: str, note: str) -> AgentSpecRevision:
     """Revision 1 of a newly registered (or migrated) agent, active at once - its values are already the agent's."""
-    spec = ExternalGovernanceSpec.model_validate(doc)
+    spec = ExternalAgentSpec.model_validate(doc)
     now = utcnow()
     rev = AgentSpecRevision(agent_id=agent.id, number=1, spec=normalized(spec),
                             spec_hash=content_hash(normalized(spec)), status="active", created_by=actor, note=note,
@@ -204,7 +204,7 @@ def create_active(session: Session, agent: Agent, doc: dict, *, actor: str, note
     return rev
 
 
-def write_columns(agent: Agent, spec: ExternalGovernanceSpec) -> None:
+def write_columns(agent: Agent, spec: ExternalAgentSpec) -> None:
     """The agent's governance columns follow its active revision (D2)."""
     agent.data_classification = spec.data_classification
     agent.enforcement_mode = spec.enforcement_mode
@@ -316,7 +316,7 @@ def activate(session: Session, agent: Agent, rev: AgentSpecRevision, *, actor: s
         previous.status, previous.retired_at = "retired", now
     rev.status, rev.activated_at, rev.retired_at, rev.staged_at = "active", now, None, None
     agent.active_revision_id = rev.id
-    write_columns(agent, ExternalGovernanceSpec.model_validate(rev.spec))
+    write_columns(agent, ExternalAgentSpec.model_validate(rev.spec))
     session.flush()
     agent.staged_policy_fallbacks = _staged_candidates(session, agent)
     session.flush()
@@ -350,7 +350,7 @@ def rollback(session: Session, agent: Agent, number: int, *, actor: str, setting
 # ------------------------------------------------------------------ resolving the revision a call runs under
 @dataclass(frozen=True)
 class Resolved:
-    spec: ExternalGovernanceSpec
+    spec: ExternalAgentSpec
     revision: int | None  # None: no revision stored (an agent the migration has not reached), its columns stand
     revision_id: int | None
     grant: str | None = None  # valid | rejected | None (no grant presented)
@@ -359,7 +359,7 @@ class Resolved:
     grant_id: int | None = None  # the valid grant's id (add-external-test-run-ledger D2)
 
 
-_cache: dict[tuple[int, int], ExternalGovernanceSpec] = {}
+_cache: dict[tuple[int, int], ExternalAgentSpec] = {}
 _cache_lock = threading.Lock()
 
 
@@ -374,13 +374,13 @@ def clear_cache() -> None:
         _cache.clear()
 
 
-def _spec_of(rev: AgentSpecRevision) -> ExternalGovernanceSpec:
+def _spec_of(rev: AgentSpecRevision) -> ExternalAgentSpec:
     key = (rev.agent_id, rev.id)
     with _cache_lock:
         hit = _cache.get(key)
     if hit is not None:
         return hit
-    spec = ExternalGovernanceSpec.model_validate(rev.spec)
+    spec = ExternalAgentSpec.model_validate(rev.spec)
     with _cache_lock:
         _cache[key] = spec
     return spec
@@ -406,7 +406,7 @@ def resolve(session: Session, agent: Agent, grant_token: str | None = None) -> R
     if active is not None and active.spec.get("kind") == EXTERNAL_SPEC_KIND:
         return Resolved(_spec_of(active), active.number, active.id, grant=status, test=is_test,
                         grant_id=grant_id)
-    return Resolved(ExternalGovernanceSpec.model_validate(from_agent(agent)), None, None, grant=status,
+    return Resolved(ExternalAgentSpec.model_validate(from_agent(agent)), None, None, grant=status,
                     test=is_test, grant_id=grant_id)
 
 

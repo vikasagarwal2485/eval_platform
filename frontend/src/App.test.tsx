@@ -63,7 +63,7 @@ describe('routing', () => {
 
   it('shows the product name', () => {
     renderAt('/');
-    expect(screen.getByText('Model Eval Platform')).toBeInTheDocument();
+    expect(screen.getByText('Agent Platform')).toBeInTheDocument();
   });
 
   it('does not list Suites or History as separate top-level nav items', () => {
@@ -128,7 +128,7 @@ describe('routing', () => {
   it.each(['/', '/agents'])('shows the product mark and the theme toggle at %s', (path) => {
     renderAt(path);
     const header = screen.getByRole('banner');
-    const brand = within(header).getByText('Model Eval Platform');
+    const brand = within(header).getByText('Agent Platform');
     expect(brand.querySelector('svg')).toBeInTheDocument();
     expect(
       within(header).getByRole('button', { name: /switch to (dark|light) theme/i }),

@@ -290,8 +290,10 @@ class HarnessRuntime:
                 raise InvokeRejected(
                     "not_hosted", f"'{agent.name}' is an external agent; only hosted agents run on the platform"
                 )
-            if agent.status == "paused":
-                raise InvokeRejected("agent_paused", f"agent '{agent.name}' is paused")
+            from app.control.service import INACTIVE_CODE, inactive_reason
+
+            if (reason := inactive_reason(agent)) is not None:
+                raise InvokeRejected(INACTIVE_CODE, reason)
             active = active_revision(session, agent.id)
             if mode == "test":
                 rev = staged_revision(session, agent.id)

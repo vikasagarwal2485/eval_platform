@@ -174,8 +174,25 @@ describe('AgentSettingsPanel', () => {
       'role',
       'status',
     );
-    await user.click(screen.getByRole('button', { name: 'Pause' }));
-    expect(await screen.findByText('chatbot-agent-hosted paused.')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Deactivate' }));
+    // deactivating stops every live conversation and test, so it is confirmed first
+    expect(await screen.findByText(/No live conversation or test can run/)).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: 'Deactivate' }).at(-1)!);
+    expect(await screen.findByText('chatbot-agent-hosted is inactive.')).toBeInTheDocument();
+  });
+
+  it('activates an inactive agent', async () => {
+    const a = agent({ status: 'paused', liveness: 'paused' });
+    const api = mockApi({
+      'GET /models': [],
+      'GET /agents': [a],
+      'POST /agents/1/resume': { ...a, status: 'active' },
+    });
+    render(<AgentSettingsPanel agent={a} />);
+    expect(screen.queryByRole('button', { name: 'Deactivate' })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Activate' }));
+    expect(await screen.findByText('chatbot-agent-hosted is active.')).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === 'POST' && c.path === '/agents/1/resume')).toBe(true);
   });
 
   it('shows no success toast when the save is refused', async () => {

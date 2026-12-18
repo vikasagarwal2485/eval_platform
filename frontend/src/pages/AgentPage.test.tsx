@@ -558,16 +558,56 @@ describe('add-classifier-improvement-loop: improvement tab', () => {
     expect(screen.queryByRole('tab', { name: 'Suite batches' })).not.toBeInTheDocument();
   });
 
-  it('gives an external agent the Governance spec and Test console tabs', async () => {
-    // add-external-agent-policy-specs: governance is a versioned spec, tried in the Test console
-    setup({ 'GET /agents/1': { ...AGENT, runtime: 'external' } });
-    expect(await screen.findByRole('tab', { name: 'Governance spec' })).toBeInTheDocument();
-    expect(screen.getByRole('tab', { name: 'Test console' })).toBeInTheDocument();
+  it('gives an external agent the Harness, Test console and Runs tabs, in that order', async () => {
+    // add-external-agent-policy-specs: governance is a versioned spec (the Harness tab), tried in the Test console;
     // add-external-test-run-ledger: and a Runs tab of its Test console runs
-    expect(screen.getByRole('tab', { name: 'Runs' })).toBeInTheDocument();
-    // the Test console replaced the Playground tab; enabling it is part of Settings
+    setup({ 'GET /agents/1': { ...AGENT, runtime: 'external' } });
+    await screen.findByRole('tab', { name: 'Harness' });
+    expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual([
+      'Live',
+      'Conversations',
+      'Quality',
+      'Harness',
+      'Test console',
+      'Runs',
+      'Settings',
+    ]);
+    // the Test console replaced the Playground tab; each turn's decisions replaced the Governance tab
     expect(screen.queryByRole('tab', { name: 'Playground' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: 'Governance' })).not.toBeInTheDocument();
   });
+
+  it('puts an external router’s Improvement after Runs', async () => {
+    setup({ 'GET /agents/1': { ...AGENT, kind: 'router', runtime: 'external' } });
+    await screen.findByRole('tab', { name: 'Improvement' });
+    const names = screen.getAllByRole('tab').map((t) => t.textContent);
+    expect(names.slice(names.indexOf('Runs'), names.indexOf('Runs') + 2)).toEqual([
+      'Runs',
+      'Improvement',
+    ]);
+  });
+
+  it('opens the external Harness tab from an old Governance spec link', async () => {
+    mockApi(baseRoutes({ 'GET /agents/1': { ...AGENT, runtime: 'external' } }));
+    renderApp(<AgentPage />, { route: '/agents/1?tab=governance-spec', path: '/agents/:id' });
+    expect(await screen.findByRole('tab', { name: 'Harness' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+  });
+
+  it.each(['external', 'hosted'])(
+    'closes the Test console of an inactive %s agent and marks it inactive',
+    async (runtime) => {
+      const { user } = setup({
+        'GET /agents/1': { ...AGENT, runtime, status: 'paused', liveness: 'paused' },
+      });
+      await user.click(await screen.findByRole('tab', { name: 'Test console' }));
+      expect(await screen.findByText(/This agent is inactive/)).toBeInTheDocument();
+      expect(screen.queryByRole('form', { name: 'Test console' })).not.toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('inactive');
+    },
+  );
 
   it('is not offered to an external agent that does not route', async () => {
     setup({ 'GET /agents/1': { ...AGENT, runtime: 'external' } });

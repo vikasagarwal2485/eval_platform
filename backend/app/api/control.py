@@ -164,6 +164,8 @@ async def list_tools(authorization: str | None = Header(default=None),
     agent = _agent_from_token(session, authorization)
     if agent is None:
         return _err(401, "unauthorized", "Unknown or missing ingest token.")
+    if (reason := service.inactive_reason(agent)) is not None:
+        return _err(403, service.INACTIVE_CODE, reason)
     return {"tools": await list_external_tools(session, agent, test_grant=x_eval_test_grant)}
 
 

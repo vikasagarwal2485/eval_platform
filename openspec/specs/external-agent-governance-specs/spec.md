@@ -119,8 +119,9 @@ findings "audit only", stating that the platform cannot stop the user from seein
 - **WHEN** an operator adds an `output` policy to an external agent's governance spec
 - **THEN** the editor shows that policy as audit only, with the reason
 
-### Requirement: The Governance spec tab replaces Data governance in Agent settings
-An external agent's page SHALL have a Governance spec tab that shows:
+### Requirement: The Harness tab replaces Data governance in Agent settings
+An external agent's page SHALL have a Harness tab, holding its governance spec (kind `ExternalAgentSpec`; a document
+with the earlier kind `ExternalGovernanceSpec` SHALL still be read and stored under the new kind), that shows:
 - the active and staged revisions and the revision history;
 - a diff between any two revisions;
 - an editor that saves a new draft;

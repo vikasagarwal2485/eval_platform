@@ -30,7 +30,8 @@ import httpx
 from eval_agent_sdk.tracing import redactions_header
 
 KNOWN_CODES = ("provider_not_allowed", "policy", "budget_exceeded", "unmanaged_key", "group_not_owned",
-               "control_plane_unavailable", "connector_not_allowed", "connector_allowlist", "org_connectors")
+               "control_plane_unavailable", "connector_not_allowed", "connector_allowlist", "org_connectors",
+               "agent_paused")
 
 
 class ControlDenied(RuntimeError):

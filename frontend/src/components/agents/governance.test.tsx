@@ -10,7 +10,6 @@ import { mockApi, renderApp } from '../../test/utils';
 import { ConfirmProvider } from '../ConfirmDialog';
 import { ToastProvider } from '../Toast';
 import AgentSettingsPanel from './AgentSettingsPanel';
-import GovernancePanel from './GovernancePanel';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -114,7 +113,7 @@ describe('registering an external agent', () => {
 });
 
 describe('agent settings', () => {
-  it('no longer edits governance: it points to the Governance spec tab and sends none of it', async () => {
+  it('no longer edits governance: it points to the Harness tab and sends none of it', async () => {
     // add-external-agent-policy-specs: an external agent's governance is its versioned governance spec
     const a = agent();
     const api = mockApi({
@@ -126,9 +125,9 @@ describe('agent settings', () => {
     render(<AgentSettingsPanel agent={a} />);
     const user = userEvent.setup();
     expect(screen.queryByLabelText('Data classification')).not.toBeInTheDocument();
-    expect(screen.getByRole('link', { name: 'Governance spec' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Harness' })).toHaveAttribute(
       'href',
-      '/agents/1?tab=governance-spec',
+      '/agents/1?tab=harness',
     );
     await user.click(screen.getAllByRole('button', { name: 'Save settings' })[0]);
     await waitFor(() => expect(api.calls.some((c) => c.method === 'PATCH')).toBe(true));
@@ -140,76 +139,6 @@ describe('agent settings', () => {
       'connector_allowlist',
     ])
       expect(body).not.toHaveProperty(field);
-  });
-});
-
-describe('governance tab', () => {
-  const DECISIONS = [
-    {
-      id: 9,
-      agent_id: 1,
-      runtime: 'external',
-      kind: 'model',
-      turn_id: 't1',
-      session_id: 's1',
-      group: 'ext-chat__default',
-      model: '@azure-openai/o3-mini',
-      provider: 'azure-openai',
-      decision: 'deny',
-      would_decision: null,
-      mode: 'enforce',
-      code: 'provider_not_allowed',
-      reason: 'no policy fallback',
-      classification: 'confidential',
-      reasons: {
-        level: 'confidential',
-        reasons: [
-          { source: 'agent', level: 'internal' },
-          { source: 'policy', level: 'confidential', policy: 'pii-confidential' },
-        ],
-      },
-      policies: [],
-      baseline_version: 2,
-      tokens: null,
-      cost: null,
-      ts: '2026-01-01T00:00:00Z',
-    },
-  ];
-
-  it('shows the status, settings and each decision with its reasons, and filters', async () => {
-    const api = mockApi({
-      'GET /agents/1/control/decisions': DECISIONS,
-    });
-    render(
-      <GovernancePanel
-        agent={agent({
-          governance_status: {
-            status: 'ungoverned',
-            turns: 2,
-            by_governance: { ungoverned: 1, governed: 1 },
-            last_ungoverned_turn: {
-              id: 5,
-              turn_id: 'old',
-              governance: 'ungoverned',
-              reason: 'a direct call',
-            },
-          },
-        })}
-      />,
-    );
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Turn old was ungoverned: a direct call',
-    );
-    const table = await screen.findByRole('table', { name: 'Decisions' });
-    expect(within(table).getByText('deny')).toHaveClass('badge', 'bad');
-    expect(table).toHaveTextContent('from agent, policy pii-confidential');
-    expect(table).toHaveTextContent('provider_not_allowed no policy fallback');
-    await userEvent.setup().selectOptions(screen.getByLabelText('Decision'), 'deny');
-    await waitFor(() =>
-      expect(
-        api.calls.some((c) => c.path.includes('/control/decisions?limit=100&decision=deny')),
-      ).toBe(true),
-    );
   });
 });
 

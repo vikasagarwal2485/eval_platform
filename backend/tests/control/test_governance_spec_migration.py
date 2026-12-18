@@ -45,7 +45,7 @@ def test_external_agents_get_an_equivalent_active_revision_1(tmp_path):
     assert set(revs) == {1, 3}  # the hosted agent is untouched
     spec = json.loads(revs[1].spec)
     assert (revs[1].number, revs[1].status, revs[1].created_by) == (1, "active", "migration")
-    assert spec == {"apiVersion": "harness/v1", "kind": "ExternalGovernanceSpec", "data_classification": "confidential",
+    assert spec == {"apiVersion": "harness/v1", "kind": "ExternalAgentSpec", "data_classification": "confidential",
                     "enforcement_mode": "monitor", "policy_fallbacks": {"default": "gemma4:e4b"},
                     "connectors": ["kb-search"], "policies": [], "budgets": {}}
     assert json.loads(revs[3].spec)["data_classification"] == "internal"
@@ -78,3 +78,28 @@ def test_downgrade_removes_the_revisions_and_keeps_the_columns(tmp_path):
         assert conn.execute(text("SELECT COUNT(*) FROM agent_spec_revision")).scalar() == 0
         row = conn.execute(text("SELECT data_classification, connector_allowlist FROM agent WHERE id = 1")).one()
     assert row.data_classification == "confidential" and json.loads(row.connector_allowlist) == ["kb-search"]
+
+
+def test_spec_kind_is_renamed_with_its_hash_and_back(tmp_path):
+    """0034: stored revisions move to `ExternalAgentSpec`, with the hash the application would compute."""
+    from app.harness.hashing import content_hash
+
+    url = f"sqlite:///{tmp_path / 'kind.db'}"
+    cfg = alembic_config(url)
+    command.upgrade(cfg, "0030")
+    eng = create_engine(url)
+    with eng.begin() as conn:
+        _insert_agents(conn)
+    command.upgrade(cfg, "0033")
+    with eng.connect() as conn:
+        before = conn.execute(text("SELECT spec, spec_hash FROM agent_spec_revision WHERE agent_id = 1")).one()
+    assert json.loads(before.spec)["kind"] == "ExternalGovernanceSpec"
+    command.upgrade(cfg, "0034")
+    with eng.connect() as conn:
+        after = conn.execute(text("SELECT spec, spec_hash FROM agent_spec_revision WHERE agent_id = 1")).one()
+    spec = json.loads(after.spec)
+    assert spec["kind"] == "ExternalAgentSpec" and after.spec_hash == content_hash(spec) != before.spec_hash
+    command.downgrade(cfg, "0033")
+    with eng.connect() as conn:
+        again = conn.execute(text("SELECT spec, spec_hash FROM agent_spec_revision WHERE agent_id = 1")).one()
+    assert json.loads(again.spec)["kind"] == "ExternalGovernanceSpec" and again.spec_hash == before.spec_hash

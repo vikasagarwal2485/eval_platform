@@ -18,18 +18,18 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.harness.policies import PolicyEngine
-from app.harness.spec import ExternalGovernanceSpec
+from app.harness.spec import EXTERNAL_SPEC_KIND, ExternalAgentSpec
 from app.models import Agent, AgentSpecRevision, AgentTurn
 
 
-def _revision_spec(session: Session, agent: Agent, turn: AgentTurn) -> ExternalGovernanceSpec:
+def _revision_spec(session: Session, agent: Agent, turn: AgentTurn) -> ExternalAgentSpec:
     from app.control import governance_spec
 
     if turn.governance_revision is not None:
         rev = session.scalar(select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent.id,
                                                              AgentSpecRevision.number == turn.governance_revision))
-        if rev is not None and (rev.spec or {}).get("kind") == "ExternalGovernanceSpec":
-            return ExternalGovernanceSpec.model_validate(rev.spec)
+        if rev is not None and (rev.spec or {}).get("kind") == EXTERNAL_SPEC_KIND:
+            return ExternalAgentSpec.model_validate(rev.spec)
     return governance_spec.resolve(session, agent).spec
 
 

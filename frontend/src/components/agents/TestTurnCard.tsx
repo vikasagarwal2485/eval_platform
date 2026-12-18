@@ -48,6 +48,11 @@ export function TurnDecisionsTable({ decisions }: { decisions: ControlDecisionRo
                   >
                     {d.decision}
                   </span>
+                  {d.decision === 'deny' && (d.code || d.reason) && (
+                    <div className="small muted">
+                      {d.code} {d.reason}
+                    </div>
+                  )}
                 </td>
                 <td className="small">
                   {d.governance_revision ?? '-'}

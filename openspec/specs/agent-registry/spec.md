@@ -240,7 +240,7 @@ ingest token itself, any gateway credential, or any provider secret.
   ingest token, gateway credential or provider secret, which are never returned
 
 ### Requirement: Pause, resume and delete an agent
-The system SHALL let the user pause an agent (rejecting further ingest with a clear status so a well-behaved SDK stops retrying, and, for a hosted agent, rejecting further invocations, including hand-offs to it, without calling any model), resume it, and delete it. Deleting an agent SHALL remove its sessions, turns, spans and evaluations, and, for a hosted agent, its spec revisions, its runs and its gateway model groups (primary and candidate). Deleting a hosted agent that is a hand-off target of another hosted agent's active or staged revision SHALL be rejected, naming the router(s).
+The system SHALL let the user pause an agent (rejecting further ingest with a clear status so a well-behaved SDK stops retrying, and, for a hosted agent, rejecting further invocations, including hand-offs to it, without calling any model), resume it, and delete it. Agent settings SHALL present pausing as **Deactivate** (confirmed first) and resuming as **Activate**, and show a paused agent as inactive. An inactive agent, external or hosted, SHALL run no live conversation and no test: every model, tool and route call an external agent makes through the control plane SHALL be refused with code `agent_paused` and recorded, whatever its enforcement mode; listing its connector tools SHALL be refused; a Test console run or a Playground spawn of it SHALL be refused before anything is spawned or recorded; and its Test console SHALL say that it is inactive. Deleting an agent SHALL remove its sessions, turns, spans and evaluations, and, for a hosted agent, its spec revisions, its runs and its gateway model groups (primary and candidate). Deleting a hosted agent that is a hand-off target of another hosted agent's active or staged revision SHALL be rejected, naming the router(s).
 
 #### Scenario: Paused agent's events are rejected
 - **WHEN** an event batch arrives for a paused agent
@@ -249,6 +249,10 @@ The system SHALL let the user pause an agent (rejecting further ingest with a cl
 #### Scenario: Delete cascades
 - **WHEN** the user deletes an agent that has recorded sessions and evaluated turns
 - **THEN** the agent and all of its sessions, turns, spans and evaluations are removed, and its ingest token no longer authenticates
+
+#### Scenario: An inactive external agent can neither converse nor be tested
+- **WHEN** the user deactivates an external agent and it then makes a model call through the gateway in `monitor` mode
+- **THEN** the call is refused with `agent_paused` and recorded as a denied decision, and a Test console run of it is refused without spawning its script
 
 #### Scenario: Pausing a hosted agent is its kill switch
 - **WHEN** the user pauses a hosted agent

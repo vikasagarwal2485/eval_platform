@@ -20,7 +20,7 @@ ORG_CLASSIFY = {"id": "pii-confidential", "type": "pii", "hooks": ["input"], "ac
 
 
 def _doc(**over) -> dict:
-    return {"apiVersion": "harness/v1", "kind": "ExternalGovernanceSpec", **over}
+    return {"apiVersion": "harness/v1", "kind": "ExternalAgentSpec", **over}
 
 
 @pytest.fixture
@@ -51,6 +51,12 @@ def test_a_governance_spec_with_a_request_policy_is_accepted(session, agent):
     spec, issues = gs.validate(session, _doc(policies=[PII_REDACT], budgets={"max_llm_calls": 6}),
                                declared_models=agent.declared_models)
     assert issues == [] and spec.policies[0].id == "request-pii" and spec.budgets.max_llm_calls == 6
+
+
+def test_a_document_with_the_old_kind_is_read_and_saved_under_the_new_one(session, agent):
+    spec, issues = gs.validate(session, {**_doc(), "kind": "ExternalGovernanceSpec"},
+                               declared_models=agent.declared_models)
+    assert issues == [] and gs.normalized(spec)["kind"] == "ExternalAgentSpec"
 
 
 def test_declared_models_are_not_part_of_the_spec(session, agent):
@@ -99,7 +105,7 @@ def test_the_spec_built_from_the_columns_round_trips(session):
     a = external_agent(session, "cols", classification="confidential", fallbacks={"default": "gemma4:e4b"},
                        connectors=["kb-search"])
     doc = gs.from_agent(a)
-    spec = gs.ExternalGovernanceSpec.model_validate(doc)
+    spec = gs.ExternalAgentSpec.model_validate(doc)
     assert gs.normalized(spec) == doc
     gs.write_columns(a, spec)
     from app.control.governance import current

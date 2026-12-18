@@ -117,6 +117,18 @@ def resolve_key(agent: Agent, group: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+# An inactive (paused) agent: every call is refused, whatever the enforcement mode - deactivation is a switch, not a
+# policy. The code is the one ingest and the hosted runtime already use for a paused agent.
+INACTIVE_CODE = "agent_paused"
+
+
+def inactive_reason(agent: Agent | None) -> str | None:
+    """Why an agent may not be used now, or None when it is active."""
+    if agent is not None and agent.status == "paused":
+        return f"agent '{agent.name}' is inactive; activate it in its settings to use it again"
+    return None
+
+
 def decide_external(session: Session, ctx: CallContext, *, unmanaged_keys: str = "deny") -> Answer:
     from app.harness.org_policy import current
     from app.harness.validate import provider_tags
@@ -131,6 +143,11 @@ def decide_external(session: Session, ctx: CallContext, *, unmanaged_keys: str =
         return Answer("allow" if monitor else "deny", ctx.group if monitor else None,
                       ctx.messages if monitor else None, "unmanaged_key", reason, row.id,
                       row.mode, None, row.would_decision)
+
+    if (reason := inactive_reason(agent)) is not None:
+        row = _record(session, agent=agent, ctx=ctx, decision="deny", mode="enforce", code=INACTIVE_CODE,
+                      reason=reason)
+        return Answer("deny", None, None, INACTIVE_CODE, reason, row.id, "enforce", None)
 
     org, org_row = current(session)
     from app.control import governance_spec

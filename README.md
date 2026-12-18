@@ -1,4 +1,4 @@
-# Model Eval Platform
+# Agent Platform
 
 Compare **accuracy, reasoning and speed** of the models installed in your local [Ollama](https://ollama.com), *and*
 of models hosted by OpenAI or Anthropic. Pick several models in a web UI, send them classification, reasoning and
@@ -278,7 +278,7 @@ One set of rules governs every agent, hosted or external, whichever team built i
 | Versioned, staged, tested changes | spec revisions, Test console | governance revisions, Test console |
 | Shared task catalog routing | `rules: catalog` routers | `POST /api/control/v1/route` (the reference router's default) |
 | Registered connectors | declared in the spec | `POST /api/control/v1/connectors/{name}/tools/{tool}`, allowed by the governance spec |
-| Decision ledger, audit | yes | yes - each agent's **Governance** tab |
+| Decision ledger, audit | yes (each turn's run) | yes - each turn's page, and the **Runs** tab for Test console runs |
 
 - **Every external agent's model call goes through the gateway**, whose control guard (`gateway/control_guard.py`)
   asks the platform for a decision first: allow, substitute the agent's local policy fallback, redact, or refuse.
@@ -295,13 +295,13 @@ One set of rules governs every agent, hosted or external, whichever team built i
 An external agent's governance - data classification, enforcement mode, policy fallbacks, allowed connectors, its
 own **policies** and per-turn **budgets** - is a versioned spec, like a hosted agent's
 (openspec change `add-external-agent-policy-specs`). Registration creates revision 1 from the form; afterwards it
-changes only on the agent's **Governance spec** tab (or `POST /api/harness/agents/{id}/revisions`): save a draft,
+changes only on the agent's **Harness** tab (or `POST /api/harness/agents/{id}/revisions`): save a draft,
 stage it, try it in the **Test console**, promote it, roll back if needed. No evaluation gate is required. Agent
 settings no longer edit governance: a settings update with those fields gets `409 governance_in_spec`.
 
 ```yaml
 apiVersion: harness/v1
-kind: ExternalGovernanceSpec
+kind: ExternalAgentSpec               # was ExternalGovernanceSpec; a document with the old kind is still read
 data_classification: internal
 enforcement_mode: enforce
 policy_fallbacks: {default: gemma4:e4b}
@@ -341,6 +341,14 @@ policies:                              # same types and fields as a hosted spec'
   tokens and decisions by outcome; `?tab=runs&run=<id>` opens one run. A router's run issues one grant per hand-off
   target too, so its children's turns have the run's traffic and are listed in the run as hand-offs. A run
   left `running` by a backend restart is closed as `abandoned` at startup. Runs are deleted with their agent.
+- **Deactivate / Activate** (Agent settings) switches any agent, external or hosted, off and on. An inactive agent
+  runs nothing: its model, tool and route calls are refused with `agent_paused` (whatever its enforcement mode), its
+  events are rejected, its Test console and Playground spawns are refused, and a hosted agent is not invoked or handed
+  off to. Turns already running finish. (The API calls this `pause` / `resume`; the status is `paused`.)
+- **Each turn's page** has an *External run* section, like a hosted turn's run: the traffic and revision it ran under,
+  its Test console run if any, its model and tool calls, tokens and cost, and every control-plane decision with its
+  policies (a refusal with its code and reason) - `GET /api/agents/{id}/turns/{turn_id}/control`. The agents list
+  keeps each agent's governance status badge.
 - **Bypass is still only detected**: calls that skip the gateway or the connectors are not governed; their turns
   are marked `partial` / `ungoverned`.
 

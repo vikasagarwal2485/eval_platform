@@ -3,6 +3,7 @@ import { render as rtlRender, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import type { AgentSpan, AgentTurnDetail } from '../../api/types';
+import { MemoryRouter } from 'react-router-dom';
 import { mockApi } from '../../test/utils';
 import AgentTurnDrilldown from './AgentTurnDrilldown';
 
@@ -227,5 +228,86 @@ describe('add-classifier-improvement-loop: a routed turn is judged twice', () =>
     render(<AgentTurnDrilldown agentId={1} turn={turn({ routing_check: null })} />);
     expect(screen.queryByRole('region', { name: 'Routing decision' })).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Answer' })).not.toBeInTheDocument();
+  });
+});
+
+describe('an external turn shows its governance like a hosted turn shows its run', () => {
+  it('lists the turn’s decisions with their policies, its usage and its Test console run', async () => {
+    mockApi({
+      'GET /agents/1': { id: 1, name: 'support-agent', runtime: 'external', kind: 'chatbot' },
+      'GET /agents/1/turns/1/control': {
+        turn_id: 1,
+        traffic: 'test',
+        governance_revision: 2,
+        test_run_id: 'abcdef0123456789',
+        usage: { llm_calls: 2, tool_calls: 1, tokens: 900, cost: null },
+        decision_counts: { redact: 1, deny: 1 },
+        decisions: [
+          {
+            id: 7,
+            runtime: 'external',
+            kind: 'model',
+            group: 'support-agent__default',
+            decision: 'redact',
+            governance_revision: 2,
+            test_grant: 'valid',
+            classification: 'confidential',
+            policies: [
+              {
+                policy_id: 'request-pii',
+                source: 'agent',
+                decision: 'redact',
+                meta: { types: ['email'] },
+              },
+            ],
+          },
+          {
+            id: 8,
+            runtime: 'external',
+            kind: 'tool',
+            group: 'kb-search.search',
+            decision: 'deny',
+            code: 'connector_not_allowed',
+            reason: 'not in the allowlist',
+            governance_revision: 2,
+            test_grant: 'valid',
+            classification: 'confidential',
+            policies: [],
+          },
+        ],
+      },
+    });
+    render(
+      <MemoryRouter>
+        <AgentTurnDrilldown agentId={1} turn={turn()} />
+      </MemoryRouter>,
+    );
+    const summary = await screen.findByText(
+      /External run · test traffic · revision 2 · 2 decisions/,
+    );
+    expect(summary).toHaveTextContent('(redact 1, deny 1)');
+    await userEvent.setup().click(summary);
+    const table = screen.getByRole('table', { name: 'Decisions of this turn' });
+    expect(table).toHaveTextContent('request-pii (agent) redact: email');
+    expect(table).toHaveTextContent('connector_not_allowed not in the allowlist');
+    expect(screen.getByRole('link', { name: 'abcdef01' })).toHaveAttribute(
+      'href',
+      '/agents/1?tab=runs&run=abcdef0123456789',
+    );
+  });
+
+  it('shows nothing of the kind for a hosted agent’s turn', async () => {
+    const api = mockApi({
+      'GET /agents/1': { id: 1, name: 'h', runtime: 'hosted', kind: 'chatbot' },
+    });
+    render(
+      <MemoryRouter>
+        <AgentTurnDrilldown agentId={1} turn={turn()} />
+      </MemoryRouter>,
+    );
+    await screen.findByText('hello there');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(api.calls.some((c) => c.path.includes('/control'))).toBe(false);
+    expect(screen.queryByText(/External run/)).not.toBeInTheDocument();
   });
 });
