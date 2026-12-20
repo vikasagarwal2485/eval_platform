@@ -398,6 +398,9 @@ class AgentTurn(Base):
     # add-otel-tracing: all three reported directly by `turn.end`, never derived or fabricated here
     cost: Mapped[float | None] = mapped_column(Float, nullable=True)
     trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # add-human-handoff-ledger (D10): `person` for a reply a person wrote to a hand-off - never evaluated as an
+    # agent answer, never counted in the agent's answer roll-ups
+    author: Mapped[str] = mapped_column(String(10), default="agent", server_default="agent")
     thinking: Mapped[str | None] = mapped_column(Text, nullable=True)  # the turn's own reasoning trace
     # add-shared-control-plane (design.md D7): none | governed | partial | ungoverned, set when the turn ends
     governance: Mapped[str | None] = mapped_column(String(20), nullable=True)
@@ -450,10 +453,13 @@ class TurnEvaluation(Base):
     """The per-turn aggregate (analogue of Score) - one current row per (turn, attempt_no)."""
 
     __tablename__ = "turn_evaluation"
-    __table_args__ = (UniqueConstraint("turn_id", "attempt_no", name="uq_turn_evaluation_attempt"),)
+    __table_args__ = (UniqueConstraint("turn_id", "target", "attempt_no", name="uq_turn_evaluation_attempt"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     turn_id: Mapped[int] = mapped_column(ForeignKey("agent_turn.id", ondelete="CASCADE"), index=True)
+    # add-human-handoff-ledger (design.md D8): `answer` (the turn's reply) or `handoff` (its escalation to a person),
+    # judged and numbered separately; every answer roll-up reads `answer` only.
+    target: Mapped[str] = mapped_column(String(10), default="answer", server_default="answer")
     attempt_no: Mapped[int] = mapped_column(Integer, default=1)
     # pending | running | done | skipped | error
     status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
@@ -709,7 +715,7 @@ class ControlDecision(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     agent_id: Mapped[int | None] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), nullable=True)
     runtime: Mapped[str] = mapped_column(String(10))  # external | hosted | unknown
-    kind: Mapped[str] = mapped_column(String(10))  # model | tool | route
+    kind: Mapped[str] = mapped_column(String(16))  # model | tool | route | handoff | handoff_reply
     turn_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     session_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
     group: Mapped[str | None] = mapped_column(String(300), nullable=True)  # gateway group / connector.tool / catalog
@@ -731,6 +737,82 @@ class ControlDecision(Base):
     governance_revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
     test_grant: Mapped[str | None] = mapped_column(String(10), nullable=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class HumanHandoff(Base):
+    """add-human-handoff-ledger (design.md D2): one escalation of a turn to a person - the destination, what personal
+    data was released and withheld (types and counts, never values), and its delivery. The decision itself is the
+    `control_decision` row of kind `handoff`; this row holds what changes after it."""
+
+    __tablename__ = "human_handoff"
+    __table_args__ = (Index("ix_human_handoff_agent_created", "agent_id", "created_at"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    decision_id: Mapped[int | None] = mapped_column(
+        ForeignKey("control_decision.id", ondelete="SET NULL"), nullable=True)
+    agent_id: Mapped[int] = mapped_column(ForeignKey("agent.id", ondelete="CASCADE"), index=True)
+    runtime: Mapped[str] = mapped_column(String(10))  # hosted | external
+    run_id: Mapped[str | None] = mapped_column(String(32), nullable=True)  # hosted: the run that escalated
+    turn_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True, index=True)
+    session_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    traffic: Mapped[str] = mapped_column(String(10), default="live")  # live | test
+    destination: Mapped[str] = mapped_column(String(64))
+    channel: Mapped[str] = mapped_column(String(10))
+    reason: Mapped[str] = mapped_column(Text, default="")
+    summary: Mapped[str] = mapped_column(Text, default="")  # the agent's handover summary, redacted
+    trigger: Mapped[str] = mapped_column(String(20), default="tool")  # tool | catalog | sdk
+    decision: Mapped[str] = mapped_column(String(10))  # allow | redact | deny
+    would_decision: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    mode: Mapped[str] = mapped_column(String(10))  # enforce | monitor | harness
+    code: Mapped[str | None] = mapped_column(String(60), nullable=True)
+    classification: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    found: Mapped[dict] = mapped_column(JSON, default=dict)  # {type: count}
+    released: Mapped[list] = mapped_column(JSON, default=list)  # [type]
+    withheld: Mapped[list] = mapped_column(JSON, default=list)  # [{type, by}]  by: destination | agent | org
+    revision: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # pending | delivered | delivery_failed | reported | denied
+    delivery: Mapped[str] = mapped_column(String(20), default="pending")
+    delivered_by: Mapped[str] = mapped_column(String(10))  # platform | agent
+    delivery_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    external_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    events: Mapped[list[HumanHandoffEvent]] = relationship(
+        back_populates="handoff", cascade="all, delete-orphan", order_by="HumanHandoffEvent.ts")
+
+
+class HumanHandoffEvent(Base):
+    """An outcome a destination reported for a hand-off. Append-only: no API edits or deletes one."""
+
+    __tablename__ = "human_handoff_event"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    handoff_id: Mapped[str] = mapped_column(ForeignKey("human_handoff.id", ondelete="CASCADE"), index=True)
+    type: Mapped[str] = mapped_column(String(20))
+    recipient_category: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    types: Mapped[list] = mapped_column(JSON, default=list)
+    external_ref: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    note: Mapped[str | None] = mapped_column(Text, nullable=True)  # scanned and redacted on arrival
+    # a `replied` event: the external id of the turn the person's message became (the message itself is the turn's)
+    turn_external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    handoff: Mapped[HumanHandoff] = relationship(back_populates="events")
+
+
+class HandoffDestinationToken(Base):
+    """A destination's outcome-reporting token (design.md D6) - only its hash; rotating it writes no baseline
+    version."""
+
+    __tablename__ = "handoff_destination_token"
+
+    destination: Mapped[str] = mapped_column(String(64), primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    token_prefix: Mapped[str] = mapped_column(String(8))
+    rotated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    rotated_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
 
 class PlatformCredential(Base):

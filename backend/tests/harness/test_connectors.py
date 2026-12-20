@@ -194,3 +194,47 @@ def test_kb_search_handles_no_match_and_stopword_only_queries():
 def test_kb_search_respects_a_custom_corpus(tmp_path):
     (tmp_path / "a.md").write_text("# T\n\nThe launch code is in the blue folder.")
     assert kb.search_passages("launch code", folder=tmp_path)[0][0] == "a.md"
+
+
+# ------------------------------------------------------------------ add-human-handoff-ledger 5.3 reference helpdesk
+async def test_the_helpdesk_connector_opens_numbered_tickets(tmp_path, monkeypatch):
+    from harness.connectors.helpdesk import server as helpdesk
+
+    db = tmp_path / "helpdesk.db"
+    monkeypatch.setenv("HELPDESK_DB", str(db))
+    target = ConnectorTarget(
+        name="helpdesk", transport="mcp_stdio",
+        config={"interpreter": "backend", "args": ["-m", "harness.connectors.helpdesk.server"], "cwd": "."},
+        tools=("create_ticket",), credential_env={"HELPDESK_DB": "${HELPDESK_DB}"}, timeout_s=30.0, enabled=True)
+    args = {"handoff_id": "h-1", "destination": "billing-support", "reason": "duplicate charge",
+            "conversation": "user: charged twice", "session_id": "s-1", "trace_id": "ab" * 16}
+    first = json.loads(await call_tool(target, "create_ticket", args))
+    second = json.loads(await call_tool(target, "create_ticket", {**args, "handoff_id": "h-2"}))
+    assert (first["id"], second["id"]) == ("HD-1", "HD-2")
+    ticket = helpdesk.find("HD-1", db)
+    assert (ticket["handoff_id"], ticket["session_id"], ticket["trace_id"]) == ("h-1", "s-1", "ab" * 16)
+
+
+def test_the_events_script_reports_picked_up_then_resolved_for_a_ticket(tmp_path, monkeypatch):
+    import importlib.util
+
+    import httpx
+    from harness.connectors.helpdesk import server as helpdesk
+
+    monkeypatch.setenv("HELPDESK_DB", str(tmp_path / "helpdesk.db"))
+    helpdesk.create("h-9", "billing-support", "r", "c", run_id="run-9")
+    spec = importlib.util.spec_from_file_location("helpdesk_events", ROOT / "scripts" / "helpdesk_events.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    posted = []
+    monkeypatch.setattr(httpx, "post", lambda url, json, headers, timeout: posted.append((url, json, headers))
+                        or httpx.Response(201, json={}))
+    assert script.main(["--token", "dt", "--ticket", "HD-1"]) == 0
+    assert [(u.rsplit("/api", 1)[1], b["type"], b["external_ref"]) for u, b, _ in posted] == [
+        ("/control/v1/handoffs/h-9/events", "picked_up", "HD-1"), ("/control/v1/handoffs/h-9/events", "resolved", "HD-1")]
+    assert posted[0][2] == {"Authorization": "Bearer dt"}
+    posted.clear()
+    assert script.main(["--token", "dt", "--ticket", "HD-1", "--reply", "Refunded."]) == 0
+    assert [(b["type"], b.get("message")) for _, b, _ in posted] == [("picked_up", None), ("replied", "Refunded.")]
+    # every event sends back the run id the ticket was opened with, so the platform can check the reply's target
+    assert {b["run_id"] for _, b, _ in posted} == {"run-9"}

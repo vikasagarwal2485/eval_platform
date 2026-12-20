@@ -16,6 +16,7 @@ import { fmtDate } from '../../lib/format';
 import { Banner, ErrorBox, Spinner } from '../ui';
 import { SpecIssueList } from '../harness/HostedAgentForm';
 import RevisionDiff from '../harness/RevisionDiff';
+import { EscalationBlock, type EscalationSpec } from './Escalation';
 
 /** add-external-agent-policy-specs: where each hook of an external agent's policy is checked, and whether the
  * platform can enforce it there. `output` is only seen once the agent reports its turn. */
@@ -236,6 +237,7 @@ export default function GovernanceSpecPanel({ agent }: { agent: Agent }) {
     policy_fallbacks?: Record<string, string>;
     budgets?: Record<string, number>;
     policies?: PolicyDoc[];
+    escalation?: EscalationSpec | null;
   };
 
   return (
@@ -293,6 +295,7 @@ export default function GovernanceSpecPanel({ agent }: { agent: Agent }) {
           </dd>
         </dl>
         <PolicyTable policies={spec.policies ?? []} />
+        {active && <EscalationBlock escalation={spec.escalation} runtime="external" />}
         {active?.spec_yaml && (
           <details>
             <summary>YAML</summary>

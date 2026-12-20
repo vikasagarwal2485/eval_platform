@@ -12,6 +12,7 @@ import { fmtDate, fmtMs } from '../../lib/format';
 import { Empty, ErrorBox, Spinner } from '../ui';
 import { RoutingSignalView } from './Catalog';
 import { TierChip } from './Tiering';
+import { HandoffBriefLine, turnHref } from '../agents/Escalation';
 
 const STATUS_BADGE: Record<string, string> = {
   ok: 'good',
@@ -159,7 +160,9 @@ function RunSpanRow({ span, index }: { span: RunSpan; index: number }) {
             <KeyValueTable attributes={spanAttributes(span)} label={`Attributes of ${span.name}`} />
             {span.input_messages && span.input_messages.length > 0 && (
               <details>
-                <summary>Messages sent ({span.input_messages.length}, after pre_model policies)</summary>
+                <summary>
+                  Messages sent ({span.input_messages.length}, after pre_model policies)
+                </summary>
                 {span.input_messages.map((m, i) => (
                   <div key={i} className="mb-xs">
                     <div className="small muted">{m.role}</div>
@@ -228,7 +231,12 @@ export function RunDetail({
           ['Agent', run.agent_name],
           ['Revision', run.revision !== null ? String(run.revision) : null],
           ['Spec hash', run.spec_hash],
-          ['Turn', run.turn_id !== null ? `#${run.turn_id}` : null],
+          [
+            'Turn',
+            run.turn_id != null ? (
+              <Link to={turnHref(run.agent_id, run.turn_id)}>#{run.turn_id}</Link>
+            ) : null,
+          ],
           ['Started', run.started_at ? fmtDate(run.started_at) : null],
           ['Duration', fmtMs(u.duration_ms)],
           ['Model calls', String(u.llm_calls ?? 0)],
@@ -250,9 +258,14 @@ export function RunDetail({
         ]}
       />
       {run.error && <ErrorBox error={run.error} />}
+      {(run.handoffs_to_person ?? []).map((b) => (
+        <div key={b.id}>
+          <HandoffBriefLine brief={b} agentId={run.agent_id} />
+        </div>
+      ))}
 
       {handoffs.length > 0 && (
-        <table className="detail-table" aria-label="Hand-offs">
+        <table className="detail-table" aria-label="Routing">
           <colgroup>
             <col className="w-15" />
             <col />
@@ -260,7 +273,7 @@ export function RunDetail({
           </colgroup>
           <thead>
             <tr>
-              <th>Hand-off</th>
+              <th>Routing</th>
               <th>Run</th>
               <th>Status</th>
             </tr>
@@ -268,7 +281,7 @@ export function RunDetail({
           <tbody>
             {handoffs.map((h) => (
               <tr key={`${h.dir}-${h.id}`}>
-                <td className="muted">{h.dir === 'From' ? 'Handed off from' : 'Handed off to'}</td>
+                <td className="muted">{h.dir === 'From' ? 'Routed from' : 'Routed to'}</td>
                 <td>
                   {link(h.agent_id, h.id, `${h.agent_name ?? 'agent'} run ${h.id.slice(0, 8)}`)}
                 </td>
@@ -362,18 +375,37 @@ export default function RunLedger({
             <thead>
               <tr>
                 <th scope="col">Started</th>
+                <th scope="col">Turn</th>
+                <th scope="col">Run</th>
                 <th scope="col">Status</th>
                 <th scope="col">Traffic</th>
                 <th scope="col">Revision</th>
                 <th scope="col">Usage</th>
                 <th scope="col">Decisions</th>
-                <th scope="col">Run</th>
+                <th scope="col">Routed to · person</th>
               </tr>
             </thead>
             <tbody>
               {runs.map((r) => (
                 <tr key={r.id} className={open?.runId === r.id ? 'selected' : undefined}>
                   <td className="small">{fmtDate(r.started_at)}</td>
+                  <td className="small">
+                    {r.turn_id != null ? (
+                      <Link to={turnHref(agentId, r.turn_id)}>#{r.turn_id}</Link>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="link"
+                      onClick={() => setOpen({ agentId, runId: r.id })}
+                    >
+                      {r.id.slice(0, 8)}
+                      {r.parent_run_id ? ' (routed)' : ''}
+                    </button>
+                  </td>
                   <td>
                     <span className={`badge ${STATUS_BADGE[r.status] ?? ''}`}>{r.status}</span>
                   </td>
@@ -383,15 +415,14 @@ export default function RunLedger({
                     {r.usage.llm_calls ?? 0} calls, {r.usage.total_tokens ?? 0} tokens
                   </td>
                   <td>{r.decision_count}</td>
-                  <td>
-                    <button
-                      type="button"
-                      className="link"
-                      onClick={() => setOpen({ agentId, runId: r.id })}
-                    >
-                      {r.id.slice(0, 8)}
-                      {r.parent_run_id ? ' (hand-off)' : ''}
-                    </button>
+                  <td className="small">
+                    {(r.routed_to ?? []).join(', ')}
+                    {(r.handoffs_to_person ?? []).map((b) => (
+                      <div key={b.id}>
+                        <HandoffBriefLine brief={b} agentId={agentId} />
+                      </div>
+                    ))}
+                    {!(r.routed_to ?? []).length && !(r.handoffs_to_person ?? []).length && '—'}
                   </td>
                 </tr>
               ))}

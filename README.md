@@ -352,6 +352,141 @@ policies:                              # same types and fields as a hosted spec'
 - **Bypass is still only detected**: calls that skip the gateway or the connectors are not governed; their turns
   are marked `partial` / `ungoverned`.
 
+### Handing a conversation to a person
+
+When an agent escalates to a person - a ticket queue, an email inbox, a phone callback - the conversation leaves the
+agent's trace. The platform keeps that step on the record (openspec change `add-human-handoff-ledger`): every hand-off
+is a control-plane decision (`kind: handoff`) with a hand-off record that says which personal data went to which
+destination and on what basis, carries the session and trace ids into the ticket, and collects what the destination
+reported afterwards.
+
+**Destinations** are declared once, in the org baseline (Harness → Org baseline):
+
+```yaml
+human_handoff:
+  withhold: [card, national_id]          # never released to any destination, whatever a spec says
+  destinations:
+  - id: billing-support
+    channel: ticket                      # ticket | email | phone | chat
+    max_classification: confidential     # a conversation classified above this is refused
+    unredacted: [person, email]          # the most this destination may ever receive in clear
+    delivery: helpdesk.create_ticket     # a registered connector's tool (hosted agents), or `agent`
+    description: Billing team queue - duplicate charges, refunds, invoices and plan changes.
+    customer_reply: I've passed this to our billing team; someone will follow up by email within one business day.
+```
+
+An agent may hand off only to destinations its own spec lists, and releases only what it asks for - in a hosted
+agent spec or an external agent's governance spec:
+
+```yaml
+escalation:
+  destinations: [billing-support]
+  release: [email]          # released only if the destination allows it too; everything else is redacted
+  tool: true                # hosted: offer the model a `handoff_to_human` tool
+```
+
+A type is released only when the destination allows it **and** the spec releases it **and** the org does not
+withhold it; every other type found is redacted and recorded as withheld, with who withheld it (`org`,
+`destination` or `agent`). A refusal (`unknown_destination`, `destination_not_allowed`,
+`classification_above_destination`, `pii_detection_failed`, `agent_paused`) is recorded too, and the customer gets
+the spec's `fallback_reply`. Monitor mode records what enforce would have done and lets it through.
+
+- **Who escalates.** The agent that answers decides whether a person is needed - a QA, chatbot or reasoning agent -
+  never the router in front of it. A router only coordinates: it always hands a request to one of its targets, and
+  an `escalation` block on a router (hosted, or an external agent of kind `router`) is rejected with
+  `escalation_on_router`. When a router hands a request on, it passes the customer's own words and the conversation
+  so far to the target in memory, so the target's hand-off can release what the destination accepts; the target's
+  model and stored turn still see only the redacted text.
+- **Hosted agents**: the model of a single-shot agent or a pipeline `llm` step calls `handoff_to_human`. The platform
+  delivers it through the destination's connector, keeps the ticket reference, and records an
+  `execute_tool handoff.human` span. The reference connector is `helpdesk` (`harness/connectors/helpdesk`, seeded by
+  `make harness-seed`), which stores tickets `HD-<n>` in `data/helpdesk.db`. Hand-offs are delivered for test
+  traffic too; the payload carries `traffic` so a destination can ignore test tickets.
+- **External agents** ask the platform to decide, deliver the hand-off themselves, and report the reference back:
+
+  ```python
+  from eval_agent_sdk import ControlDenied
+
+  with client.turn(session_id, input=text) as t:
+      try:
+          out = t.handoff("billing-support", "duplicate charge dispute", conversation_text,
+                          summary="Charged twice for invoice INV-88")
+      except ControlDenied as exc:          # refused: nothing to deliver
+          reply = FALLBACK
+      else:                                  # out["text"]: the conversation with withheld types redacted
+          ticket = my_helpdesk.create(out["text"], handoff_id=out["handoff_id"],
+                                      session_id=t.session_id, trace_id=t.trace_id)
+          t.handoff_reference(out["handoff_id"], ticket.id)
+  ```
+
+  That is `POST /api/control/v1/handoff` (ingest token) and `POST /api/control/v1/handoffs/{id}/reference`. The
+  reference router is a coordinator and never escalates itself.
+
+**Outcome events.** A destination reports what happened with its own token (Org baseline → Human hand-off
+destinations → Issue / Rotate token; shown once, stored as a hash, audited):
+
+```bash
+curl -X POST "$PLATFORM/api/control/v1/handoffs/$HANDOFF_ID/events" -H "Authorization: Bearer $DEST_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"type": "picked_up", "external_ref": "HD-3"}'
+# or, for the reference helpdesk: python scripts/helpdesk_events.py --token $DEST_TOKEN --ticket HD-3
+```
+
+Types: `delivered`, `picked_up`, `info_requested`, `reassigned`, `resolved`, `closed`, and `shared_onward`, which
+needs a `recipient_category` (`internal_team`, `processor`, `third_party`, `authority`) and may list the personal-data
+`types` shared. A note is capped at 500 characters and stored with personal data redacted. Events are append-only and
+never carry conversation content; a token reports only its own destination's hand-offs.
+
+**The person's reply.** Replies are asynchronous: the escalating turn told the customer someone will follow up, and
+the person answers whenever they do, with a `replied` event carrying a `message` (at most 4,000 characters) and,
+for a hosted agent's hand-off, the `run_id` the hand-off payload carried (the run that raised it):
+
+```bash
+curl -X POST "$PLATFORM/api/control/v1/handoffs/$HANDOFF_ID/events" -H "Authorization: Bearer $DEST_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"type": "replied", "run_id": "'"$RUN_ID"'", "message": "We have refunded the duplicate charge."}'
+# or: python scripts/helpdesk_events.py --token $DEST_TOKEN --ticket HD-3 --reply "We have refunded ..."
+#     (the reference helpdesk stores the run id on the ticket and sends it back with every event)
+```
+
+A reply without the run id is refused (422), and one naming another run is refused with `run_mismatch` (409); any
+other event may send the run id too, and it must match. The platform adds the message to the conversation of the
+**agent that raised the hand-off** - its session, after the escalated turn - as a turn written by a person, stores
+it with that agent's `output` policies applied, and records a `handoff_reply` decision. A router that routed the
+request gets no copy: its next turn reads the reply through the run chain, so the customer's next message, routed
+again, runs with the reply in its history: a single-shot agent with
+history on sees it as a message, and a pipeline sees it where an `llm` step's prompt says `{history}` - the
+conversation so far, one line per message, the reply marked `[Reply from billing-support]` (allowed in `llm`
+prompts only, never in tool arguments):
+
+```yaml
+- id: answer
+  type: llm
+  model: generation
+  prompt: "Help-center context:\n{steps.retrieve.output}\n\nConversation so far:\n{history}\n\n\
+    Customer's new message: {input}\n\nA line starting [Reply from is a colleague who checked this \
+    customer's account; it overrides the general context - if it answers the question, use their figures."
+```
+
+Put the conversation after the retrieved context and say that a reply outranks it: a small model otherwise tends to
+repeat the knowledge base's general answer over what the person told this customer.
+
+A reply is never evaluated and never counted as an agent turn; a reply to a refused hand-off is rejected with 409.
+An external agent reads the replies to relay them through its own channel:
+
+```python
+status = client.handoff_status(handoff_id)   # GET /api/control/v1/handoffs/{id}, its own hand-offs only
+for reply in status["replies"]:
+    send_to_customer(reply["message"])
+```
+
+**On the platform**, a turn's page has a *Human hand-off* section (destination, decision, delivery, reference, each
+type released or withheld and why, the outcome events), and the hand-off is judged separately from the answer by a
+`handoff_v1` prompt - was escalating right, and does the summary let a person act without asking the customer again
+(not applicable when refused) - on a redacted view only, with the same evaluator rules. The Quality tab adds the
+hand-off rate, median pick-up, resolved and info-requested shares, the share replied to and the median time to the
+first reply, and hand-offs with no outcome after 7 days. A reply shows in the conversation and Live feed labelled
+*person*, with the destination that wrote it.
+
 ## How scoring works
 
 | Category | How it is scored |

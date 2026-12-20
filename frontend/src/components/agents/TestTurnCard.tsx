@@ -40,7 +40,12 @@ export function TurnDecisionsTable({ decisions }: { decisions: ControlDecisionRo
             .map((d) => (
               <tr key={d.id}>
                 <td>
-                  {d.kind} <span className="muted small">{d.group}</span>
+                  {d.kind === 'handoff'
+                    ? 'hand-off to'
+                    : d.kind === 'handoff_reply'
+                      ? 'reply from'
+                      : d.kind}{' '}
+                  <span className="muted small">{d.group}</span>
                 </td>
                 <td>
                   <span
@@ -64,6 +69,13 @@ export function TurnDecisionsTable({ decisions }: { decisions: ControlDecisionRo
                 </td>
                 <td>{d.classification ?? '-'}</td>
                 <td className="small">
+                  {d.handoff && (
+                    <div>
+                      released {d.handoff.released.join(', ') || 'nothing'}
+                      {d.handoff.withheld.length > 0 &&
+                        `; withheld ${d.handoff.withheld.map((w) => `${w.type} (${w.by})`).join(', ')}`}
+                    </div>
+                  )}
                   {(d.policies as PolicyRecord[])
                     .filter((p) => p.policy_id)
                     .map((p, i) => (

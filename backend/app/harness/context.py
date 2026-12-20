@@ -114,6 +114,11 @@ class RunContext:
     # add-shared-control-plane (design.md D2, D9): one entry per decided call, written to the control ledger at the
     # end of the run, so hosted and external decisions sit in one ledger.
     control_log: list[dict] = field(default_factory=list)
+    # add-human-handoff-ledger (design.md D3, D5): the turn's raw input, held in memory only for a hand-off's payload
+    # (the stored input is the redacted one); the runtime's escalation closure; a hand-off the routing model asked
+    # for; and the hand-offs of this run.
+    escalate_fn: Callable[..., Awaitable[str]] | None = None
+    handoffs: list[dict] = field(default_factory=list)
 
     # ---------------------------------------------------------------- models
     # ---------------------------------------------------------------- provider allowance (design.md D2, D3)
@@ -325,6 +330,41 @@ class RunContext:
         except (httpx.HTTPError, KeyError, ValueError) as exc:
             raise DriverError(f"the classifier at {base_url} failed: {exc}") from None
 
+    # ---------------------------------------------------------------- human hand-offs (add-human-handoff-ledger)
+    def handoff_tool(self) -> dict | None:
+        """The `handoff_to_human` tool to offer this turn's model, or None when the spec does not offer it."""
+        esc = self.spec.escalation
+        if esc is None or not esc.tool or self.escalate_fn is None:
+            return None
+        if self.meter.limits.get("max_tool_calls") == 0:
+            return None  # the call counts as a tool call, so a turn with no tool budget could never make it
+        return handoff_tool_schema(esc.destinations)
+
+    async def escalate(self, destination: str, *, reason: str, summary: str = "", trigger: str = "tool") -> str:
+        """Hands the conversation to a person (decided by the control plane, delivered by the runtime) and returns
+        the reply that ends the turn. A model's `handoff_to_human` call counts as a tool call."""
+        if self.escalate_fn is None:
+            raise DriverError("hand-offs to a person are not available in this context")
+        if trigger == "tool":
+            self.meter.before_tool_call()
+            self.meter.after_tool_call()
+        return await self.escalate_fn(destination, reason=reason, summary=summary, trigger=trigger)
+
+    def handoff_call(self, result) -> dict | None:
+        """The model's `handoff_to_human` call in `result` (structured or written out as text), or None."""
+        if self.handoff_tool() is None:
+            return None
+        from app.harness.drivers.router import first_route_call
+
+        call = first_route_call(result, HANDOFF_TOOL)
+        if call is None:
+            return None
+        args = call.get("args") or {}
+        if not args.get("destination"):
+            return None  # e.g. a bare `{"classification": ...}` reply, which the shared parser accepts for any tool
+        return {"destination": str(args["destination"]), "reason": str(args.get("reason") or ""),
+                "summary": str(args.get("summary") or "")}
+
     # ---------------------------------------------------------------- hand-offs
     async def handoff(self, kind: str, *, signal: dict | None = None, trace_parent=None) -> HandoffResult:
         """Runs the hand-off target of `kind` on this turn's input; `trace_parent` (the hand-off tool span's context)
@@ -339,6 +379,26 @@ class RunContext:
         # never allowed to judge it, and a turn the classifier routed without a model call is still evaluated
         self.recorder.add_models(result.models)
         return result
+
+
+HANDOFF_TOOL = "handoff_to_human"
+
+
+def handoff_tool_schema(destinations: list[str]) -> dict:
+    """The built-in `handoff_to_human` function tool (design.md D5): a destination from the spec, a reason and a
+    summary a person can act on without asking the customer again."""
+    return {"type": "function", "function": {
+        "name": HANDOFF_TOOL,
+        "description": ("Escalate this conversation to a person when you cannot or should not resolve it yourself - "
+                        "a complaint, a dispute, an account change you cannot make, or a request for a human. A "
+                        "person picks it up and follows up with the customer."),
+        "parameters": {"type": "object", "properties": {
+            "destination": {"type": "string", "enum": list(destinations),
+                            "description": "Which team or channel should pick it up."},
+            "reason": {"type": "string", "description": "Why this needs a person, in one sentence."},
+            "summary": {"type": "string", "description": ("What the person needs to act without asking the "
+                                                          "customer again: the problem and every relevant detail.")},
+        }, "required": ["destination", "reason", "summary"]}}}
 
 
 def _now() -> str:

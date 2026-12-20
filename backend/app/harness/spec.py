@@ -73,7 +73,8 @@ class LlmStep(_Strict):
     id: str = Field(pattern=_ID_PATTERN)
     type: Literal["llm"]
     model: str = Field(min_length=1, description="The model slot this step calls.")
-    prompt: str = Field(min_length=1, description="Template: {input}, {steps.<id>.output}; {{ and }} escape braces.")
+    prompt: str = Field(min_length=1, description="Template: {input}, {steps.<id>.output}, {history} (the conversation "
+                        "so far); {{ and }} escape braces.")
     system_prompt: bool = Field(default=True, description="Whether the composed system prompt is sent.")
     record_thinking: bool = Field(default=True, description="Whether the call's thinking text is recorded.")
     kind: str | None = Field(default=None, description="The `eval.kind` span label; defaults to the step id.")
@@ -287,6 +288,19 @@ class Governance(_Strict):
     )
 
 
+class Escalation(_Strict):
+    """add-human-handoff-ledger: where the agent may escalate a conversation to a person (org-baseline destination
+    ids) and which personal-data types it may release unredacted. The destination's own allowance and org policy
+    can only narrow `release`, never widen it."""
+
+    destinations: list[str] = Field(min_length=1, description="Org-baseline destination ids the agent may use.")
+    release: list[PiiType] = Field(default=[], description="Personal-data types the agent may release unredacted.")
+    fallback_reply: str = Field(
+        default="I couldn't pass this to a colleague right now. Please try again shortly or contact us directly.",
+        description="The reply when a hand-off is denied or cannot be delivered.")
+    tool: bool = Field(default=True, description="Offer the built-in `handoff_to_human` tool to the agent's model.")
+
+
 # ------------------------------------------------------------------ model tiers (add-tiered-model-routing)
 TIERS: tuple[str, ...] = ("low", "medium", "high")
 Tier = Literal["low", "medium", "high"]
@@ -409,6 +423,8 @@ class AgentSpec(_Strict):
     governance: Governance = Governance()
     # add-tiered-model-routing: omitted from the normalised form when absent, so untiered specs hash as before.
     tiering: Tiering | None = Field(default=None, exclude_if=lambda v: v is None)
+    # add-human-handoff-ledger: omitted from the normalised form when absent, so existing specs hash as before.
+    escalation: Escalation | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("apiVersion")
     @classmethod
@@ -517,6 +533,7 @@ class ExternalAgentSpec(_Strict):
     connectors: list[str] = Field(default_factory=list, description="Registered connectors the agent may use.")
     policies: list[Policy] = []
     budgets: ExternalBudgets = ExternalBudgets()
+    escalation: Escalation | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @field_validator("apiVersion")
     @classmethod

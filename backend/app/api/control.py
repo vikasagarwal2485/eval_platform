@@ -127,6 +127,125 @@ async def route(body: RouteIn, request: Request, authorization: str | None = Hea
     return result.as_dict()
 
 
+class HandoffIn(BaseModel):
+    """add-human-handoff-ledger: an external agent's request to hand a conversation to a person. `text` is scanned
+    for personal data and discarded - it is never stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    destination: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=2000)
+    text: str = Field(max_length=200_000)
+    summary: str = Field(default="", max_length=8000)
+    turn_id: str | None = Field(default=None, max_length=200)
+    session_id: str | None = Field(default=None, max_length=200)
+    trace_id: str | None = Field(default=None, max_length=32)
+
+
+@router.post("/api/control/v1/handoff")
+def request_handoff(body: HandoffIn, authorization: str | None = Header(default=None),
+                    x_eval_test_grant: str | None = Header(default=None), session: Session = Depends(get_session)):
+    """The control plane decides an external agent's hand-off to a person (ingest token); the agent delivers it."""
+    from app.control.handoff import decide_external
+
+    agent = _agent_from_token(session, authorization)
+    if agent is None:
+        return _err(401, "unauthorized", "Unknown or missing ingest token.")
+    out = decide_external(session, agent, destination=body.destination, reason=body.reason, text=body.text,
+                          summary=body.summary, turn=body.turn_id, session_id=body.session_id,
+                          trace_id=body.trace_id, test_grant=x_eval_test_grant)
+    session.commit()
+    if out.denied:
+        detail = {k: v for k, v in out.as_dict().items() if k not in ("text", "code", "reason")}
+        return _err(403, out.code or "denied", out.reason, **detail)
+    return out.as_dict()
+
+
+class ReferenceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    external_ref: str = Field(min_length=1, max_length=200)
+
+
+@router.post("/api/control/v1/handoffs/{handoff_id}/reference")
+def report_handoff_reference(handoff_id: str, body: ReferenceIn, authorization: str | None = Header(default=None),
+                             session: Session = Depends(get_session)):
+    """An external agent reports the ticket, case or thread its own delivery produced (only for its own hand-offs)."""
+    from app.control.handoff import handoff_out, report_reference
+
+    agent = _agent_from_token(session, authorization)
+    if agent is None:
+        return _err(401, "unauthorized", "Unknown or missing ingest token.")
+    try:
+        h = report_reference(session, agent, handoff_id, body.external_ref)
+    except LookupError:
+        return _err(404, "not_found", f"hand-off {handoff_id} not found for this agent")
+    except ValueError as exc:
+        return _err(409, "handoff_denied", str(exc))
+    session.commit()
+    return handoff_out(h)
+
+
+@router.get("/api/control/v1/handoffs/{handoff_id}")
+def read_handoff_status(handoff_id: str, authorization: str | None = Header(default=None),
+                        session: Session = Depends(get_session)):
+    """add-human-handoff-ledger (design.md D10): an external agent reads one of its own hand-offs - delivery, events
+    and the person's replies - so it can relay a reply through its own channel."""
+    from app.control.handoff import handoff_out, replies_out
+    from app.models import HumanHandoff
+
+    agent = _agent_from_token(session, authorization)
+    if agent is None:
+        return _err(401, "unauthorized", "Unknown or missing ingest token.")
+    h = session.get(HumanHandoff, handoff_id)
+    if h is None or h.agent_id != agent.id:
+        return _err(404, "not_found", f"hand-off {handoff_id} not found for this agent")
+    return {**handoff_out(h), "replies": replies_out(session, h)}
+
+
+class HandoffEventIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: str = Field(min_length=1, max_length=20)
+    recipient_category: str | None = None
+    types: list[str] = []
+    external_ref: str | None = Field(default=None, max_length=200)
+    note: str | None = None
+    ts: datetime | None = None
+    message: str | None = None  # a `replied` event's message for the customer (design.md D10)
+    # the run the hand-off was delivered from, as its payload carried it - required on a reply to a hosted hand-off
+    run_id: str | None = Field(default=None, max_length=32)
+
+
+@router.post("/api/control/v1/handoffs/{handoff_id}/events", status_code=201)
+def report_handoff_event(handoff_id: str, body: HandoffEventIn, request: Request,
+                         authorization: str | None = Header(default=None), session: Session = Depends(get_session)):
+    """add-human-handoff-ledger: a destination reports what happened to a hand-off (its own token only). Events are
+    append-only - no API edits or deletes one - and carry no conversation content."""
+    from app.control.handoff import HandoffConflict, RunMismatch, destination_for_token, event_out, record_event
+
+    destination = destination_for_token(session, (authorization or "").removeprefix("Bearer ").strip())
+    if destination is None:
+        return _err(401, "unauthorized", "Unknown or missing destination token.")
+    try:
+        event = record_event(session, handoff_id, destination, type=body.type,
+                             recipient_category=body.recipient_category, types=body.types,
+                             external_ref=body.external_ref, note=body.note, ts=body.ts, message=body.message,
+                             run_id=body.run_id, hub=getattr(request.app.state, "hub", None))
+    except HandoffConflict as exc:
+        return _err(409, "handoff_denied", str(exc))
+    except RunMismatch as exc:
+        return _err(409, "run_mismatch", str(exc))
+    except LookupError:
+        return _err(404, "not_found", f"hand-off {handoff_id} not found")
+    except PermissionError:
+        return _err(403, "wrong_destination", "this token reports for another destination's hand-offs")
+    except ValueError as exc:
+        return _err(422, "invalid_event", str(exc))
+    session.commit()
+    return event_out(event)
+
+
 class ToolIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -194,8 +313,8 @@ def rotate_evaluator_key(request: Request, actor: str = Depends(get_actor), sess
         return _err(409, "gateway_not_configured", str(exc))
 
 
-def decision_out(row: ControlDecision) -> dict:
-    return {
+def decision_out(row: ControlDecision, handoff=None) -> dict:
+    out = {
         "id": row.id, "agent_id": row.agent_id, "runtime": row.runtime, "kind": row.kind,
         "turn_id": row.turn_external_id, "session_id": row.session_external_id, "group": row.group,
         "model": row.model, "provider": row.provider, "decision": row.decision,
@@ -206,6 +325,17 @@ def decision_out(row: ControlDecision) -> dict:
         "governance_revision": row.governance_revision, "test_grant": row.test_grant,
         "ts": row.ts.isoformat() if row.ts else None,
     }
+    if row.kind == "handoff":
+        # add-human-handoff-ledger: which personal data went where - types and their basis, never values
+        out["handoff"] = {
+            "id": handoff.id if handoff is not None else None, "destination": row.group, "channel": row.provider,
+            "released": [p["type"] for p in row.policies or [] if p.get("released")],
+            "withheld": [{"type": p["type"], "by": p.get("withheld_by")} for p in row.policies or []
+                         if not p.get("released")],
+            "delivery": handoff.delivery if handoff is not None else None,
+            "external_ref": handoff.external_ref if handoff is not None else None,
+        }
+    return out
 
 
 @router.get("/api/agents/{agent_id}/control/decisions")
@@ -226,8 +356,14 @@ def list_decisions(agent_id: int, response: Response, decision: str | None = Non
     if since_days:
         q = q.where(ControlDecision.ts >= datetime.now(UTC) - timedelta(days=since_days))
     response.headers["X-Total-Count"] = str(session.scalar(select(func.count()).select_from(q.subquery())) or 0)
-    rows = session.scalars(q.order_by(ControlDecision.ts.desc(), ControlDecision.id.desc()).offset(offset).limit(limit))
-    return [decision_out(r) for r in rows]
+    rows = list(session.scalars(
+        q.order_by(ControlDecision.ts.desc(), ControlDecision.id.desc()).offset(offset).limit(limit)))
+    from app.models import HumanHandoff
+
+    ids = [r.id for r in rows if r.kind == "handoff"]
+    handoffs = ({h.decision_id: h for h in session.scalars(select(HumanHandoff).where(HumanHandoff.decision_id.in_(ids)))}
+                if ids else {})
+    return [decision_out(r, handoffs.get(r.id)) for r in rows]
 
 
 def install(app) -> None:

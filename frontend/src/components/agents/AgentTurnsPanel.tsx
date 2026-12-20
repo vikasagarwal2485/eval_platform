@@ -4,6 +4,7 @@ import { useAgentEvents } from '../../api/useAgentEvents';
 import type { AgentTurn } from '../../api/types';
 import { fmtDate, fmtPct } from '../../lib/format';
 import AgentTurnDrilldown from './AgentTurnDrilldown';
+import { HandoffBadge } from './Escalation';
 import { Empty, ErrorBox, Spinner } from '../ui';
 
 function TurnBadge({ turn }: { turn: AgentTurn }) {
@@ -61,11 +62,27 @@ function TurnRow({
         aria-current={selected}
       >
         <span className="row">
-          <TurnBadge turn={turn} />
-          <span className="muted small">{fmtDate(turn.ended_at)}</span>
+          {turn.author === 'person' ? (
+            <span className="badge info">person</span>
+          ) : (
+            <TurnBadge turn={turn} />
+          )}
+          <span className="muted small">
+            Turn #{turn.id} · {fmtDate(turn.ended_at)}
+          </span>
         </span>
-        <span className="small">{turn.input.slice(0, 100) || '(empty)'}</span>
-        <TurnNote turn={turn} />
+        {turn.author === 'person' ? (
+          <span className="small">
+            Reply from {turn.governance_detail?.replied_by ?? 'a person'}:{' '}
+            {turn.output.slice(0, 100)}
+          </span>
+        ) : (
+          <span className="small">{turn.input.slice(0, 100) || '(empty)'}</span>
+        )}
+        {turn.author !== 'person' && <TurnNote turn={turn} />}
+        {(turn.handoffs_to_person ?? []).map((h) => (
+          <HandoffBadge key={h.id} brief={h} />
+        ))}
       </button>
     </li>
   );
@@ -74,9 +91,12 @@ function TurnRow({
 export default function AgentTurnsPanel({
   agentId,
   mode,
+  initialTurnId = null,
 }: {
   agentId: number;
   mode: 'live' | 'conversations';
+  /** a turn to open straight away - from a deep link (`?turn=...`), e.g. a hand-off's reply */
+  initialTurnId?: number | null;
 }) {
   const live = useAgentEvents(agentId, mode === 'live');
   const [sessionFilter, setSessionFilter] = useState('');
@@ -92,7 +112,7 @@ export default function AgentTurnsPanel({
     null,
     mode === 'conversations' ? traffic : 'live',
   );
-  const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [selectedId, setSelectedId] = useState<number | null>(initialTurnId);
   const { data: detail } = useAgentTurn(agentId, selectedId);
 
   const sessions = useMemo(

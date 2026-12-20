@@ -16,6 +16,7 @@ import { TurnDecisionsTable } from './TestTurnCard';
 import RoutingCheck from './RoutingCheck';
 import { OutputFindings } from './OutputFindings';
 import { OutcomeBadge } from '../ui';
+import { HandoffBriefLine, HandoffDetail, turnHref } from './Escalation';
 
 function scoreBadge(value: number | null | undefined): string {
   if (value === null || value === undefined) return '';
@@ -26,9 +27,11 @@ function scoreBadge(value: number | null | undefined): string {
 function CriteriaTable({
   criteria,
   judge,
+  notApplicable = [],
 }: {
   criteria: Record<string, { score: number; reason: string }>;
   judge: string;
+  notApplicable?: string[];
 }) {
   return (
     <table className="detail-table" aria-label={`Criteria from ${judge}`}>
@@ -47,6 +50,17 @@ function CriteriaTable({
       <tbody>
         {Object.entries(criteria).map(([name, c]) => (
           <CriterionRow key={name} name={name} score={c.score} reason={c.reason} />
+        ))}
+        {notApplicable.map((name) => (
+          <tr key={name}>
+            <td>
+              <Trunc text={name} />
+            </td>
+            <td className="num muted">n/a</td>
+            <td className="muted">
+              Not applicable: the hand-off was refused, so no person received it.
+            </td>
+          </tr>
         ))}
       </tbody>
     </table>
@@ -125,7 +139,11 @@ function JudgementRow({ j, defaultOpen }: { j: AgentJudgement; defaultOpen: bool
           <td colSpan={4}>
             {j.error && <div className="field-error">{j.error}</div>}
             {Object.keys(criteria).length > 0 && (
-              <CriteriaTable criteria={criteria} judge={j.judge_model} />
+              <CriteriaTable
+                criteria={criteria}
+                judge={j.judge_model}
+                notApplicable={j.not_applicable}
+              />
             )}
           </td>
         </tr>
@@ -146,7 +164,7 @@ function HostedRunLink({ agentId, turnId }: { agentId: number; turnId: number })
         Hosted run <code>{run.id.slice(0, 8)}</code> · revision {run.revision} ·{' '}
         <code>{run.spec_hash.slice(0, 12)}</code>
         {run.children.length > 0 &&
-          ` · ${run.children.length} hand-off${run.children.length > 1 ? 's' : ''}`}
+          ` · routed to ${run.children.map((c) => c.agent_name ?? `agent ${c.agent_id}`).join(', ')}`}
       </summary>
       <RunDetail run={run} />
     </details>
@@ -299,6 +317,36 @@ function EvaluationBlock({ evaluation, open }: { evaluation: AgentEvaluation; op
   );
 }
 
+/** The hand-off's own judgement (`handoff_v1`), shown beside what the destination reported - neither changes the
+ * answer's score above. */
+function HandoffEvaluation({ turn }: { turn: AgentTurnDetail }) {
+  const evals = [...(turn.handoff_evaluations ?? [])].reverse();
+  const outcomes = [
+    ...new Set((turn.handoffs ?? []).flatMap((h) => (h.events ?? []).map((e) => e.type))),
+  ];
+  return (
+    <section aria-label="Hand-off evaluation" className="mt-sm">
+      <h3 className="mb-xs">Hand-off</h3>
+      <div className="small mb-xs">
+        Reported outcome:{' '}
+        {outcomes.length ? (
+          outcomes.map((o) => (
+            <span key={o} className={`badge ml-sm ${o === 'info_requested' ? 'warn' : ''}`}>
+              {o.replace('_', ' ')}
+            </span>
+          ))
+        ) : (
+          <span className="muted">none yet</span>
+        )}
+      </div>
+      {evals.length === 0 && <div className="muted">Not evaluated yet.</div>}
+      {evals.map((e, i) => (
+        <EvaluationBlock key={e.id} evaluation={e} open={i === 0} />
+      ))}
+    </section>
+  );
+}
+
 export default function AgentTurnDrilldown({
   agentId,
   turn,
@@ -313,10 +361,15 @@ export default function AgentTurnDrilldown({
   return (
     <div>
       <div className="row mb-xs">
-        <OutcomeBadge outcome={turn.status === 'ok' ? 'pass' : turn.status} />
+        {turn.author !== 'person' && (
+          <OutcomeBadge outcome={turn.status === 'ok' ? 'pass' : turn.status} />
+        )}
+        <span className="small">
+          <strong>Turn #{turn.id}</strong>
+        </span>
         <span className="muted small">{fmtDate(turn.ended_at)}</span>
         <span className="spacer" />
-        <span className="muted small">{fmtMs(turn.latency_ms)}</span>
+        {turn.author !== 'person' && <span className="muted small">{fmtMs(turn.latency_ms)}</span>}
       </div>
 
       {turn.system_prompt && (
@@ -325,12 +378,21 @@ export default function AgentTurnDrilldown({
           <pre className="output">{turn.system_prompt}</pre>
         </details>
       )}
+      {turn.author === 'person' ? (
+        <p className="small">
+          <span className="badge info">person</span> Written by a person at{' '}
+          <strong>{turn.governance_detail?.replied_by ?? 'a hand-off destination'}</strong> in reply
+          to hand-off <code>{String(turn.governance_detail?.handoff_id ?? '')}</code>. A reply is
+          not an agent answer, so it is never evaluated.
+        </p>
+      ) : (
+        <div className="small">
+          <strong>Input</strong>
+          <pre className="output">{turn.input || '(empty)'}</pre>
+        </div>
+      )}
       <div className="small">
-        <strong>Input</strong>
-        <pre className="output">{turn.input || '(empty)'}</pre>
-      </div>
-      <div className="small">
-        <strong>Output</strong>
+        <strong>{turn.author === 'person' ? 'Reply' : 'Output'}</strong>
         {turn.traffic === 'test' && <span className="badge info ml-sm">test traffic</span>}
         {turn.governance_revision != null && (
           <span className="badge ml-sm">governance revision {turn.governance_revision}</span>
@@ -339,6 +401,11 @@ export default function AgentTurnDrilldown({
           {turn.output || (turn.status === 'error' ? '(no output)' : '(empty)')}
         </pre>
       </div>
+      {(turn.handoffs_to_person ?? []).map((b) => (
+        <div key={b.id} className="mb-xs">
+          <HandoffBriefLine brief={b} agentId={agentId} />
+        </div>
+      ))}
       {/* add-external-agent-policy-specs: audit-only `output` policy findings */}
       <OutputFindings detail={turn.governance_detail} />
       {turn.error && <div className="field-error">Error: {turn.error}</div>}
@@ -377,43 +444,103 @@ export default function AgentTurnDrilldown({
       <HostedRunLink agentId={agentId} turnId={turn.id} />
       <ExternalRunLink agentId={agentId} turnId={turn.id} />
 
-      <h2 className="eval-heading">Evaluation</h2>
-      {/* a routed turn is judged twice, separately: the answer by live evaluation, the routing decision by the
-          improvement loop - an evaluator excluded from one can still do the other */}
-      {turn.routing_check && <h3 className="mb-xs">Answer</h3>}
-      {evaluations.length === 0 && <div className="muted">Not evaluated yet.</div>}
-      {evaluations.map((e, i) => (
-        <EvaluationBlock key={e.id} evaluation={e} open={i === 0} />
-      ))}
-
-      {turn.status === 'ok' && (
-        <div className="row mt-sm">
-          <input
-            aria-label="Evaluators for re-evaluation (comma-separated, optional)"
-            placeholder="Evaluators (comma-separated; leave blank to reuse the agent's current ones)"
-            value={evaluators}
-            onChange={(e) => setEvaluators(e.target.value)}
-            className="min-w-320"
-          />
-          <button
-            type="button"
-            onClick={() =>
-              evaluate.mutate({
-                turnId: turn.id,
-                evaluators: evaluators.trim()
-                  ? evaluators
-                      .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean)
-                  : undefined,
-              })
-            }
-            disabled={evaluate.isPending}
-          >
-            {evaluate.isPending ? 'Re-evaluating…' : 'Re-evaluate'}
-          </button>
-        </div>
+      {/* add-human-handoff-ledger: where the conversation went when it left the agent */}
+      {(turn.handoffs ?? []).length > 0 && (
+        <section aria-labelledby={`handoff-h-${turn.id}`}>
+          <h2 className="eval-heading" id={`handoff-h-${turn.id}`}>
+            Human hand-off
+          </h2>
+          {turn.handoffs!.map((h) => (
+            <div key={h.id} className="stack mb-sm">
+              <div className="row">
+                <span className="badge">
+                  {h.runtime === 'hosted' ? 'delivered by the platform' : 'reported by the agent'}
+                </span>
+                <span className="muted small">trigger: {h.trigger}</span>
+                <span className="muted small">{fmtDate(h.created_at)}</span>
+              </div>
+              <HandoffDetail handoff={h} />
+            </div>
+          ))}
+        </section>
       )}
+
+      {/* a router's turn: the agent it routed to raised the hand-off - stored there, shown here too */}
+      {(turn.routed_handoffs ?? []).length > 0 && (
+        <section aria-labelledby={`routed-handoff-h-${turn.id}`}>
+          <h2 className="eval-heading" id={`routed-handoff-h-${turn.id}`}>
+            Human hand-off
+          </h2>
+          {turn.routed_handoffs!.map((h) => (
+            <div key={h.id} className="stack mb-sm">
+              <div className="row">
+                <span className="badge">
+                  raised by {h.raised_by.agent_name ?? `agent ${h.raised_by.agent_id}`}
+                </span>
+                {h.raised_by.turn_id !== null && (
+                  <Link className="small" to={turnHref(h.raised_by.agent_id, h.raised_by.turn_id)}>
+                    its turn #{h.raised_by.turn_id}
+                  </Link>
+                )}
+                <span className="muted small">trigger: {h.trigger}</span>
+                <span className="muted small">{fmtDate(h.created_at)}</span>
+              </div>
+              <p className="small muted">
+                This agent routed the request; the agent it routed to handed the conversation to a
+                person. The hand-off is evaluated on that agent&apos;s turn.
+              </p>
+              <HandoffDetail handoff={h} />
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* add-human-handoff-ledger D10: a person's reply is not an agent answer - nothing to evaluate */}
+      {turn.author !== 'person' && (
+        <>
+          <h2 className="eval-heading">Evaluation</h2>
+          {/* a routed turn is judged twice, separately: the answer by live evaluation, the routing decision by the
+          improvement loop - an evaluator excluded from one can still do the other */}
+          {(turn.routing_check || (turn.handoffs ?? []).length > 0) && (
+            <h3 className="mb-xs">Answer</h3>
+          )}
+          {evaluations.length === 0 && <div className="muted">Not evaluated yet.</div>}
+          {evaluations.map((e, i) => (
+            <EvaluationBlock key={e.id} evaluation={e} open={i === 0} />
+          ))}
+
+          {turn.status === 'ok' && (
+            <div className="row mt-sm">
+              <input
+                aria-label="Evaluators for re-evaluation (comma-separated, optional)"
+                placeholder="Evaluators (comma-separated; leave blank to reuse the agent's current ones)"
+                value={evaluators}
+                onChange={(e) => setEvaluators(e.target.value)}
+                className="min-w-320"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  evaluate.mutate({
+                    turnId: turn.id,
+                    evaluators: evaluators.trim()
+                      ? evaluators
+                          .split(',')
+                          .map((s) => s.trim())
+                          .filter(Boolean)
+                      : undefined,
+                  })
+                }
+                disabled={evaluate.isPending}
+              >
+                {evaluate.isPending ? 'Re-evaluating…' : 'Re-evaluate'}
+              </button>
+            </div>
+          )}
+        </>
+      )}
+
+      {(turn.handoffs ?? []).length > 0 && <HandoffEvaluation turn={turn} />}
 
       {turn.routing_check && <RoutingCheck check={turn.routing_check} />}
     </div>

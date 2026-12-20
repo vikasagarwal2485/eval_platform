@@ -333,13 +333,13 @@ async def test_the_hand_off_span_follows_the_genai_agent_transfer_convention(wor
     assert router_root.attributes["gen_ai.agent.invocation.root"] is True
     assert router_root.attributes["gen_ai.agent.id"] == str(world["router"].id)
 
-    handoff = spans["execute_tool handoff_to_chatbot_agent"]
+    handoff = spans["execute_tool handoff_to_chat-target"]
     a = handoff.attributes
     assert handoff.kind.name == "INTERNAL" and handoff.parent.span_id == router_root.context.span_id
     # the caller is the router; the target is named only as the transfer target, never as gen_ai.agent.*
     assert (a["gen_ai.agent.name"], a["gen_ai.transfer.target.name"], a["gen_ai.transfer.mode"]) == (
         router_name, "chat-target", "return_to_caller")
-    assert (a["gen_ai.tool.name"], a["gen_ai.tool.type"]) == ("handoff_to_chatbot_agent", "extension")
+    assert (a["gen_ai.tool.name"], a["gen_ai.tool.type"]) == ("handoff_to_chat-target", "extension")
     assert "target_agent" not in a["gen_ai.tool.call.arguments"]
     assert a["gen_ai.tool.call.result"] == result.output
 

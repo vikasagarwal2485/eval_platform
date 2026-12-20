@@ -27,7 +27,7 @@ def seeded(session, monkeypatch):
 
 def test_seed_registers_everything_and_is_idempotent(session, seeded):
     assert seeded["providers"] == ["classifier_model"]
-    assert seeded["connectors"] == ["kb-search"]
+    assert seeded["connectors"] == ["kb-search", "helpdesk"]
     assert seeded["agents"] == [
         "chatbot-agent-hosted", "reasoning-agent-hosted", "classifier-router-agent-hosted",
         "ticket-classifier-hosted", "release-notes-writer-hosted", "help-center-qa-hosted",

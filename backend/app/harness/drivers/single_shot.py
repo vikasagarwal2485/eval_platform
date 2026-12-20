@@ -29,9 +29,9 @@ def _record(ctx: RunContext, driver: SingleShotDriver, result: ChatResult, outpu
     )
 
 
-async def _call(ctx: RunContext, slot: str, messages: list[dict]) -> ChatResult:
+async def _call(ctx: RunContext, slot: str, messages: list[dict], tools: list[dict] | None = None) -> ChatResult:
     try:
-        return await ctx.chat(slot, messages)
+        return await ctx.chat(slot, messages, tools=tools) if tools else await ctx.chat(slot, messages)
     except GatewayError as exc:
         raise DriverError(str(exc)) from None
 
@@ -42,7 +42,13 @@ async def run(ctx: RunContext) -> str:
     messages = ([{"role": "system", "content": ctx.system_prompt}] if ctx.system_prompt else []) + ctx.history + [
         {"role": "user", "content": ctx.input}
     ]
-    result = await _call(ctx, driver.model, messages)
+    # add-human-handoff-ledger: the spec's `escalation` offers the model `handoff_to_human`; calling it ends the turn
+    # with the hand-off's reply instead of an answer.
+    handoff_tool = ctx.handoff_tool()
+    result = await _call(ctx, driver.model, messages, [handoff_tool] if handoff_tool else None)
+    if (call := ctx.handoff_call(result)) is not None:
+        _record(ctx, driver, result, result.content or "")
+        return await ctx.escalate(call["destination"], reason=call["reason"], summary=call["summary"])
     hook = ctx.post_model(result.content, retry_allowed=True)
     if hook.denied is not None:
         _record(ctx, driver, result, result.content)

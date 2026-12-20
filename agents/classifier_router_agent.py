@@ -18,7 +18,7 @@ command-line arguments; the router's own and its targets' credentials can come f
 (`EVAL_AGENT_TOKEN`, `EVAL_REASONING_AGENT_TOKEN`, `EVAL_REASONING_AGENT_GATEWAY_KEY`, `EVAL_CHATBOT_AGENT_TOKEN`,
 `EVAL_CHATBOT_AGENT_GATEWAY_KEY`, `EVAL_QA_AGENT_TOKEN`, `EVAL_QA_AGENT_GATEWAY_KEY`). Every target is optional - a run that never needs a given kind need not supply
 its credentials. This router's own turn records each step as an `execute_tool` span (`route`, `short_circuit`,
-`handoff_to_<kind>_agent`, the last naming its target in `gen_ai.transfer.target.name`), never the sub-agent's own LLM
+`handoff_to_<target agent name>`, the last naming its target in `gen_ai.transfer.target.name`), never the sub-agent's own LLM
 spans (the sub-agent runs as its own process and records its own trace).
 
 Usage:
@@ -228,12 +228,13 @@ def _handoff_node(state: RouterState) -> dict:
     turn = state["turn"]
     handoff = {"data_classification": getattr(turn, "data_classification", None),
                "route_id": getattr(turn, "route_id", None)}
-    name = f"handoff_to_{target_kind}_agent"
+    target_name = target_agent_name or decision.get("target_agent") or f"{target_kind}_agent"
+    name = f"handoff_to_{target_name}"  # the agent's registered name, as the hosted router names its span
     description = f"Spawns the reference {target_kind} agent as a subprocess and returns its final answer"
     # GenAI semconv: a tool call that transfers work to another agent names it in `gen_ai.transfer.target.name`;
     # `gen_ai.agent.name` on the span stays this router (the caller)
     span = {"name": name, "args": span_args, "description": description, "tool_type": "extension",
-            "transfer_target": target_agent_name or decision.get("target_agent") or f"{target_kind} agent",
+            "transfer_target": target_name,
             "started_at": datetime.now(UTC).isoformat()}
     try:
         if target_kind == "reasoning":
@@ -277,7 +278,7 @@ def build_graph():
     g.add_node("handoff", _handoff_node)
     g.add_node("no_match", _no_match_node)
     g.add_conditional_edges(
-        "route", _after_route, {"short_circuit": "short_circuit", "handoff": "handoff", "no_match": "no_match"}
+        "route", _after_route, {"short_circuit": "short_circuit", "handoff": "handoff", "no_match": "no_match",}
     )
     g.add_edge("short_circuit", END)
     g.add_edge("handoff", END)

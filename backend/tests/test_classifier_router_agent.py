@@ -174,7 +174,7 @@ def test_a_handoff_turn_records_the_route_and_the_handoff_spans_in_order(monkeyp
     provider.shutdown()
     assert final == "**Final answer:** <answer>5</answer>"
     spans = _spans(exp)
-    assert [s.name for s in spans] == ["execute_tool route", "execute_tool handoff_to_reasoning_agent"]
+    assert [s.name for s in spans] == ["execute_tool route", "execute_tool handoff_to_discovery-agent"]
     assert json.loads(spans[0].attributes["gen_ai.tool.call.result"])["route_id"] == 7
     assert spans[1].attributes["gen_ai.tool.call.result"] == "**Final answer:** <answer>5</answer>"
     end = next(e for e in _events(received) if e.get("type") == "turn.end")
@@ -186,7 +186,7 @@ def test_the_handoff_span_names_the_real_discovered_target_agent(monkeypatch):
     _run_turn(monkeypatch, REASONING, tracer_provider=provider, reasoning_output="final",
               discovered_target_name="discovery-agent")
     provider.shutdown()
-    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_reasoning_agent"]
+    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_discovery-agent"]
     assert json.loads(span.attributes["gen_ai.tool.call.arguments"])["target_agent"] == "discovery-agent"
     # GenAI agent-transfer convention: the target is the transfer target; gen_ai.agent.* stays the caller (the router)
     assert span.attributes["gen_ai.transfer.target.name"] == "discovery-agent"
@@ -201,7 +201,7 @@ def test_the_handoff_span_falls_back_to_the_decisions_label_when_discovery_fails
                          discovered_target_name=None)
     provider.shutdown()
     assert final == "final"  # discovery failing never blocks the handoff itself
-    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_reasoning_agent"]
+    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_reasoning-agent"]
     assert json.loads(span.attributes["gen_ai.tool.call.arguments"])["target_agent"] == "reasoning-agent"
 
 
@@ -211,7 +211,7 @@ def test_a_handoff_error_span_also_names_the_real_target_and_fails_the_turn(monk
         _run_turn(monkeypatch, REASONING, tracer_provider=provider,
                   handoff_error=RuntimeError("reasoning_agent exited with 1: boom"))
     provider.shutdown()
-    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_reasoning_agent"]
+    (span,) = [s for s in exp.get_finished_spans() if s.name == "execute_tool handoff_to_discovery-agent"]
     assert json.loads(span.attributes["gen_ai.tool.call.arguments"])["target_agent"] == "discovery-agent"
     assert span.attributes["error.type"] == "RuntimeError" and span.attributes["gen_ai.transfer.target.name"]
 
@@ -223,7 +223,7 @@ def test_a_chatbot_route_spawns_the_chatbot_not_the_reasoning_agent(monkeypatch)
     provider.shutdown()
     assert final == "Sure, here's a quick answer."
     spans = _spans(exp)
-    assert [s.name for s in spans] == ["execute_tool route", "execute_tool handoff_to_chatbot_agent"]
+    assert [s.name for s in spans] == ["execute_tool route", "execute_tool handoff_to_bot"]
     assert json.loads(spans[1].attributes["gen_ai.tool.call.arguments"])["target_agent"] == "bot"
 
 

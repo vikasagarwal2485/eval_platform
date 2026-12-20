@@ -232,6 +232,10 @@ def structural_issues(spec: AgentSpec) -> list[Issue]:
                     issues.append(Issue(path, str(exc), "template_variable"))
                     continue
                 for var in variables:
+                    if var.is_history and not isinstance(step, LlmStep):
+                        issues.append(Issue(path, "{history} is allowed in an llm step's prompt only: the conversation "
+                                            "is never sent to a connector", "template_variable"))
+                        continue
                     if var.step is None or var.step in earlier:
                         continue
                     if var.step in ids:
@@ -395,6 +399,29 @@ _BUDGET_FIELDS = (
 )
 
 
+def escalation_issues(escalation, org: OrgBaseline, *, router: bool = False) -> list[Issue]:
+    """add-human-handoff-ledger: every destination an `escalation` block names must be declared by the org baseline
+    (shared by hosted and external specs). A router may not declare one at all (design.md D5): it coordinates and
+    always hands a request to one of its targets, and the target decides whether a person is needed."""
+    if escalation is None:
+        return []
+    if router:
+        return [Issue("escalation", "a router coordinates and may not escalate to a person: give the `escalation` "
+                      "block to the agent it hands off to", "escalation_on_router")]
+    issues: list[Issue] = []
+    declared = org.destination_ids()
+    seen: set[str] = set()
+    for i, dest in enumerate(escalation.destinations):
+        if dest not in declared:
+            issues.append(Issue(f"escalation.destinations[{i}]",
+                                f"no human hand-off destination '{dest}' is declared by the org baseline",
+                                "unknown_destination"))
+        elif dest in seen:
+            issues.append(Issue(f"escalation.destinations[{i}]", f"duplicate destination '{dest}'", "duplicate_id"))
+        seen.add(dest)
+    return issues
+
+
 def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agent_name: str | None = None) -> list[Issue]:
     from app.harness import connectors as connector_store  # local: connectors imports validate's Issue
 
@@ -424,6 +451,8 @@ def platform_issues(session: Session, spec: AgentSpec, org: OrgBaseline, *, agen
                         "tool_not_allowed",
                     )
                 )
+
+    issues.extend(escalation_issues(spec.escalation, org, router=spec.driver.type == "router"))
 
     classification = spec.governance.data_classification
     allowed_paths = _allowed_model_paths(session, spec, org, classification)

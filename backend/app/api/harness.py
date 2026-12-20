@@ -163,6 +163,17 @@ def _run_out(session: Session, run: HarnessRun, *, detail: bool = False) -> dict
             children=[{"id": c.id, "agent_id": c.agent_id, "agent_name": agent_names.get(c.agent_id),
                        "status": c.status} for c in children],
         )
+        # add-human-handoff-ledger: the run's hand-offs to a person, with their outcome events
+        from app.control.handoff import handoff_view
+        from app.models import HumanHandoff
+
+        out["handoffs"] = [handoff_view(session, h) for h in session.scalars(
+            select(HumanHandoff).where(HumanHandoff.run_id == run.id).order_by(HumanHandoff.created_at))]
+        # a router's run: what the agents it routed to raised, with who raised it and the turns replies became
+        from app.control.handoff import handoff_briefs, handoffs_by_run
+
+        out["handoffs_to_person"] = list(handoff_briefs(
+            session, handoffs_by_run(session, [run.id]).get(run.id, [])).values())
         if run.parent_run_id:
             parent = session.get(HarnessRun, run.parent_run_id)
             out["parent"] = (
@@ -377,7 +388,8 @@ def validate_governance_spec(agent_id: int, body: GovernanceSpecBody, session: S
     agent = repo.get_agent(session, agent_id)
     if not governance_spec.is_external(agent):
         return _err(422, "not_external", f"'{agent.name}' is a hosted agent; its governance is part of its agent spec")
-    spec, issues = governance_spec.validate(session, body.spec, declared_models=agent.declared_models or {})
+    spec, issues = governance_spec.validate(session, body.spec, declared_models=agent.declared_models or {},
+                                            agent_kind=agent.kind)
     return {"ok": spec is not None, "errors": [i.as_dict() for i in issues],
             **(governance_spec.report(spec) if spec is not None else {"audit_only_policies": []})}
 
@@ -415,8 +427,23 @@ def list_runs(agent_id: int, response: Response, traffic: str | None = None, sta
         q = q.where(HarnessRun.status == status)
     total = session.scalar(select(func.count()).select_from(q.subquery()))
     response.headers["X-Total-Count"] = str(total or 0)
-    runs = session.scalars(q.order_by(HarnessRun.started_at.desc()).offset(offset).limit(limit))
-    return [_run_out(session, r) for r in runs]
+    runs = list(session.scalars(q.order_by(HarnessRun.started_at.desc()).offset(offset).limit(limit)))
+    # each row says which turn it answered, where it routed, and whether it ended with a person
+    from app.control.handoff import handoff_briefs, handoffs_by_run
+
+    turn_ids = dict(session.execute(select(AgentTurn.external_id, AgentTurn.id).where(
+        AgentTurn.agent_id == agent_id, AgentTurn.external_id.in_([r.turn_external_id for r in runs])))
+        .all()) if runs else {}
+    names = {i: n for i, n in session.execute(select(Agent.id, Agent.name)).all()}
+    routed: dict[str, list[str]] = {}
+    if runs:
+        for parent, child_agent in session.execute(select(HarnessRun.parent_run_id, HarnessRun.agent_id).where(
+                HarnessRun.parent_run_id.in_([r.id for r in runs]))):
+            routed.setdefault(parent, []).append(names.get(child_agent) or f"agent {child_agent}")
+    by_run = handoffs_by_run(session, [r.id for r in runs])
+    briefs = handoff_briefs(session, [h for hs in by_run.values() for h in hs])
+    return [{**_run_out(session, r), "turn_id": turn_ids.get(r.turn_external_id), "routed_to": routed.get(r.id, []),
+             "handoffs_to_person": [briefs[h.id] for h in by_run.get(r.id, [])]} for r in runs]
 
 
 @router.get("/agents/{agent_id}/runs/{run_id}")
@@ -548,9 +575,36 @@ def put_org_policy(body: OrgPolicyBody, request: Request, actor: str = Depends(g
     except ValidationError as exc:
         errors = [{"path": ".".join(str(p) for p in e["loc"]), "message": e["msg"]} for e in exc.errors()]
         return _err(422, "invalid_policy", "the org baseline is not valid", errors=errors)
+    except org_policy.BaselineInvalid as exc:
+        return _err(422, "invalid_policy", "the org baseline is not valid", errors=exc.errors)
     session.flush()
     return {**org_policy.row_out(row),
             "compliance": org_policy.compliance_report(session, request.app.state.settings)}
+
+
+@router.get("/org-policy/destinations")
+def list_destinations(session: Session = Depends(get_session)):
+    """add-human-handoff-ledger: the baseline's human hand-off destinations, with each one's token status."""
+    from app.control.handoff import token_status
+
+    baseline = org_policy.current_baseline(session)
+    tokens = token_status(session)
+    dests = baseline.human_handoff.destinations if baseline.human_handoff else []
+    return [{**d.model_dump(mode="json"), "token": tokens.get(d.id)} for d in dests]
+
+
+@router.post("/org-policy/destinations/{destination_id}/rotate-token")
+def rotate_destination_token(destination_id: str, actor: str = Depends(get_actor),
+                             session: Session = Depends(get_session)):
+    """Issues or rotates a destination's outcome-reporting token. Shown once; only its hash is kept."""
+    from app.control.handoff import rotate_token
+
+    try:
+        raw = rotate_token(session, destination_id, actor=actor)
+    except LookupError:
+        return _err(404, "not_found", f"no human hand-off destination '{destination_id}' is declared")
+    session.commit()
+    return {"destination": destination_id, "token": raw, "token_prefix": raw[:8]}
 
 
 @router.get("/org-policy/compliance")

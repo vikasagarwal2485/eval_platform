@@ -80,7 +80,8 @@ def normalized(spec: ExternalAgentSpec) -> dict[str, Any]:
     return spec.model_dump(mode="json")
 
 
-def validate(session: Session, source, *, declared_models: dict) -> tuple[ExternalAgentSpec | None, list[Issue]]:
+def validate(session: Session, source, *, declared_models: dict,
+             agent_kind: str | None = None) -> tuple[ExternalAgentSpec | None, list[Issue]]:
     """Every problem at once: schema, org floor, connectors, fallbacks, budget caps and policy hooks."""
     from app.harness import connectors as connector_mod
     from app.harness.org_policy import current_baseline
@@ -135,11 +136,15 @@ def validate(session: Session, source, *, declared_models: dict) -> tuple[Extern
                                     f"'{hook}' (supported: {', '.join(supported)})", "unsupported_hook"))
     for i, message in unavailable_policies(spec.policies):
         issues.append(Issue(f"policies[{i}].config.types", message, "pii_detector_unavailable"))
+    from app.harness.validate import escalation_issues
+
+    issues.extend(escalation_issues(spec.escalation, org, router=agent_kind == "router"))
     return (spec if not issues else None), issues
 
 
-def require_valid(session: Session, source, *, declared_models: dict) -> tuple[ExternalAgentSpec, str]:
-    spec, issues = validate(session, source, declared_models=declared_models)
+def require_valid(session: Session, source, *, declared_models: dict,
+                  agent_kind: str | None = None) -> tuple[ExternalAgentSpec, str]:
+    spec, issues = validate(session, source, declared_models=declared_models, agent_kind=agent_kind)
     if spec is None:
         raise SpecInvalid(issues)
     return spec, content_hash(normalized(spec))
@@ -171,7 +176,8 @@ def get_revision(session: Session, agent_id: int, number: int) -> AgentSpecRevis
 
 def create_revision(session: Session, agent: Agent, source, *, actor: str, note: str | None = None
                     ) -> tuple[AgentSpecRevision, bool]:
-    spec, spec_hash = require_valid(session, source, declared_models=agent.declared_models or {})
+    spec, spec_hash = require_valid(session, source, declared_models=agent.declared_models or {},
+                                    agent_kind=agent.kind)
     latest = _latest(session, agent.id)
     if latest is not None and latest.spec_hash == spec_hash:
         return latest, False

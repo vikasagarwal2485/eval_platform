@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useAgentAttention, useAgentSummary } from '../../api/hooks';
 import { dash, fmtMs, fmtPct } from '../../lib/format';
 import { Empty, ErrorBox, Spinner } from '../ui';
+import HandoffList from './HandoffList';
 
 const WINDOWS = [
   { value: '1h', label: 'Last hour' },
@@ -111,6 +112,67 @@ export default function AgentQualityPanel({
               </table>
             )}
           </section>
+
+          {summary.handoffs && summary.handoffs.total > 0 && (
+            <section className="card" aria-labelledby="handoffs-h">
+              <h2 id="handoffs-h">Hand-offs to a person</h2>
+              <p className="small muted mt-0">
+                Judged separately from the answers above; outcomes are what each destination
+                reported.
+              </p>
+              <div className="grid-2">
+                <div>
+                  <div className="muted small">Hand-off rate</div>
+                  <div className="text-display">{fmtPct(summary.handoffs.rate)}</div>
+                  <div className="small muted">
+                    {summary.handoffs.total} hand-off{summary.handoffs.total === 1 ? '' : 's'} ·{' '}
+                    {summary.handoffs.denied} refused
+                  </div>
+                </div>
+                <div>
+                  <div className="muted small">Median pick-up</div>
+                  <div className="text-display">
+                    {summary.handoffs.median_pickup_minutes == null
+                      ? dash
+                      : `${Math.round(summary.handoffs.median_pickup_minutes)} min`}
+                  </div>
+                  <div className="small muted">{summary.handoffs.picked_up} picked up</div>
+                </div>
+                <div>
+                  <div className="muted small">Resolved</div>
+                  <div className="text-display">{fmtPct(summary.handoffs.resolved_share)}</div>
+                  <div className="small muted">
+                    info requested on {fmtPct(summary.handoffs.info_requested_share)}
+                  </div>
+                </div>
+                <div>
+                  <div className="muted small">Replied by a person</div>
+                  <div className="text-display">
+                    {fmtPct(summary.handoffs.replied_share ?? null)}
+                  </div>
+                  <div className="small muted">
+                    median first reply{' '}
+                    {summary.handoffs.median_reply_minutes == null
+                      ? dash
+                      : `${Math.round(summary.handoffs.median_reply_minutes)} min`}
+                  </div>
+                </div>
+                <div>
+                  <div className="muted small">Hand-off judgement (mean)</div>
+                  <div className="text-display">{fmtPct(summary.handoffs.score_mean)}</div>
+                  <div className="small muted">{summary.handoffs.scored} judged</div>
+                </div>
+              </div>
+              {summary.handoffs.no_outcome_after_7d > 0 && (
+                <p className="small muted">
+                  {summary.handoffs.no_outcome_after_7d} delivered hand-off
+                  {summary.handoffs.no_outcome_after_7d === 1 ? ' has' : 's have'} reported no
+                  outcome after 7 days (any window).
+                </p>
+              )}
+            </section>
+          )}
+          <HandoffList agentId={agentId} />
 
           <section className="card">
             <h2>Evaluator strictness</h2>

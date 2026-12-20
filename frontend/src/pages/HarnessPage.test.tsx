@@ -43,6 +43,7 @@ function setup(routes: Record<string, unknown> = {}) {
       orphaned_candidate_groups: [],
     },
     'GET /harness/audit': [],
+    'GET /harness/org-policy/destinations': [],
     ...routes,
   });
   renderApp(<HarnessPage />);
@@ -144,6 +145,61 @@ describe('org baseline', () => {
     expect(calls.find((c) => c.method === 'PUT')!.body).toEqual({
       policy: 'required_policies: [pii]',
     });
+  });
+});
+
+describe('human hand-off destinations (add-human-handoff-ledger 7.1)', () => {
+  const DEST = {
+    id: 'billing-support',
+    channel: 'ticket',
+    max_classification: 'confidential',
+    unredacted: ['person', 'email'],
+    delivery: 'helpdesk.create_ticket',
+    description: 'Billing team queue',
+    customer_reply: null,
+    token: null,
+  };
+
+  it('lists destinations and shows a rotated token once', async () => {
+    let rotated = false;
+    const { user, calls } = setup({
+      'GET /harness/org-policy/destinations': () => [
+        rotated
+          ? {
+              ...DEST,
+              token: {
+                token_prefix: 'abcd1234',
+                rotated_at: '2026-12-19T10:00:00Z',
+                rotated_by: 'ops',
+              },
+            }
+          : DEST,
+      ],
+      'POST /harness/org-policy/destinations/billing-support/rotate-token': () => {
+        rotated = true;
+        return {
+          destination: 'billing-support',
+          token: 'abcd1234-secret-token',
+          token_prefix: 'abcd1234',
+        };
+      },
+    });
+    await user.click(screen.getByRole('tab', { name: 'Org baseline' }));
+    const table = await screen.findByRole('table', { name: 'Hand-off destinations' });
+    const row = within(table).getByText('billing-support').closest('tr')!;
+    expect(row).toHaveTextContent('confidential');
+    expect(row).toHaveTextContent('person, email');
+    expect(row).toHaveTextContent('helpdesk.create_ticket');
+    expect(row).toHaveTextContent('none issued');
+    await user.click(within(row).getByRole('button', { name: 'Issue token' }));
+    expect(await screen.findByLabelText('New destination token')).toHaveTextContent(
+      'abcd1234-secret-token',
+    );
+    expect(calls.some((c) => c.method === 'POST' && c.path.endsWith('/rotate-token'))).toBe(true);
+    expect(await within(table).findByRole('button', { name: 'Rotate token' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Done' }));
+    expect(screen.queryByText('abcd1234-secret-token')).not.toBeInTheDocument();
+    expect(table).toHaveTextContent('abcd1234…');
   });
 });
 

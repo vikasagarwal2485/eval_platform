@@ -460,7 +460,9 @@ describe('test console', () => {
     });
     renderApp(<TestConsole agentId={7} />);
     const user = userEvent.setup();
-    const toggle = await screen.findByLabelText(/Try another system prompt or skills on revision 1/);
+    const toggle = await screen.findByLabelText(
+      /Try another system prompt or skills on revision 1/,
+    );
     await waitFor(() => expect(toggle).toBeEnabled());
     await user.click(toggle);
     // starts from the revision's own instructions
@@ -596,8 +598,70 @@ describe('run ledger', () => {
     await user.click(await screen.findByRole('button', { name: 'run-aaaa' }));
     const fields = await screen.findByRole('region', { name: 'Run detail' });
     await user.click(within(fields).getByRole('button', { name: 'gen_ai.chat' }));
-    expect(within(fields).getByText(/Messages sent \(1, after pre_model policies\)/)).toBeInTheDocument();
+    expect(
+      within(fields).getByText(/Messages sent \(1, after pre_model policies\)/),
+    ).toBeInTheDocument();
     expect(within(fields).getByText('mail me at [REDACTED_EMAIL]')).toBeInTheDocument();
+  });
+});
+
+describe('run ledger: turns and hand-offs to a person', () => {
+  it('shows each run’s turn, where it routed, and a person’s hand-off raised below it', async () => {
+    mockApi({
+      'GET /harness/agents/19/runs': [
+        {
+          id: 'run-router-1',
+          agent_id: 19,
+          revision: 3,
+          spec_hash: 'abc',
+          traffic: 'live',
+          turn_external_id: 't302',
+          session_id: 'handoff-e2e-2',
+          parent_run_id: null,
+          depth: 0,
+          status: 'ok',
+          error: null,
+          usage: { llm_calls: 0, total_tokens: 0 },
+          decision_count: 0,
+          started_at: '2026-12-19T05:51:18',
+          ended_at: null,
+          turn_id: 302,
+          routed_to: ['help-center-qa-hosted'],
+          handoffs_to_person: [
+            {
+              id: 'h1',
+              agent_id: 11,
+              agent_name: 'help-center-qa-hosted',
+              run_id: 'run-qa-1',
+              turn_id: 303,
+              destination: 'billing-support',
+              channel: 'ticket',
+              decision: 'redact',
+              delivery: 'delivered',
+              external_ref: 'HD-2',
+              state: 'replied',
+              replies: [{ turn_id: 304, agent_id: 19 }],
+              created_at: null,
+            },
+          ],
+        },
+      ],
+    });
+    renderApp(<RunLedger agentId={19} />);
+    const row = (await screen.findByRole('button', { name: 'run-rout' })).closest('tr')!;
+    expect(within(row).getByRole('link', { name: '#302' })).toHaveAttribute(
+      'href',
+      '/agents/19?tab=conversations&turn=302',
+    );
+    expect(row).toHaveTextContent('help-center-qa-hosted');
+    expect(row).toHaveTextContent('to a person billing-support · HD-2 · replied');
+    expect(
+      within(row).getByRole('link', { name: 'help-center-qa-hosted turn #303' }),
+    ).toHaveAttribute('href', '/agents/11?tab=conversations&turn=303');
+    expect(within(row).getByRole('link', { name: 'turn #304' })).toHaveAttribute(
+      'href',
+      '/agents/19?tab=conversations&turn=304',
+    );
   });
 });
 

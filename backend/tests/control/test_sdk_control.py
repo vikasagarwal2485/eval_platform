@@ -33,6 +33,20 @@ class World:
         if request.url.path == "/api/control/v1/route":
             return httpx.Response(200, json={"route_id": 42, "action": "handoff", "target_kind": "chatbot",
                                              "data_classification": "confidential"})
+        if request.url.path == "/api/control/v1/handoff":
+            if body["destination"] == "legal-desk":
+                return httpx.Response(403, json={"detail": {"code": "unknown_destination", "message": "no such",
+                                                            "decision_id": 8}})
+            return httpx.Response(200, json={"handoff_id": "h-1", "decision": "redact", "decision_id": 7,
+                                             "released": ["email"], "withheld": [{"type": "card", "by": "destination"}],
+                                             "text": "mail jane@example.com; card [REDACTED_CARD]"})
+        if request.url.path == "/api/control/v1/handoffs/h-1" and request.method == "GET":
+            return httpx.Response(200, json={"id": "h-1", "delivery": "delivered", "events": [], "replies": [
+                {"turn_id": "reply-1", "message": "Refunded; 3-5 days.", "ts": "2026-12-19T10:00:00+00:00"}]})
+        if request.url.path == "/api/control/v1/handoffs/h-2":
+            return httpx.Response(404, json={"detail": {"code": "not_found", "message": "not yours"}})
+        if request.url.path == "/api/control/v1/handoffs/h-1/reference":
+            return httpx.Response(200, json={"id": "h-1", "delivery": "reported", "external_ref": body["external_ref"]})
         if request.url.path.endswith("/tools/search"):
             return httpx.Response(200, json={"result": "found", "decision_id": 3})
         if request.url.path.endswith("/tools/forbidden"):
@@ -293,3 +307,34 @@ def test_no_trace_context_without_tracing():
         models.chat("default", [{"role": "user", "content": "hi"}], turn=turn)
     client.close()
     assert "traceparent" not in world.gateway[0][1]
+
+
+def test_a_turn_hands_off_to_a_person_and_reports_the_ticket():
+    """add-human-handoff-ledger task 4.3: `Turn.handoff` asks the platform, `Turn.handoff_reference` reports back."""
+    world = World()
+    client = _client(world)
+    with client.turn("s1", input="q", turn_id="t7") as t:
+        out = t.handoff("billing-support", "duplicate charge", "mail jane@example.com; card 4111 1111 1111 1111",
+                        summary="double charge")
+        assert out["decision"] == "redact" and "[REDACTED_CARD]" in out["text"]
+        assert t.handoff_reference(out["handoff_id"], "HD-1")["delivery"] == "reported"
+        with pytest.raises(ControlDenied) as exc:
+            t.handoff("legal-desk", "r", "x")
+        assert exc.value.code == "unknown_destination"
+    client.close()
+    path, body = world.platform[0]
+    assert path == "/api/control/v1/handoff"
+    assert (body["turn_id"], body["session_id"], body["summary"]) == ("t7", "s1", "double charge")
+    assert world.platform[1] == ("/api/control/v1/handoffs/h-1/reference", {"external_ref": "HD-1"})
+
+
+def test_an_external_agent_reads_the_persons_reply():
+    """add-human-handoff-ledger task 9.5: `handoff_status` returns the replies; another agent's hand-off is 404."""
+    world = World()
+    client = _client(world)
+    status = client.handoff_status("h-1")
+    assert status["replies"][0]["message"] == "Refunded; 3-5 days."
+    with pytest.raises(ControlDenied) as exc:
+        client.handoff_status("h-2")
+    assert exc.value.code == "not_found"
+    client.close()

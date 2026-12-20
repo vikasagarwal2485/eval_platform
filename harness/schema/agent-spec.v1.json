@@ -143,6 +143,56 @@
       "title": "ConnectorUse",
       "type": "object"
     },
+    "Escalation": {
+      "additionalProperties": false,
+      "description": "add-human-handoff-ledger: where the agent may escalate a conversation to a person (org-baseline destination\nids) and which personal-data types it may release unredacted. The destination's own allowance and org policy\ncan only narrow `release`, never widen it.",
+      "properties": {
+        "destinations": {
+          "description": "Org-baseline destination ids the agent may use.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Destinations",
+          "type": "array"
+        },
+        "release": {
+          "default": [],
+          "description": "Personal-data types the agent may release unredacted.",
+          "items": {
+            "enum": [
+              "email",
+              "phone",
+              "card",
+              "ip",
+              "national_id",
+              "person",
+              "address"
+            ],
+            "type": "string"
+          },
+          "title": "Release",
+          "type": "array"
+        },
+        "fallback_reply": {
+          "default": "I couldn't pass this to a colleague right now. Please try again shortly or contact us directly.",
+          "description": "The reply when a hand-off is denied or cannot be delivered.",
+          "title": "Fallback Reply",
+          "type": "string"
+        },
+        "tool": {
+          "default": true,
+          "description": "Offer the built-in `handoff_to_human` tool to the agent's model.",
+          "title": "Tool",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "destinations"
+      ],
+      "title": "Escalation",
+      "type": "object"
+    },
     "EvalGate": {
       "additionalProperties": false,
       "properties": {
@@ -417,7 +467,7 @@
           "type": "string"
         },
         "prompt": {
-          "description": "Template: {input}, {steps.<id>.output}; {{ and }} escape braces.",
+          "description": "Template: {input}, {steps.<id>.output}, {history} (the conversation so far); {{ and }} escape braces.",
           "minLength": 1,
           "title": "Prompt",
           "type": "string"
@@ -1442,6 +1492,17 @@
       "anyOf": [
         {
           "$ref": "#/$defs/Tiering"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "escalation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Escalation"
         },
         {
           "type": "null"

@@ -1108,8 +1108,11 @@ def sweep_abandoned_turns(session: Session, *, default_abandon_after_s: float = 
 
 
 # ------------------------------------------------------------------ turn evaluations (design D5-D8)
-def latest_evaluation_attempt_no(session: Session, turn_id: int) -> int:
-    return session.scalar(select(func.max(TurnEvaluation.attempt_no)).where(TurnEvaluation.turn_id == turn_id)) or 0
+def latest_evaluation_attempt_no(session: Session, turn_id: int, target: str = "answer") -> int:
+    """add-human-handoff-ledger: attempts are numbered per target - a turn's answer and its hand-off each have
+    their own history."""
+    return session.scalar(select(func.max(TurnEvaluation.attempt_no)).where(
+        TurnEvaluation.turn_id == turn_id, TurnEvaluation.target == target)) or 0
 
 
 def _reference_result(turn: AgentTurn) -> dict | None:
@@ -1124,16 +1127,18 @@ def _reference_result(turn: AgentTurn) -> dict | None:
 
 
 def create_pending_evaluation(
-    session: Session, turn: AgentTurn, *, rubric: list[dict], evaluators: list[str], attempt_no: int | None = None
+    session: Session, turn: AgentTurn, *, rubric: list[dict], evaluators: list[str], attempt_no: int | None = None,
+    target: str = "answer",
 ) -> TurnEvaluation:
-    n = attempt_no if attempt_no is not None else latest_evaluation_attempt_no(session, turn.id) + 1
+    n = attempt_no if attempt_no is not None else latest_evaluation_attempt_no(session, turn.id, target) + 1
     ev = TurnEvaluation(
         turn_id=turn.id,
+        target=target,
         attempt_no=n,
         status="pending",
         rubric=rubric,
         evaluators=evaluators,
-        reference_result=_reference_result(turn),
+        reference_result=_reference_result(turn) if target == "answer" else None,
     )
     session.add(ev)
     session.flush()
@@ -1149,6 +1154,8 @@ def maybe_queue_evaluation(
 
     if getattr(turn, "traffic", "live") == "test":
         return None  # add-external-agent-policy-specs D6: a Test console turn is never evaluated
+    if getattr(turn, "author", "agent") == "person":
+        return None  # add-human-handoff-ledger D10: a person's reply is not an agent answer
     rate = float((agent.eval_config or {}).get("sample_rate", 1.0))
     if rate <= 0:
         return None
@@ -1310,19 +1317,20 @@ def rebuild_evaluation_aggregate(session: Session, evaluation_id: int) -> TurnEv
     return e
 
 
-def latest_turn_evaluation(session: Session, turn_id: int) -> TurnEvaluation | None:
+def latest_turn_evaluation(session: Session, turn_id: int, target: str = "answer") -> TurnEvaluation | None:
     return session.scalar(
         select(TurnEvaluation)
-        .where(TurnEvaluation.turn_id == turn_id)
+        .where(TurnEvaluation.turn_id == turn_id, TurnEvaluation.target == target)
         .order_by(TurnEvaluation.attempt_no.desc())
         .limit(1)
     )
 
 
-def list_turn_evaluations(session: Session, turn_id: int) -> list[TurnEvaluation]:
+def list_turn_evaluations(session: Session, turn_id: int, target: str = "answer") -> list[TurnEvaluation]:
     return list(
         session.scalars(
-            select(TurnEvaluation).where(TurnEvaluation.turn_id == turn_id).order_by(TurnEvaluation.attempt_no)
+            select(TurnEvaluation).where(TurnEvaluation.turn_id == turn_id, TurnEvaluation.target == target)
+            .order_by(TurnEvaluation.attempt_no)
         )
     )
 
@@ -1352,7 +1360,7 @@ def reevaluate_agent_turns(
 ) -> list[TurnEvaluation]:
     """Bulk re-evaluation over a time window and/or a score threshold (spec `live-evaluation`)."""
     q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok",
-                                AgentTurn.traffic == "live")
+                                AgentTurn.traffic == "live", AgentTurn.author == "agent")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     if until is not None:

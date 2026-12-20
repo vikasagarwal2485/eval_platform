@@ -7,7 +7,9 @@ import {
   useConnectorAction,
   useConnectors,
   useConnectorTools,
+  useHandoffDestinations,
   useOrgPolicy,
+  useRotateDestinationToken,
   useSaveConnector,
   useSaveOrgPolicy,
   type Connector,
@@ -345,6 +347,7 @@ function OrgSection() {
           </div>
         </form>
       )}
+      {data && <DestinationsSection />}
       {compliance && (
         <section className="card" aria-label="Compliance report">
           <h2>Compliance</h2>
@@ -374,6 +377,113 @@ function OrgSection() {
   );
 }
 
+// ------------------------------------------------------------------ add-human-handoff-ledger: destinations
+function DestinationsSection() {
+  const { data, error } = useHandoffDestinations();
+  const rotate = useRotateDestinationToken();
+  const [issued, setIssued] = useState<{ destination: string; token: string } | null>(null);
+  return (
+    <section className="card stack" aria-label="Human hand-off destinations">
+      <h2>Human hand-off destinations</h2>
+      <p className="muted small">
+        Where an agent may hand a conversation to a person, declared under{' '}
+        <code>human_handoff.destinations</code> in the baseline above. Each destination reports what
+        happened to a hand-off (picked up, resolved, shared onward) with its own token.
+      </p>
+      {!!error && <ErrorBox error={error} />}
+      {data && data.length === 0 && <Empty title="No destinations declared" />}
+      {issued && (
+        <Banner kind="warn">
+          <p>
+            New reporting token for <strong>{issued.destination}</strong>. Copy it now: it is not
+            shown again, and the previous token has stopped working.
+          </p>
+          <code className="mono" aria-label="New destination token">
+            {issued.token}
+          </code>
+          <div className="row">
+            <button type="button" className="secondary" onClick={() => setIssued(null)}>
+              Done
+            </button>
+          </div>
+        </Banner>
+      )}
+      {rotate.error && <ErrorBox error={rotate.error} />}
+      {data && data.length > 0 && (
+        <div className="table-wrap">
+          <table aria-label="Hand-off destinations">
+            <thead>
+              <tr>
+                <th scope="col">Destination</th>
+                <th scope="col">Channel</th>
+                <th scope="col">Max classification</th>
+                <th scope="col">May receive unredacted</th>
+                <th scope="col">Delivered by</th>
+                <th scope="col">Reporting token</th>
+                <th scope="col">
+                  <span className="sr-only">Actions</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              {data.map((d) => (
+                <tr key={d.id}>
+                  <td>
+                    <code>{d.id}</code>
+                    {d.description && <div className="small muted">{d.description}</div>}
+                  </td>
+                  <td>{d.channel}</td>
+                  <td>{d.max_classification}</td>
+                  <td>
+                    {d.unredacted.length ? (
+                      d.unredacted.join(', ')
+                    ) : (
+                      <span className="muted">nothing</span>
+                    )}
+                  </td>
+                  <td>
+                    {d.delivery === 'agent' ? (
+                      'the agent'
+                    ) : (
+                      <>
+                        the platform, <code>{d.delivery}</code>
+                      </>
+                    )}
+                  </td>
+                  <td className="small">
+                    {d.token ? (
+                      <>
+                        <code>{d.token.token_prefix}…</code> rotated {fmtDate(d.token.rotated_at)}
+                      </>
+                    ) : (
+                      <span className="muted">none issued</span>
+                    )}
+                  </td>
+                  <td>
+                    <button
+                      type="button"
+                      className="secondary"
+                      disabled={rotate.isPending}
+                      onClick={() =>
+                        rotate.mutate(d.id, {
+                          onSuccess: (r) =>
+                            setIssued({ destination: r.destination, token: r.token }),
+                        })
+                      }
+                    >
+                      {d.token ? 'Rotate token' : 'Issue token'}
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 // ------------------------------------------------------------------ audit
 function AuditSection() {
   const [targetType, setTargetType] = useState('');
@@ -389,6 +499,7 @@ function AuditSection() {
           <option value="connector">Connectors</option>
           <option value="catalog">Task catalog</option>
           <option value="org_policy">Org baseline</option>
+          <option value="handoff_destination">Hand-off destinations</option>
         </select>
       </div>
       {isLoading && <Spinner label="Loading the audit log" />}

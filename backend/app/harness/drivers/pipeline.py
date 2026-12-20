@@ -22,14 +22,24 @@ async def run(ctx: RunContext) -> str:
     outputs: dict[str, str] = {}
     for step in driver.steps:
         if isinstance(step, LlmStep):
-            prompt = templating.render(step.prompt, input=ctx.input, steps=outputs)
+            prompt = templating.render(step.prompt, input=ctx.input, steps=outputs,
+                                       history=templating.history_text(ctx.history))
             messages = ([{"role": "system", "content": ctx.system_prompt}] if step.system_prompt and ctx.system_prompt else []) + [
                 {"role": "user", "content": prompt}
             ]
+            handoff_tool = ctx.handoff_tool()  # add-human-handoff-ledger: every llm step may escalate
             try:
-                result = await ctx.chat(step.model, messages)
+                result = (await ctx.chat(step.model, messages, tools=[handoff_tool]) if handoff_tool
+                          else await ctx.chat(step.model, messages))
             except GatewayError as exc:
                 raise DriverError(f"step '{step.id}' failed: {exc}") from None
+            if (call := ctx.handoff_call(result)) is not None:
+                ctx.recorder.llm_call(model=result.model, output=result.content or "", kind=step.kind or step.id,
+                                      prompt_tokens=result.prompt_tokens, completion_tokens=result.completion_tokens,
+                                      started_at=result.started_at, ended_at=result.ended_at,
+                                      attributes=result.harness_attributes or None,
+                                      input_messages=result.sent_messages)
+                return await ctx.escalate(call["destination"], reason=call["reason"], summary=call["summary"])
             hook = ctx.post_model(result.content)
             ctx.recorder.llm_call(
                 model=result.model,

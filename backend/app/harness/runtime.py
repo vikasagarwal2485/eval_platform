@@ -208,6 +208,16 @@ def _provider_tags(session: Session, spec: AgentSpec) -> dict[str, set]:
     return out
 
 
+def _pipeline_uses_history(spec) -> bool:
+    """add-human-handoff-ledger: whether a pipeline `llm` step's prompt reads `{history}`."""
+    from app.harness import templating
+    from app.harness.spec import LlmStep, PipelineDriver
+
+    driver = spec.driver
+    return isinstance(driver, PipelineDriver) and any(
+        isinstance(step, LlmStep) and templating.uses_history(step.prompt) for step in driver.steps)
+
+
 def active_revision(session: Session, agent_id: int) -> AgentSpecRevision | None:
     return session.scalar(
         select(AgentSpecRevision).where(AgentSpecRevision.agent_id == agent_id, AgentSpecRevision.status == "active")
@@ -404,6 +414,7 @@ class HarnessRuntime:
         parent_classification: str | None = None,
         trace_parent=None,
         instructions: dict | None = None,
+        customer: dict | None = None,
     ) -> InvokeResult:
         """Runs one turn. `mode` picks the revision (`live`: active, `test`: staged); `traffic` how it is recorded
         (`live` through ingest; `test`/`gate` in the ledger only) - it defaults from `mode`.
@@ -414,7 +425,10 @@ class HarnessRuntime:
         and reports the measured difficulty in `difficulty_signal` - how a tier sweep rates each case (D7).
         `trace_parent`: the OTel context of a router's hand-off span; the turn's spans are nested inside it.
         `instructions`: `{system_prompt?, skills?}` replacing the revision's own for this run - non-live traffic only,
-        so a live turn always runs (and is evaluated as) exactly its revision."""
+        so a live turn always runs (and is evaluated as) exactly its revision.
+        `customer` (internal, add-human-handoff-ledger D3): `{raw_input, history, session_id}` of the customer-facing turn, which a
+        router passes to its target in memory - for the target's hand-off payload, and as the conversation of a
+        target whose history is on (its own session is new). Never stored, never accepted from an API."""
         traffic = traffic or ("test" if mode == "test" else "live")
         if instructions is not None and traffic == "live":
             raise InvokeRejected("instructions_live", "a system prompt or skills override is accepted only as test "
@@ -446,7 +460,7 @@ class HarnessRuntime:
             signal = {"difficulty": difficulty, "force_tier": force_tier, "force_difficulty": force_difficulty,
                       "difficulty_only": difficulty_only, "route_intent": route_intent, "route_domain": route_domain,
                       "data_classification": data_classification, "parent_classification": parent_classification,
-                      "trace_parent": trace_parent}
+                      "trace_parent": trace_parent, "customer": customer}
             return await self._run(plan, input, sid, reference, traffic, parent_run_id, depth, signal)
         finally:
             self._busy_sessions.discard(key)
@@ -530,6 +544,26 @@ class HarnessRuntime:
                     session, agent_id=plan.agent_id, session_external_id=sid, max_turns=hist_cfg.max_turns,
                     traffic=traffic,
                 )
+        # add-human-handoff-ledger (D3): the customer-facing conversation. A routed target receives it from its
+        # router; a root run is the customer-facing turn itself, and a router loads its session's conversation for
+        # its targets even though it reads no history itself.
+        # A pipeline whose `llm` prompt uses `{history}` reads the conversation too (D10, "Pipelines see it too").
+        reads_history = hist_cfg.enabled or _pipeline_uses_history(spec)
+        customer = (signal or {}).get("customer")
+        if customer is not None:
+            if reads_history:
+                history = list(customer["history"])[-2 * hist_cfg.max_turns:]
+        else:
+            conversation = history
+            if (plan.handoff_targets or reads_history) and not hist_cfg.enabled:
+                with self.sf() as session:
+                    conversation = prior_exchanges(
+                        session, agent_id=plan.agent_id, session_external_id=sid, max_turns=hist_cfg.max_turns,
+                        traffic=traffic,
+                    )
+                if reads_history:
+                    history = conversation
+            customer = {"raw_input": input, "history": conversation, "session_id": sid}
         model_client = GatewayModelClient(
             self.settings.gateway_url, plan.key_ciphertext, secret_key=self.settings.playground_secret_key,
             timeout_s=float(plan.limits.get("timeout_s") or 600), transport=self.gateway_transport,
@@ -545,7 +579,7 @@ class HarnessRuntime:
                     target_id, text, mode="live", traffic=traffic, parent_run_id=run_id, depth=depth + 1,
                     difficulty=(signal or {}).get("difficulty"),
                     route_intent=(signal or {}).get("intent"), route_domain=(signal or {}).get("domain"),
-                    parent_classification=request_class.level, trace_parent=trace_parent,
+                    parent_classification=request_class.level, trace_parent=trace_parent, customer=customer,
                 )
             except InvokeRejected as exc:
                 err = HandoffFailed(f"hand-off target '{target_name}' could not run: {exc.message}")
@@ -571,6 +605,15 @@ class HarnessRuntime:
             data_classification=request_class.level, provider_tags=plan.provider_tags,
             baseline_version=plan.baseline_version,
         )
+        # add-human-handoff-ledger: a hand-off to a person is decided by the control plane and delivered by the
+        # runtime; the raw input stays in memory for its payload only (what is stored is `recorded_input`).
+        from app.harness.escalation import Escalator
+
+        ctx.escalate_fn = Escalator(
+            runtime=self, agent_id=plan.agent_id, spec=spec, engine=engine, recorder=recorder,
+            request_class=request_class, history=customer["history"], raw_input=customer["raw_input"], turn=turn_ext,
+            session_id=sid, customer_session_id=customer["session_id"],
+            run_id=run_id, traffic=traffic, revision=plan.revision_number, handoffs=ctx.handoffs)
         signal = signal or {}
         if signal.get("force_difficulty") is not None:
             ctx.difficulty, ctx.difficulty_source = float(signal["force_difficulty"]), "forced"

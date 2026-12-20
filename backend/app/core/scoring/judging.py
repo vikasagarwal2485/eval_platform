@@ -35,7 +35,8 @@ def resolve_judging(judge_mode: str | None, judge_model: str | None, model_names
 
 
 # detail keys copied from a judgement into its per-judge summary
-_SUMMARY_KEYS = ("criteria", "raw_mean", "error", "attempts", "judge_metrics")
+# `not_applicable`: add-human-handoff-ledger - criteria a `handoff_v1` judge was not asked (a denied hand-off)
+_SUMMARY_KEYS = ("criteria", "raw_mean", "error", "attempts", "judge_metrics", "not_applicable")
 
 
 def judgement_summary(j: Any) -> dict:

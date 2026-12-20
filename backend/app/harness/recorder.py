@@ -373,6 +373,10 @@ class ToolSpan:
         self._attributes = {k: v for k, v in (attributes or {}).items() if v is not None}
         self.context = set_span_in_context(span) if span is not None else None
 
+    def set_attributes(self, attributes: dict) -> None:
+        """Adds `harness.*`-style attributes known only once the work is done (set on `end`)."""
+        self._attributes.update({k: v for k, v in attributes.items() if v is not None})
+
     def end(self, *, result: str | None = None, error: str | None = None, error_type: str | None = None,
             args: dict | None = None, ended_at: str | None = None) -> None:
         ended_at = ended_at or _now_iso()

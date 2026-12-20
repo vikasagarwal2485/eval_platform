@@ -562,12 +562,12 @@ export interface GovernanceStatus {
   };
 }
 
-/** One control-plane decision (a model call, tool call or route) of an agent. */
+/** One control-plane decision (a model call, tool call, route or hand-off to a person) of an agent. */
 export interface ControlDecisionRow {
   id: number;
   agent_id: number | null;
   runtime: string;
-  kind: 'model' | 'tool' | 'route';
+  kind: 'model' | 'tool' | 'route' | 'handoff' | 'handoff_reply';
   turn_id: string | null;
   session_id: string | null;
   group: string | null;
@@ -588,6 +588,16 @@ export interface ControlDecisionRow {
   governance_revision?: number | null;
   test_grant?: 'valid' | 'rejected' | null;
   ts: string | null;
+  /** add-human-handoff-ledger: a `handoff` decision's hand-off (types and ids, never values) */
+  handoff?: {
+    id: string;
+    destination: string;
+    channel: string | null;
+    released: string[];
+    withheld: { type: string; by: string }[];
+    delivery: string;
+    external_ref: string | null;
+  } | null;
 }
 export interface AgentCreate {
   name: string;
@@ -661,6 +671,8 @@ export interface AgentJudgement {
   error?: string;
   attempts?: number;
   judge_metrics?: unknown;
+  /** add-human-handoff-ledger: criteria the `handoff_v1` judge was not asked (a refused hand-off) */
+  not_applicable?: string[];
 }
 export interface AgentEvaluation {
   id: number;
@@ -764,9 +776,13 @@ export interface AgentTurn {
   routing?: { checked: boolean; disagreed: number } | null;
   /** add-external-agent-policy-specs: `test` for a Test console turn; the governance revision it ran under */
   traffic?: 'live' | 'test';
+  /** add-human-handoff-ledger D10: `person` for a reply to a hand-off (never evaluated) */
+  author?: 'agent' | 'person';
   governance_revision?: number | null;
   governance?: string | null;
   governance_detail?: TurnGovernanceDetail | null;
+  /** Turn lists only: the hand-offs to a person the turn ended in - its own, or one raised by an agent it routed to */
+  handoffs_to_person?: HandoffBrief[];
 }
 
 /** One audit-only finding of an `output` policy on an external turn - counts, never the matched text. */
@@ -784,6 +800,9 @@ export interface TurnGovernanceDetail {
   output_findings?: OutputFinding[];
   output_redacted?: boolean;
   output_policy_violation?: string[];
+  /** add-human-handoff-ledger D10: a person's reply - the hand-off it answers and the destination that wrote it */
+  handoff_id?: string;
+  replied_by?: string;
   [key: string]: unknown;
 }
 export interface AgentTurnDetail extends AgentTurn {
@@ -791,6 +810,78 @@ export interface AgentTurnDetail extends AgentTurn {
   evaluations: AgentEvaluation[];
   /** null for a turn that was not routed by a catalog router */
   routing_check?: RoutingCheck | null;
+  /** add-human-handoff-ledger: the turn's hand-offs to a person, and their own (`handoff_v1`) evaluations */
+  handoffs?: Handoff[];
+  handoff_evaluations?: AgentEvaluation[];
+  /** a router's turn: hand-offs raised by an agent it routed to (stored against that agent's turn) */
+  routed_handoffs?: (Handoff & { raised_by: HandoffBrief })[];
+}
+
+// ------------------------------------------------------------------ add-human-handoff-ledger
+export interface HandoffEvent {
+  id: number;
+  type: string;
+  recipient_category: string | null;
+  types: string[];
+  external_ref: string | null;
+  note: string | null;
+  ts: string | null;
+  /** a `replied` event: the turn the person's message became */
+  reply_turn_id?: string | null;
+  /** a `replied` event on a turn page: the reply as stored, and the (customer-facing) turn it became */
+  reply?: { turn_id: number; agent_id: number; message: string };
+}
+
+export interface Handoff {
+  id: string;
+  runtime: 'hosted' | 'external';
+  destination: string;
+  channel: string | null;
+  reason: string;
+  summary: string;
+  trigger: string;
+  decision: string;
+  would_decision: string | null;
+  mode: string;
+  code: string | null;
+  classification: string | null;
+  found: Record<string, number>;
+  released: string[];
+  withheld: { type: string; by: string }[];
+  delivery: string;
+  delivered_by: string;
+  delivery_error: string | null;
+  external_ref: string | null;
+  created_at: string | null;
+  events?: HandoffEvent[];
+}
+
+/** One row of an agent's hand-off list (Quality tab): `waiting` while a person still owes the customer a reply. */
+export interface AgentHandoffRow extends HandoffBrief {
+  reason: string;
+  waiting: boolean;
+  waiting_minutes: number | null;
+  pickup_minutes: number | null;
+  reply_minutes: number | null;
+}
+
+/** A hand-off to a person in one line, for lists: who raised it (agent, run, turn), where it went, its ticket,
+ * its latest state, and the turns the person's replies became (on the customer-facing agent). */
+export interface HandoffBrief {
+  id: string;
+  agent_id: number;
+  agent_name: string | null;
+  run_id: string | null;
+  turn_id: number | null;
+  destination: string;
+  channel: string | null;
+  decision: string;
+  delivery: string;
+  external_ref: string | null;
+  /** the latest outcome event (`picked_up`, `replied`, `resolved`, ...), else `refused` or the delivery state */
+  state: string;
+  replies: { turn_id: number; agent_id: number }[];
+  created_at: string | null;
 }
 
 export interface AgentSummarySeriesPoint {
@@ -814,6 +905,23 @@ export interface AgentSummary {
   evaluators: AgentEvaluatorStat[];
   backlog: { pending: number; skipped: Record<string, number> };
   series: AgentSummarySeriesPoint[];
+  /** add-human-handoff-ledger: hand-offs to a person in the window (absent from an older platform) */
+  handoffs?: HandoffSummary;
+}
+export interface HandoffSummary {
+  total: number;
+  denied: number;
+  rate: number | null;
+  picked_up: number;
+  median_pickup_minutes: number | null;
+  resolved_share: number | null;
+  info_requested_share: number | null;
+  replied_share?: number | null;
+  median_reply_minutes?: number | null;
+  /** not windowed: delivered hand-offs older than 7 days with no outcome event */
+  no_outcome_after_7d: number;
+  score_mean: number | null;
+  scored: number;
 }
 export interface AttentionItem {
   turn_id: number;

@@ -31,7 +31,10 @@ from eval_agent_sdk.tracing import redactions_header
 
 KNOWN_CODES = ("provider_not_allowed", "policy", "budget_exceeded", "unmanaged_key", "group_not_owned",
                "control_plane_unavailable", "connector_not_allowed", "connector_allowlist", "org_connectors",
-               "agent_paused")
+               "agent_paused",
+               # add-human-handoff-ledger: why a hand-off to a person was refused
+               "unknown_destination", "destination_not_allowed", "classification_above_destination",
+               "pii_detection_failed", "handoff_denied")
 
 
 class ControlDenied(RuntimeError):
@@ -243,6 +246,63 @@ def tool(client: httpx.Client, platform_url: str, token: str, connector: str, na
                                 "x-eval-decision-id": out.get("decision_id"),
                                 "x-eval-policy-redactions": redactions_header(out.get("redactions"))})
     return out["result"]
+
+
+def handoff(client: httpx.Client, platform_url: str, token: str, destination: str, reason: str, text: str, *,
+            summary: str = "", turn=None) -> dict:
+    """add-human-handoff-ledger: asks the platform to decide a hand-off of the conversation to a person. Returns
+    `{"handoff_id", "decision", "released", "withheld", "text", ...}` - deliver `text` (withheld types already
+    redacted) yourself, then report the ticket with `handoff_reference`. Raises `ControlDenied` on a refusal. With
+    `turn`, a `handoff.human` span records the decision (types and ids, never values)."""
+    body: dict[str, Any] = {"destination": destination, "reason": reason, "text": text, "summary": summary}
+    if turn is not None:
+        body.update(turn_id=turn.turn_id, session_id=turn.session_id, trace_id=turn.trace_id)
+    started = _now_iso()
+    resp = client.post(f"{platform_url.rstrip('/')}/api/control/v1/handoff", json=body, timeout=CONTROL_TIMEOUT_S,
+                       headers={"Authorization": f"Bearer {token}", **test_grant_headers()})
+    span_args = {"destination": destination, "trigger": "sdk"}
+    if resp.status_code >= 400:
+        code, reason_text, decision_id, _ = _error_detail(resp)
+        if turn is not None:
+            turn.tool_call(name="handoff.human", args=span_args, error=f"{code}: {reason_text}", started_at=started,
+                           tool_type="extension", error_type=code or None,
+                           control={"x-eval-decision": "deny", "x-eval-decision-id": decision_id})
+        raise ControlDenied(code, reason_text, decision_id)
+    out = resp.json()
+    if turn is not None:
+        turn.tool_call(name="handoff.human", args=span_args,
+                       result=f"{out.get('decision')}: released {', '.join(out.get('released') or []) or 'nothing'}",
+                       started_at=started, tool_type="extension",
+                       control={"x-eval-decision": out.get("decision"), "x-eval-decision-id": out.get("decision_id"),
+                                "handoff.id": out.get("handoff_id"), "handoff.destination": destination,
+                                "handoff.released_types": ",".join(out.get("released") or []) or None,
+                                "handoff.withheld_types": ",".join(w["type"] for w in out.get("withheld") or [])
+                                or None})
+    return out
+
+
+def handoff_reference(client: httpx.Client, platform_url: str, token: str, handoff_id: str, external_ref: str) -> dict:
+    """Reports the ticket, case or thread reference your own delivery of a hand-off produced."""
+    resp = client.post(f"{platform_url.rstrip('/')}/api/control/v1/handoffs/{handoff_id}/reference",
+                       json={"external_ref": external_ref}, headers={"Authorization": f"Bearer {token}"})
+    if resp.status_code >= 400:
+        code, reason, decision_id, _ = _error_detail(resp)
+        raise ControlDenied(code, reason, decision_id)
+    return resp.json()
+
+
+def handoff_status(client: httpx.Client, platform_url: str, token: str, handoff_id: str) -> dict:
+    """add-human-handoff-ledger: one of your own hand-offs - `delivery`, `external_ref`, `events` and `replies`
+    (`[{"turn_id", "message", "ts"}]`, the person's answers for the customer, to relay through your own channel).
+    Raises `ControlDenied` (`not_found`) for a hand-off that is not yours."""
+    resp = client.get(f"{platform_url.rstrip('/')}/api/control/v1/handoffs/{handoff_id}",
+                      headers={"Authorization": f"Bearer {token}"}, timeout=CONTROL_TIMEOUT_S)
+    if resp.status_code == 404:
+        raise ControlDenied("not_found", f"hand-off {handoff_id} not found for this agent", None)
+    if resp.status_code >= 400:
+        code, reason, decision_id, _ = _error_detail(resp)
+        raise ControlDenied(code, reason, decision_id)
+    return resp.json()
 
 
 def connector_tools(client: httpx.Client, platform_url: str, token: str) -> list[dict]:

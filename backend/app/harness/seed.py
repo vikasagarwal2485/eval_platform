@@ -5,6 +5,7 @@ Registers, if missing:
   classifier slot names (`@classifier_model/classifier_model`; base URL from `EVAL_CLASSIFIER_URL`, default
   http://127.0.0.1:8765 - the router script's own default). An existing registration of that name is reused as is;
 - the `kb-search` connector: the reference knowledge base under `harness/connectors/kb_search`;
+- the `helpdesk` connector: the reference ticketing system under `harness/connectors/helpdesk`;
 - every reference spec under `harness/reference/` as a hosted agent (names end in `-hosted`, so they sit side by
   side with the script agents for comparison), in dependency order (hand-off targets before the router);
 - the shared task catalog `tasks` (add-harness-task-catalog), version 1 from `harness/catalog/tasks.yaml`, only
@@ -45,6 +46,13 @@ CONNECTORS = [
         name="kb-search", transport="mcp_stdio",
         stdio={"interpreter": "backend", "args": ["-m", "harness.connectors.kb_search.server"], "cwd": "."},
         tools=["search"], timeout_s=30,
+    ),
+    # add-human-handoff-ledger: the reference ticketing system the org baseline's `billing-support` destination
+    # delivers to (`helpdesk.create_ticket`)
+    connectors.ConnectorIn(
+        name="helpdesk", transport="mcp_stdio",
+        stdio={"interpreter": "backend", "args": ["-m", "harness.connectors.helpdesk.server"], "cwd": "."},
+        tools=["create_ticket"], timeout_s=30,
     ),
 ]
 

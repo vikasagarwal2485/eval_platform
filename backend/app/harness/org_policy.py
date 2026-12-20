@@ -13,13 +13,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.harness import audit
 from app.harness.hashing import content_hash
-from app.harness.spec import Policy
+from app.harness.spec import DataClassification, PiiType, Policy
 from app.models import HarnessOrgPolicy, utcnow
 
 BASELINE_FILE = Path(__file__).resolve().parents[3] / "harness" / "org-baseline.yaml"
@@ -38,6 +38,66 @@ class BudgetCaps(BaseModel):
     # add-tiered-model-routing (spec `agent-harness-tier-learning`): bounds every spec's per-turn tier cost
     # ceiling. Omitted from the stored form while unset, so existing baseline versions keep their hash.
     max_cost_per_turn_usd: float | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+
+
+# add-human-handoff-ledger (design.md D1): the queues and channels a conversation may be escalated to.
+HandoffChannel = Literal["ticket", "email", "phone", "chat"]
+_DEST_ID = r"^[a-z][a-z0-9_-]{0,63}$"
+
+
+class Destination(BaseModel):
+    """A human hand-off destination: where a person picks the conversation up, the highest classification it may
+    receive, the personal-data types it may receive unredacted, and how a hand-off reaches it - a registered
+    connector tool (`<connector>.<tool>`, delivered by the platform) or `agent` (the external agent delivers it)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(pattern=_DEST_ID)
+    channel: HandoffChannel
+    max_classification: DataClassification = "internal"
+    unredacted: list[PiiType] = Field(default=[], description="Personal-data types it may receive unredacted.")
+    delivery: str = Field(min_length=1, description="`<connector>.<tool>`, or `agent`.")
+    description: str = ""
+    customer_reply: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def _delivery_shape(self) -> Destination:
+        if self.delivery != "agent" and "." not in self.delivery.strip("."):
+            raise ValueError("delivery must be `<connector>.<tool>` or `agent`")
+        return self
+
+    def delivery_tool(self) -> tuple[str, str] | None:
+        """`(connector, tool)` for platform delivery; None when the agent delivers."""
+        if self.delivery == "agent":
+            return None
+        connector, tool = self.delivery.rsplit(".", 1)
+        return connector, tool
+
+
+class HumanHandoffConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    destinations: list[Destination] = []
+    # Personal-data types never released to any destination, whatever a destination or an agent allows (an org
+    # policy can withhold more, never release more).
+    withhold: list[PiiType] = Field(default=[], exclude_if=lambda v: not v)
+
+    @model_validator(mode="after")
+    def _unique_ids(self) -> HumanHandoffConfig:
+        seen: set[str] = set()
+        for d in self.destinations:
+            if d.id in seen:
+                raise ValueError(f"duplicate destination id '{d.id}'")
+            seen.add(d.id)
+        return self
+
+
+class BaselineInvalid(ValueError):
+    """A baseline that is well-formed but names platform state that does not exist (e.g. a delivery connector)."""
+
+    def __init__(self, errors: list[dict]):
+        super().__init__("; ".join(f"{e['path']}: {e['message']}" for e in errors))
+        self.errors = errors
 
 
 class OrgBaseline(BaseModel):
@@ -61,6 +121,17 @@ class OrgBaseline(BaseModel):
     min_external_enforcement: Literal["monitor", "enforce"] = Field(
         default="enforce", exclude_if=lambda v: v == "enforce")
     require_catalog_routing: bool = Field(default=False, exclude_if=lambda v: not v)
+    # add-human-handoff-ledger: omitted from the stored form while unset, so existing versions keep their hash.
+    human_handoff: HumanHandoffConfig | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    def destination(self, destination_id: str) -> Destination | None:
+        for d in (self.human_handoff.destinations if self.human_handoff else []):
+            if d.id == destination_id:
+                return d
+        return None
+
+    def destination_ids(self) -> set[str]:
+        return {d.id for d in (self.human_handoff.destinations if self.human_handoff else [])}
 
     def connector_allowed(self, name: str) -> bool:
         return "*" in self.allowed_connectors or name in self.allowed_connectors
@@ -115,9 +186,11 @@ def update(session: Session, doc: dict[str, Any], *, actor: str) -> HarnessOrgPo
     """Validates and stores `doc` as the next version (a no-op returning the current row when its content hash is
     unchanged). Raises pydantic's `ValidationError` for an invalid document."""
     baseline = OrgBaseline.model_validate(doc)
+    latest = ensure_seeded(session)
+    if errors := destination_issues(session, baseline, previous=OrgBaseline.model_validate(latest.policy)):
+        raise BaselineInvalid(errors)
     normalised = baseline.model_dump(mode="json")
     new_hash = content_hash(normalised)
-    latest = ensure_seeded(session)
     if latest.policy_hash == new_hash:
         return latest
     version = (session.scalar(select(func.max(HarnessOrgPolicy.version))) or 0) + 1
@@ -131,6 +204,30 @@ def update(session: Session, doc: dict[str, Any], *, actor: str) -> HarnessOrgPo
         details={"version": version, "previous_version": latest.version, "policy_hash": new_hash},
     )
     return row
+
+
+def destination_issues(session: Session, baseline: OrgBaseline, *, previous: OrgBaseline | None = None) -> list[dict]:
+    """Each destination delivered by the platform must name a registered connector and a tool on its allowlist.
+
+    Only destinations new or changed since `previous` are checked, so an unrelated edit (a budget cap) is never
+    refused because a connector a destination already named has since been removed - that hand-off fails delivery
+    at run time, visibly, instead."""
+    from app.harness import connectors
+
+    errors: list[dict] = []
+    for i, d in enumerate(baseline.human_handoff.destinations if baseline.human_handoff else []):
+        target = d.delivery_tool()
+        if target is None or (previous is not None and previous.destination(d.id) == d):
+            continue
+        name, tool = target
+        row = connectors.get_by_name(session, name)
+        if row is None:
+            errors.append({"path": f"human_handoff.destinations.{i}.delivery",
+                           "message": f"connector '{name}' is not registered"})
+        elif tool not in (row.tools or []):
+            errors.append({"path": f"human_handoff.destinations.{i}.delivery",
+                           "message": f"tool '{tool}' is not on connector '{name}''s allowlist"})
+    return errors
 
 
 def row_out(row: HarnessOrgPolicy) -> dict:

@@ -49,6 +49,9 @@ class JudgeCall:
     rubric: list[dict]
     kind: str = "judge"
     extra: dict = field(default_factory=dict)
+    # add-human-handoff-ledger: a judge prompt of its own (`handoff_v1`); None keeps the default prompt unchanged
+    system: str | None = None
+    labels: tuple[str, str] = ("TASK", "RESPONSE")
 
 
 def rubric_schema(rubric: list[dict]) -> dict:
@@ -72,12 +75,13 @@ def rubric_schema(rubric: list[dict]) -> dict:
 
 def build_judge_messages(call: JudgeCall) -> list[dict[str, str]]:
     criteria = "\n".join(f"- {c['name']}: {c.get('description') or ''}".rstrip(": ") for c in call.rubric)
+    task_label, response_label = call.labels
     user = (
-        f"TASK:\n{call.task}\n\nRESPONSE:\n{call.response}\n\nCRITERIA:\n{criteria}\n\n"
+        f"{task_label}:\n{call.task}\n\n{response_label}:\n{call.response}\n\nCRITERIA:\n{criteria}\n\n"
         'Return JSON of the form {"scores": {"<criterion>": {"score": <1-5>, "reason": "<one sentence>"}}} '
         "with exactly the criteria listed above."
     )
-    return [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}]
+    return [{"role": "system", "content": call.system or SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
 _FENCE = re.compile(r"^```(?:json)?\s*|\s*```$", re.I)

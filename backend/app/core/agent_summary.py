@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from statistics import mean
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.models import Agent, AgentTurn, TurnEvaluation, TurnJudgement, utcnow
@@ -64,7 +64,9 @@ def tier_turn_ids(session: Session, agent_id: int, tier: str) -> set[str]:
 
 def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", tier: str | None = None) -> dict:
     since = window_since(window)
-    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.traffic == "live")
+    # add-human-handoff-ledger (D10): a person's reply is not an agent turn - left out of every answer roll-up
+    q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.traffic == "live",
+                                AgentTurn.author == "agent")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     turns = list(session.scalars(q))
@@ -87,7 +89,7 @@ def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", 
     if ok_ids:
         evals = list(
             session.scalars(
-                select(TurnEvaluation).where(TurnEvaluation.turn_id.in_(ok_ids)).order_by(TurnEvaluation.attempt_no)
+                select(TurnEvaluation).where(TurnEvaluation.turn_id.in_(ok_ids), TurnEvaluation.target == "answer").order_by(TurnEvaluation.attempt_no)
             )
         )
     latest = _latest_by_turn(evals)
@@ -157,6 +159,64 @@ def build_agent_summary(session: Session, agent: Agent, *, window: str = "24h", 
         "evaluators": evaluators,
         "backlog": {"pending": pending, "skipped": skipped_by_reason},
         "series": series,
+        "handoffs": handoff_summary(session, agent, turns),
+    }
+
+
+NO_OUTCOME_AFTER = timedelta(days=7)
+
+
+def handoff_summary(session: Session, agent: Agent, turns: list[AgentTurn]) -> dict:
+    """add-human-handoff-ledger: the window's hand-offs to a person - the rate (escalated turns over all turns),
+    the median time to pick-up, the shares resolved and with `info_requested`, the share a person replied to and the
+    median time to the first reply, and the mean `handoff_v1` score.
+    `no_outcome_after_7d` is not windowed (no hand-off in a 24-hour window is 7 days old): every delivered live
+    hand-off of the agent older than 7 days with no outcome event. Never folded into the answer quality."""
+    from app.models import HumanHandoff, HumanHandoffEvent
+
+    by_ext = {t.external_id: t for t in turns}
+    rows = list(session.scalars(select(HumanHandoff).where(
+        HumanHandoff.agent_id == agent.id, HumanHandoff.traffic == "live",
+        HumanHandoff.turn_external_id.in_(list(by_ext))))) if by_ext else []
+    total = len(rows)
+    escalated_turns = {h.turn_external_id for h in rows}
+    sent = [h for h in rows if h.decision != "deny"]
+    pickups: list[float] = []
+    replies: list[float] = []
+    resolved = info = 0
+    for h in sent:
+        types = {e.type for e in h.events}
+        first = min((_aware(e.ts) for e in h.events if e.type == "picked_up"), default=None)
+        if first is not None:
+            pickups.append((first - _aware(h.created_at)).total_seconds() / 60)
+        first_reply = min((_aware(e.ts) for e in h.events if e.type == "replied"), default=None)
+        if first_reply is not None:
+            replies.append((first_reply - _aware(h.created_at)).total_seconds() / 60)
+        resolved += bool(types & {"resolved", "closed"})
+        info += "info_requested" in types
+    no_outcome = session.scalar(select(func.count()).select_from(HumanHandoff).where(
+        HumanHandoff.agent_id == agent.id, HumanHandoff.traffic == "live", HumanHandoff.decision != "deny",
+        HumanHandoff.created_at <= utcnow() - NO_OUTCOME_AFTER,
+        ~select(HumanHandoffEvent.id).where(HumanHandoffEvent.handoff_id == HumanHandoff.id).exists())) or 0
+    scores: list[float] = []
+    if escalated_turns:
+        evals = list(session.scalars(select(TurnEvaluation).where(
+            TurnEvaluation.turn_id.in_([by_ext[e].id for e in escalated_turns]), TurnEvaluation.target == "handoff")
+            .order_by(TurnEvaluation.attempt_no)))
+        scores = [e.value for e in _latest_by_turn(evals).values() if e.status == "done" and e.value is not None]
+    return {
+        "total": total,
+        "denied": total - len(sent),
+        "rate": len(escalated_turns) / len(turns) if turns else None,
+        "picked_up": len(pickups),
+        "median_pickup_minutes": _percentile(pickups, 0.5),
+        "resolved_share": resolved / len(sent) if sent else None,
+        "info_requested_share": info / len(sent) if sent else None,
+        "replied_share": len(replies) / len(sent) if sent else None,
+        "median_reply_minutes": _percentile(replies, 0.5),
+        "no_outcome_after_7d": no_outcome,
+        "score_mean": mean(scores) if scores else None,
+        "scored": len(scores),
     }
 
 
@@ -164,7 +224,7 @@ def list_needs_attention(session: Session, agent: Agent, *, window: str = "24h",
     since = window_since(window)
     threshold = float((agent.eval_config or {}).get("attention_threshold", DEFAULT_ATTENTION_THRESHOLD))
     q = select(AgentTurn).where(AgentTurn.agent_id == agent.id, AgentTurn.status == "ok",
-                                AgentTurn.traffic == "live")
+                                AgentTurn.traffic == "live", AgentTurn.author == "agent")
     if since is not None:
         q = q.where(AgentTurn.ended_at >= since)
     turns = {t.id: t for t in session.scalars(q)}
@@ -172,7 +232,7 @@ def list_needs_attention(session: Session, agent: Agent, *, window: str = "24h",
         return []
     evals = list(
         session.scalars(
-            select(TurnEvaluation).where(TurnEvaluation.turn_id.in_(turns.keys())).order_by(TurnEvaluation.attempt_no)
+            select(TurnEvaluation).where(TurnEvaluation.turn_id.in_(turns.keys()), TurnEvaluation.target == "answer").order_by(TurnEvaluation.attempt_no)
         )
     )
     latest = _latest_by_turn(evals)

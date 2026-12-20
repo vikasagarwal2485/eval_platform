@@ -78,7 +78,8 @@ def agent_status(session: Session, agent: Agent) -> dict:
     ).group_by(AgentTurn.governance)).all()
     counts = {g: n for g, n in rows}
     total = session.scalar(select(func.count()).select_from(AgentTurn).where(
-        AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since, AgentTurn.traffic == "live")) or 0
+        AgentTurn.agent_id == agent.id, AgentTurn.created_at >= since, AgentTurn.traffic == "live",
+        AgentTurn.author == "agent")) or 0
     would_deny = session.scalar(select(func.count()).select_from(ControlDecision).where(
         ControlDecision.agent_id == agent.id, ControlDecision.ts >= since,
         ControlDecision.would_decision == "deny", ControlDecision.runtime != "evaluation")) or 0

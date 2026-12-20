@@ -9,6 +9,7 @@ import type {
   ControlDecisionRow,
   MintStatus,
   GatewaySyncResult,
+  HandoffBrief,
   TurnGovernanceDetail,
 } from './types';
 
@@ -176,6 +177,12 @@ export interface HarnessRun {
   classification_reasons?: ClassificationReasons | null;
   started_at: string | null;
   ended_at: string | null;
+  /** the turn the run answered (`null` when it left none, e.g. a gate run) */
+  turn_id?: number | null;
+  /** run lists: the agents this run routed the request to */
+  routed_to?: string[];
+  /** hand-offs to a person raised by this run or by a run it routed to */
+  handoffs_to_person?: HandoffBrief[];
 }
 
 export interface HarnessRunDetail extends HarnessRun {
@@ -628,6 +635,44 @@ export const useSaveOrgPolicy = () => {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: hkeys.orgPolicy });
       qc.invalidateQueries({ queryKey: hkeys.compliance });
+      qc.invalidateQueries({ queryKey: ['harness-audit'] });
+      qc.invalidateQueries({ queryKey: ['harness-handoff-destinations'] });
+    },
+  });
+};
+
+// ------------------------------------------------------------------ add-human-handoff-ledger
+export type HandoffChannel = 'ticket' | 'email' | 'phone' | 'chat';
+
+/** A human hand-off destination declared in the org baseline, with its outcome-reporting token's status. */
+export interface HandoffDestination {
+  id: string;
+  channel: HandoffChannel;
+  max_classification: string;
+  unredacted: string[];
+  delivery: string;
+  description: string;
+  customer_reply?: string | null;
+  token: { token_prefix: string; rotated_at: string | null; rotated_by: string | null } | null;
+}
+
+export const useHandoffDestinations = () =>
+  useQuery({
+    queryKey: ['harness-handoff-destinations'],
+    queryFn: () => api.get<HandoffDestination[]>('/harness/org-policy/destinations'),
+  });
+
+/** Issues or rotates a destination's outcome-reporting token. The raw token is in the answer, once. */
+export const useRotateDestinationToken = () => {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      api.post<{ destination: string; token: string; token_prefix: string }>(
+        `/harness/org-policy/destinations/${encodeURIComponent(id)}/rotate-token`,
+        {},
+      ),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['harness-handoff-destinations'] });
       qc.invalidateQueries({ queryKey: ['harness-audit'] });
     },
   });

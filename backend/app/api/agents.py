@@ -170,6 +170,7 @@ def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dic
         "session_id": turn.session.external_id if turn.session else None,
         "seq": turn.seq,
         "status": turn.status,
+        "author": turn.author or "agent",  # add-human-handoff-ledger D10: `person` for a reply to a hand-off
         "governance": turn.governance,  # add-shared-control-plane D7
         "governance_detail": turn.governance_detail,
         # add-external-agent-policy-specs: test traffic and the governance revision the turn ran under
@@ -199,6 +200,21 @@ def _turn_out(session: Session, turn: AgentTurn, *, detail: bool = False) -> dic
         out["latest_evaluation"] = out["evaluations"][-1] if out["evaluations"] else None
         # add-classifier-improvement-loop: a router turn's routing decision, as the loop's labeller checked it
         out["routing_check"] = turn_view.routing_check(session, turn)
+        # add-human-handoff-ledger: the turn's hand-offs to a person (types and ids, never values), their outcome
+        # events, and their own evaluations - kept apart from the answer's
+        from app.control.handoff import handoff_briefs, handoff_view, handoffs_by_turn, handoffs_for_turn
+
+        own = handoffs_for_turn(session, turn)
+        out["handoffs"] = [handoff_view(session, h) for h in own]
+        # a router's turn: the hand-offs raised by an agent it routed to - stored against that agent's turn, shown
+        # here too so the customer's conversation says where it went
+        routed = [h for h in handoffs_by_turn(session, turn.agent_id, [turn.external_id]).get(turn.external_id, [])
+                  if h.id not in {o.id for o in own}]
+        briefs = handoff_briefs(session, own + routed)
+        out["routed_handoffs"] = [{**handoff_view(session, h), "raised_by": briefs[h.id]} for h in routed]
+        out["handoffs_to_person"] = [briefs[h.id] for h in own + routed]
+        out["handoff_evaluations"] = [_evaluation_out(session, e)
+                                      for e in repo.list_turn_evaluations(session, turn.id, "handoff")]
     else:
         latest = repo.latest_turn_evaluation(session, turn.id)
         out["latest_evaluation"] = {"status": latest.status, "value": latest.value} if latest else None
@@ -666,7 +682,13 @@ def list_turns(
     # add-classifier-improvement-loop: whether each routed turn's routing decision was checked, so the list can tell
     # a turn judged only on its routing ("partially evaluated") from one not judged at all
     routing = turn_view.routing_summaries(session, agent_id, [t.external_id for t in turns])
-    return [{**_turn_out(session, t), "routing": routing.get(t.external_id)} for t in turns]
+    # add-human-handoff-ledger: which turns ended with a person - raised by this agent or by one it routed to
+    from app.control.handoff import handoff_briefs, handoffs_by_turn
+
+    by_turn = handoffs_by_turn(session, agent_id, [t.external_id for t in turns])
+    briefs = handoff_briefs(session, [h for hs in by_turn.values() for h in hs])
+    return [{**_turn_out(session, t), "routing": routing.get(t.external_id),
+             "handoffs_to_person": [briefs[h.id] for h in by_turn.get(t.external_id, [])]} for t in turns]
 
 
 @router.get("/{agent_id}/turns/{turn_id}")
@@ -690,6 +712,8 @@ def evaluate_turn(agent_id: int, turn_id: int, body: EvaluateTurnRequest, sessio
     turn = _get_owned_turn(session, agent_id, turn_id)
     if turn.status != "ok":
         return _err(422, "turn_not_evaluable", "Only a successfully finished turn can be evaluated.")
+    if turn.author == "person":  # add-human-handoff-ledger D10
+        return _err(422, "turn_not_evaluable", "A person's reply to a hand-off is not an agent answer.")
     ev = repo.reevaluate_turn(
         session, turn, evaluators=body.evaluators, rubric=[c.model_dump() for c in body.rubric] if body.rubric else None
     )
@@ -711,6 +735,16 @@ def reevaluate_bulk(agent_id: int, body: BulkReevaluateRequest, session: Session
 
 
 # ------------------------------------------------------------------ monitoring (spec agent-monitoring)
+@router.get("/{agent_id}/handoffs")
+def list_agent_handoffs(agent_id: int, traffic: Literal["live", "test"] = "live", limit: int = 50,
+                        session: Session = Depends(get_session)):
+    """add-human-handoff-ledger: the hand-offs this agent raised - waiting for a person first."""
+    from app.control.handoff import agent_handoffs
+
+    repo.get_agent(session, agent_id)
+    return agent_handoffs(session, agent_id, traffic=traffic, limit=limit)
+
+
 @router.get("/{agent_id}/summary")
 def agent_summary(agent_id: int, window: str = "24h", tier: Literal["low", "medium", "high"] | None = None,
                   session: Session = Depends(get_session)):

@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, getPaginated } from './client';
 import type {
+  AgentHandoffRow,
   CaseIn,
   CaseOut,
   AttentionItem,
@@ -452,7 +453,7 @@ export const useAgent = (id: number) =>
 /** add-shared-control-plane: an agent's control-plane decisions, newest first. */
 export const useAgentDecisions = (
   id: number,
-  filters: { decision?: string; classification?: string } = {},
+  filters: { decision?: string; classification?: string; kind?: ControlDecisionRow['kind'] } = {},
 ) =>
   useQuery({
     queryKey: [
@@ -460,9 +461,11 @@ export const useAgentDecisions = (
       id,
       filters.decision ?? '',
       filters.classification ?? '',
+      filters.kind ?? '',
     ] as const,
     queryFn: () => {
       const p = new URLSearchParams({ limit: '100' });
+      if (filters.kind) p.set('kind', filters.kind);
       if (filters.decision) p.set('decision', filters.decision);
       if (filters.classification) p.set('classification', filters.classification);
       return api.get<ControlDecisionRow[]>(`/agents/${id}/control/decisions?${p.toString()}`);
@@ -497,6 +500,14 @@ export const useAgentTurn = (agentId: number, turnId: number | null) =>
     queryKey: keys.agentTurn(agentId, turnId ?? -1),
     queryFn: () => api.get<AgentTurnDetail>(`/agents/${agentId}/turns/${turnId}`),
     enabled: turnId !== null,
+  });
+
+/** add-human-handoff-ledger: the hand-offs an agent raised, waiting for a person first */
+export const useAgentHandoffs = (id: number) =>
+  useQuery({
+    queryKey: ['agent-handoffs', id] as const,
+    queryFn: () => api.get<AgentHandoffRow[]>(`/agents/${id}/handoffs`),
+    refetchInterval: 15_000,
   });
 
 export const useAgentSummary = (id: number, window = '24h', tier?: string) =>

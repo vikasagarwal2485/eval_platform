@@ -80,6 +80,8 @@ export default function AgentPage() {
   const requested = params.get('tab');
   const tab = ((requested === 'governance-spec' ? 'harness' : requested) as Tab | null) ?? 'live';
   const runParam = params.get('run');
+  // and on Live / Conversations, the open turn - `?tab=conversations&turn=<id>`, e.g. a hand-off's reply
+  const turnParam = Number(params.get('turn')) || null;
   const setTab = (t: Tab) => setParams(t === 'live' ? {} : { tab: t });
 
   if (isLoading) return <Spinner label="Loading agent" />;
@@ -146,8 +148,22 @@ export default function AgentPage() {
         (t) =>
           current === t && (
             <div key={t} role="tabpanel" id={`panel-${t}`} aria-labelledby={`tab-${t}`}>
-              {t === 'live' && <AgentTurnsPanel agentId={agent.id} mode="live" />}
-              {t === 'conversations' && <AgentTurnsPanel agentId={agent.id} mode="conversations" />}
+              {t === 'live' && (
+                <AgentTurnsPanel
+                  key={turnParam ?? ''}
+                  agentId={agent.id}
+                  mode="live"
+                  initialTurnId={turnParam}
+                />
+              )}
+              {t === 'conversations' && (
+                <AgentTurnsPanel
+                  key={turnParam ?? ''}
+                  agentId={agent.id}
+                  mode="conversations"
+                  initialTurnId={turnParam}
+                />
+              )}
               {t === 'quality' && <AgentQualityPanel agentId={agent.id} hosted={hosted} />}
               {t === 'harness' &&
                 (hosted ? (

@@ -383,6 +383,17 @@ class Turn:
                 self._classification_reasons.append(reason)
         self._pii_types |= {t for t in str(attrs.get(HARNESS_DATA_CLASSIFICATION_PII_TYPES) or "").split(",") if t}
 
+    def handoff(self, destination: str, reason: str, text: str, *, summary: str = "") -> dict:
+        """Hands this conversation to a person at `destination` (add-human-handoff-ledger). The platform decides
+        what may be released and returns `text` with every withheld personal-data type redacted, plus a
+        `handoff_id` - put that id, this turn's `session_id` and `trace_id` in the ticket you create, then call
+        `handoff_reference`. Raises `ControlDenied` when the hand-off is refused (no text is returned then)."""
+        return self._client.handoff(destination, reason, text, summary=summary, turn=self)
+
+    def handoff_reference(self, handoff_id: str, external_ref: str) -> dict:
+        """Reports the ticket or case reference your delivery of hand-off `handoff_id` produced."""
+        return self._client.handoff_reference(handoff_id, external_ref)
+
     def tool_call(
         self,
         *,
@@ -563,6 +574,26 @@ class AgentClient:
         from eval_agent_sdk.control import tool
 
         return tool(self._client, self._base_url, self._token, connector, name, arguments, turn=turn, record=record)
+
+    def handoff(self, destination: str, reason: str, text: str, *, summary: str = "", turn=None) -> dict:
+        """Asks the platform to decide a hand-off to a person (add-human-handoff-ledger). See `Turn.handoff`."""
+        from eval_agent_sdk.control import handoff
+
+        return handoff(self._client, self._base_url, self._token, destination, reason, text, summary=summary,
+                       turn=turn)
+
+    def handoff_reference(self, handoff_id: str, external_ref: str) -> dict:
+        """Reports the reference (ticket, case, thread) your own delivery of a hand-off produced."""
+        from eval_agent_sdk.control import handoff_reference
+
+        return handoff_reference(self._client, self._base_url, self._token, handoff_id, external_ref)
+
+    def handoff_status(self, handoff_id: str) -> dict:
+        """One of your hand-offs: `delivery`, `external_ref`, `events` and the person's `replies`
+        (`[{"turn_id", "message", "ts"}]`) - relay a reply to the customer through your own channel."""
+        from eval_agent_sdk.control import handoff_status
+
+        return handoff_status(self._client, self._base_url, self._token, handoff_id)
 
     def connector_tools(self) -> list[dict]:
         """The connector tools this agent may call (its allowlist, the org baseline and each connector's own

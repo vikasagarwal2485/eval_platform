@@ -55,3 +55,18 @@ allowed_providers:
 # Whether every promotion / every rollback must pass an evaluation gate (in addition to specs that ask for one).
 require_gate_on_promote: false
 require_gate_on_rollback: false
+
+# add-human-handoff-ledger: where an agent may escalate a conversation to a person. Each destination sets the
+# highest data classification it may receive and the personal-data types a person there may see unredacted (every
+# other type found is redacted before delivery). `delivery` is a registered connector tool the platform calls
+# (`<connector>.<tool>`), or `agent` when an external agent delivers the hand-off itself. Outcomes come back on
+# `POST /api/control/v1/handoffs/{id}/events` with the destination's own token (rotate it on the Org baseline page).
+human_handoff:
+  destinations:
+  - id: billing-support
+    channel: ticket
+    max_classification: confidential
+    unredacted: [person, email]
+    delivery: helpdesk.create_ticket
+    description: Billing team queue - duplicate charges, refunds, invoices and plan changes.
+    customer_reply: I've passed this to our billing team; someone will follow up by email within one business day.

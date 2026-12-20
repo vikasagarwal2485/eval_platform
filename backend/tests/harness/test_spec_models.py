@@ -203,6 +203,31 @@ def test_attribute_index_and_format_access_is_rejected(bad):
         templating.render(bad, input="x", steps={"a": "y"})
 
 
+def test_history_renders_the_conversation():
+    """add-human-handoff-ledger 9.9: `{history}`, with a person's reply kept as stored."""
+    text = templating.history_text([
+        {"role": "user", "content": "I was charged twice"},
+        {"role": "assistant", "content": "I've passed this to our billing team."},
+        {"role": "assistant", "content": "[Reply from billing-support] Refunded; 3-5 days."},
+    ])
+    assert text == ("Customer: I was charged twice\nAgent: I've passed this to our billing team.\n"
+                    "[Reply from billing-support] Refunded; 3-5 days.")
+    assert templating.render("{history}\n\nQ: {input}", input="when?", steps={}, history=text).endswith("Q: when?")
+    assert templating.render("{history}Q", input="x", steps={}) == "Q"  # no conversation: empty
+    with pytest.raises(templating.TemplateError):
+        templating.variables("{history.__class__}")
+
+
+def test_history_is_allowed_in_llm_prompts_only():
+    ok = specs.pipeline(steps=[{"id": "a", "type": "llm", "model": "generation", "prompt": "{history}\n{input}"}])
+    assert "template_variable" not in _rules(ok)
+    tool = specs.pipeline(steps=[
+        {"id": "r", "type": "tool", "connector": "kb-search", "tool": "search", "arguments": {"query": "{history}"}},
+        {"id": "a", "type": "llm", "model": "generation", "prompt": "{input}"}])
+    assert any(i["rule"] == "template_variable" and i["path"] == "driver.steps[0].arguments"
+               and "{history}" in i["message"] for i in _issues(tool))
+
+
 def test_unbalanced_braces_are_rejected():
     for bad in ["{input", "a } b"]:
         with pytest.raises(templating.TemplateError):

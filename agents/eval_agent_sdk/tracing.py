@@ -252,6 +252,12 @@ CONTROL_HEADER_ATTRIBUTES = {
     "x-eval-policy-redactions": HARNESS_POLICY_REDACTIONS,
     "x-eval-governance-revision": HARNESS_GOVERNANCE_REVISION,
     "x-eval-gateway-span-id": HARNESS_GATEWAY_SPAN_ID,
+    # add-human-handoff-ledger: a `handoff.human` span's attributes (types and ids, never values) - the same names
+    # the hosted runtime's span carries
+    "handoff.id": "handoff.id",
+    "handoff.destination": "handoff.destination",
+    "handoff.released_types": "handoff.released_types",
+    "handoff.withheld_types": "handoff.withheld_types",
 }
 
 

@@ -311,3 +311,274 @@ describe('an external turn shows its governance like a hosted turn shows its run
     expect(screen.queryByText(/External run/)).not.toBeInTheDocument();
   });
 });
+
+describe('add-human-handoff-ledger 7.3: the turn’s hand-off to a person', () => {
+  const handoff = (over: Record<string, unknown> = {}) => ({
+    id: 'h1',
+    runtime: 'hosted' as const,
+    destination: 'billing-support',
+    channel: 'ticket',
+    reason: 'duplicate charge dispute',
+    summary: 'charged twice for invoice INV-88',
+    trigger: 'tool',
+    decision: 'redact',
+    would_decision: null,
+    mode: 'harness',
+    code: null,
+    classification: 'confidential',
+    found: { email: 1, card: 1 },
+    released: ['email'],
+    withheld: [{ type: 'card', by: 'destination' }],
+    delivery: 'delivered',
+    delivered_by: 'platform',
+    delivery_error: null,
+    external_ref: 'HD-10423',
+    created_at: '2026-12-19T09:00:00Z',
+    events: [
+      {
+        id: 1,
+        type: 'picked_up',
+        recipient_category: null,
+        types: [],
+        external_ref: null,
+        note: null,
+        ts: '2026-12-19T09:06:00Z',
+      },
+      {
+        id: 2,
+        type: 'info_requested',
+        recipient_category: null,
+        types: [],
+        external_ref: null,
+        note: 'asked for the invoice date',
+        ts: '2026-12-19T09:10:00Z',
+      },
+    ],
+    ...over,
+  });
+  const judged = (
+    criteria: Record<string, { score: number; reason: string }>,
+    notApplicable?: string[],
+  ) => ({
+    id: 21,
+    attempt_no: 1,
+    status: 'done' as const,
+    skip_reason: null,
+    evaluators: ['judge:1'],
+    rubric: [],
+    value: 0.75,
+    detail: {
+      judges_used: 1,
+      judgements: [
+        {
+          judge_model: 'judge:1',
+          value: 0.75,
+          outcome: 'judged' as const,
+          criteria,
+          not_applicable: notApplicable,
+        },
+      ],
+    },
+    reference_result: null,
+    created_at: '2026-12-19T09:20:00Z',
+    finished_at: '2026-12-19T09:20:05Z',
+  });
+
+  function show(t: AgentTurnDetail) {
+    mockApi({});
+    render(
+      <MemoryRouter>
+        <AgentTurnDrilldown agentId={1} turn={t} />
+      </MemoryRouter>,
+    );
+  }
+
+  it('shows the person’s reply on the turn that raised the hand-off, linking to the customer’s conversation', () => {
+    show(
+      turn({
+        handoffs: [
+          {
+            ...handoff(),
+            events: [
+              {
+                id: 9,
+                type: 'replied',
+                recipient_category: null,
+                types: [],
+                external_ref: 'HD-2',
+                note: null,
+                ts: '2026-12-19T05:52:09',
+                reply_turn_id: 'reply-1',
+                reply: { turn_id: 304, agent_id: 19, message: 'Refunded; 3-5 business days.' },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    const events = screen.getByRole('table', { name: 'Hand-off outcome events' });
+    expect(events).toHaveTextContent('Refunded; 3-5 business days.');
+    expect(within(events).getByRole('link', { name: 'turn #304' })).toHaveAttribute(
+      'href',
+      '/agents/19?tab=conversations&turn=304',
+    );
+  });
+
+  it('shows on a router’s turn the hand-off its target raised, who raised it and the reply', () => {
+    const brief = {
+      id: 'h1',
+      agent_id: 11,
+      agent_name: 'help-center-qa-hosted',
+      run_id: 'run-qa-1',
+      turn_id: 303,
+      destination: 'billing-support',
+      channel: 'ticket',
+      decision: 'redact',
+      delivery: 'delivered',
+      external_ref: 'HD-2',
+      state: 'replied',
+      replies: [{ turn_id: 304, agent_id: 1 }],
+      created_at: null,
+    };
+    show(
+      turn({
+        id: 302,
+        handoffs: [],
+        routed_handoffs: [{ ...handoff(), raised_by: brief }],
+        handoffs_to_person: [brief],
+      }),
+    );
+    expect(screen.getByText('Turn #302')).toBeInTheDocument();
+    const section = screen.getByRole('region', { name: 'Human hand-off' });
+    expect(within(section).getByText('raised by help-center-qa-hosted')).toBeInTheDocument();
+    expect(within(section).getByRole('link', { name: 'its turn #303' })).toHaveAttribute(
+      'href',
+      '/agents/11?tab=conversations&turn=303',
+    );
+    expect(section).toHaveTextContent('billing-support (ticket)');
+    expect(screen.getByRole('link', { name: 'turn #304' })).toHaveAttribute(
+      'href',
+      '/agents/1?tab=conversations&turn=304',
+    );
+    // the router's own answer is still the one evaluated; the hand-off is judged on the target's turn
+    expect(screen.queryByRole('region', { name: 'Hand-off evaluation' })).not.toBeInTheDocument();
+  });
+
+  it('shows a hosted hand-off delivered by the platform, its types and events, and its judgement', async () => {
+    show(
+      turn({
+        handoffs: [handoff()],
+        handoff_evaluations: [
+          judged({
+            'Escalation appropriate': { score: 5, reason: 'a billing dispute' },
+            'Context sufficient': { score: 4, reason: 'names the invoice' },
+          }),
+        ],
+      }),
+    );
+    const section = screen.getByRole('region', { name: 'Human hand-off' });
+    expect(within(section).getByText('delivered by the platform')).toBeInTheDocument();
+    expect(section).toHaveTextContent('billing-support (ticket)');
+    expect(section).toHaveTextContent('HD-10423');
+    const types = within(section).getByRole('table', { name: 'Personal data in the hand-off' });
+    expect(within(types).getByText('email').closest('tr')).toHaveTextContent('released');
+    expect(within(types).getByText('card').closest('tr')).toHaveTextContent(
+      'the destination may not receive it',
+    );
+    const events = within(section).getByRole('table', { name: 'Hand-off outcome events' });
+    expect(events).toHaveTextContent('picked up');
+    expect(events).toHaveTextContent('asked for the invoice date');
+    // the judgement sits next to the reported outcome, apart from the answer's evaluation
+    const ev = screen.getByRole('region', { name: 'Hand-off evaluation' });
+    expect(within(ev).getByText('info requested')).toBeInTheDocument();
+    expect(ev).toHaveTextContent('Context sufficient');
+    expect(ev).toHaveTextContent('4/5');
+  });
+
+  it('labels an external hand-off as reported by the agent', () => {
+    show(
+      turn({
+        handoffs: [
+          handoff({
+            runtime: 'external',
+            delivered_by: 'agent',
+            delivery: 'reported',
+            trigger: 'sdk',
+            external_ref: 'OUTBOX-3',
+            events: [],
+          }),
+        ],
+      }),
+    );
+    const section = screen.getByRole('region', { name: 'Human hand-off' });
+    expect(within(section).getAllByText('reported by the agent').length).toBeGreaterThan(0);
+    expect(section).toHaveTextContent('OUTBOX-3');
+    expect(section).toHaveTextContent('No outcome reported yet.');
+    expect(screen.getByRole('region', { name: 'Hand-off evaluation' })).toHaveTextContent(
+      'Not evaluated yet.',
+    );
+  });
+
+  it('shows a denied hand-off as not delivered, with context sufficiency not applicable', () => {
+    show(
+      turn({
+        handoffs: [
+          handoff({
+            decision: 'deny',
+            code: 'classification_above_destination',
+            delivery: 'denied',
+            external_ref: null,
+            released: [],
+            events: [],
+            withheld: [
+              { type: 'email', by: 'destination' },
+              { type: 'card', by: 'destination' },
+            ],
+          }),
+        ],
+        handoff_evaluations: [
+          judged({ 'Escalation appropriate': { score: 4, reason: 'right team' } }, [
+            'Context sufficient',
+          ]),
+        ],
+      }),
+    );
+    const section = screen.getByRole('region', { name: 'Human hand-off' });
+    expect(section).toHaveTextContent('classification_above_destination');
+    expect(section).toHaveTextContent('not delivered (refused)');
+    expect(section).not.toHaveTextContent('No outcome reported yet.');
+    const ev = screen.getByRole('region', { name: 'Hand-off evaluation' });
+    const row = within(ev).getByText('Context sufficient').closest('tr')!;
+    expect(row).toHaveTextContent('n/a');
+  });
+
+  it('shows no hand-off section for a turn that was not handed off', () => {
+    show(turn());
+    expect(screen.queryByRole('region', { name: 'Human hand-off' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: 'Hand-off evaluation' })).not.toBeInTheDocument();
+  });
+});
+
+describe('add-human-handoff-ledger: a person’s reply', () => {
+  it('says who wrote it and that it is not evaluated, without an input section', () => {
+    render(
+      <AgentTurnDrilldown
+        agentId={1}
+        turn={turn({
+          author: 'person',
+          input: '',
+          output: 'We refunded the duplicate charge.',
+          governance_detail: { handoff_id: 'h1', replied_by: 'billing-support' },
+        })}
+      />,
+    );
+    expect(screen.getByText(/Written by a person at/)).toHaveTextContent(
+      'Written by a person at billing-support in reply to hand-off h1',
+    );
+    expect(screen.queryByText('Input')).not.toBeInTheDocument();
+    expect(screen.getByText('Reply')).toBeInTheDocument();
+    expect(screen.getByText('We refunded the duplicate charge.')).toBeInTheDocument();
+    expect(screen.queryByText('Evaluation')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Re-evaluate' })).not.toBeInTheDocument();
+  });
+});

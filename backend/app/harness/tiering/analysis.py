@@ -120,7 +120,8 @@ def live_observations(session: Session, agent_id: int, spec: AgentSpec) -> dict:
         if turn is None:
             continue
         ev = session.scalar(
-            select(TurnEvaluation).where(TurnEvaluation.turn_id == turn.id, TurnEvaluation.status == "done",
+            select(TurnEvaluation).where(TurnEvaluation.turn_id == turn.id, TurnEvaluation.target == "answer",
+                                         TurnEvaluation.status == "done",
                                          TurnEvaluation.value.is_not(None))
             .order_by(TurnEvaluation.id.desc()).limit(1))
         if ev is None:

@@ -178,3 +178,16 @@ def semconv_messages(messages: list[dict]) -> str:
                           "arguments": fn.get("arguments")})
         out.append({"role": m.get("role"), "parts": parts})
     return json.dumps(out, ensure_ascii=False)
+
+
+# add-human-handoff-ledger (design.md D7): the `handoff.human` span - types and references, never values.
+HANDOFF_SPAN_TOOL = "handoff.human"
+HANDOFF_ID = "handoff.id"
+HANDOFF_DESTINATION = "handoff.destination"
+HANDOFF_CHANNEL = "handoff.channel"
+HANDOFF_DECISION = "handoff.decision"
+HANDOFF_RELEASED_TYPES = "handoff.released_types"
+HANDOFF_WITHHELD_TYPES = "handoff.withheld_types"
+HANDOFF_DELIVERY = "handoff.delivery"
+HANDOFF_EXTERNAL_REF = "handoff.external_ref"
+HANDOFF_TRIGGER = "handoff.trigger"

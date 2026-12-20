@@ -339,7 +339,20 @@ class EvaluationWorker:
         agent = turn.agent
         context_turns = int((agent.eval_config or {}).get("context_turns", 4))
         prior = repo.list_prior_turns(session, turn, limit=context_turns)
-        call = build_judge_call(turn, prior, ev.rubric, context_turns=context_turns)
+        if ev.target == "handoff":  # add-human-handoff-ledger: the `handoff_v1` judge, on a redacted view
+            from app.core import handoff_eval
+
+            if ev.status != "running":
+                return  # already skipped by an earlier evaluator's task this tick
+            try:
+                call = handoff_eval.build_call(session, turn, prior, context_turns=context_turns)
+            except handoff_eval.Unjudgeable as exc:
+                log.warning("hand-off of turn %s not judged: %s", turn.id, exc)
+                repo.set_evaluation_status(session, ev.id, "skipped", skip_reason="pii_detection_failed")
+                session.commit()
+                return
+        else:
+            call = build_judge_call(turn, prior, ev.rubric, context_turns=context_turns)
         judge = client.bind(group, turn_id=turn.external_id, session_id=turn.session.external_id)
         score, metrics = await run_judge(judge, judge_model, call, think=think)
         score.detail["judge_metrics"] = metrics
@@ -386,6 +399,11 @@ class EvaluationWorker:
                 continue
             if repo.list_turn_judgements(session, eid):
                 ev = repo.rebuild_evaluation_aggregate(session, eid)
+                if ev.target == "handoff":
+                    # its own event, so a listener updating the turn's answer badge never takes this score
+                    self._pending_events.append((ev.turn.agent_id, "handoff_evaluation_finished",
+                                                 {"turn_id": ev.turn_id, "status": ev.status, "value": ev.value}))
+                    continue
                 self._pending_events.append(
                     (
                         ev.turn.agent_id,
@@ -393,6 +411,10 @@ class EvaluationWorker:
                         {"turn_id": ev.turn_id, "status": ev.status, "value": ev.value},
                     )
                 )
+                # add-human-handoff-ledger: the turn's hand-off is judged after its answer, in the same queue
+                from app.core import handoff_eval
+
+                handoff_eval.maybe_queue(session, ev)
             else:
                 repo.set_evaluation_status(session, eid, "pending")
 

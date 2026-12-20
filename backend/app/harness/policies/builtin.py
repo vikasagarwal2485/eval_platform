@@ -137,6 +137,43 @@ def _card_match(m: re.Match) -> bool:
     return 13 <= len(digits) <= 19 and luhn_ok(digits)
 
 
+_REGEX_STEPS: list[tuple[str, re.Pattern, Any]] = [
+    ("email", _EMAIL, lambda m: True),
+    ("card", _CARD, _card_match),
+    ("national_id", _NATIONAL_ID, lambda m: True),
+    ("ip", _IPV4, lambda m: True),
+    ("ip", _IPV6, lambda m: ":" in m.group(0) and any(c.isalpha() or c == ":" for c in m.group(0))),
+    ("phone", _PHONE, lambda m: len(re.sub(r"\D", "", m.group(0))) >= 7),
+]
+
+
+def pii_values(text: str, types: list[str]) -> dict[str, list[str]]:
+    """The values `find_pii` would redact, by type, found the same way and in the same order. For a caller that
+    holds the text in memory and must put a released value back - never stored."""
+    values: dict[str, list[str]] = {}
+    out = text
+    wanted = set(types)
+    for kind, rx, accept in _REGEX_STEPS:
+        if kind not in wanted:
+            continue
+
+        def repl(m: re.Match, kind=kind, accept=accept) -> str:
+            if not accept(m):
+                return m.group(0)
+            values.setdefault(kind, []).append(m.group(0))
+            return PLACEHOLDERS[kind]
+
+        out = rx.sub(repl, out)
+    if wanted & set(ENTITY_PII_TYPES):
+        from app.harness.policies import entities
+
+        taken = [m.span() for m in _PLACEHOLDER.finditer(out)]
+        for sp in entities.find(out, [k for k in ENTITY_PII_TYPES if k in wanted]):
+            if not any(s < sp.end and sp.start < e for s, e in taken):
+                values.setdefault(sp.kind, []).append(out[sp.start:sp.end])
+    return values
+
+
 def find_pii(text: str, types: list[str]) -> tuple[str, dict[str, int]]:
     """Returns (redacted text, {type: count}). Order matters: emails first (they can contain digits), then the
     digit-heavy types from most to least specific, so a card number is never mistaken for a phone number. Names and
@@ -146,15 +183,7 @@ def find_pii(text: str, types: list[str]) -> tuple[str, dict[str, int]]:
     counts: dict[str, int] = {}
     out = text
     wanted = set(types)
-    steps: list[tuple[str, re.Pattern, Any]] = [
-        ("email", _EMAIL, lambda m: True),
-        ("card", _CARD, _card_match),
-        ("national_id", _NATIONAL_ID, lambda m: True),
-        ("ip", _IPV4, lambda m: True),
-        ("ip", _IPV6, lambda m: ":" in m.group(0) and any(c.isalpha() or c == ":" for c in m.group(0))),
-        ("phone", _PHONE, lambda m: len(re.sub(r"\D", "", m.group(0))) >= 7),
-    ]
-    for kind, rx, accept in steps:
+    for kind, rx, accept in _REGEX_STEPS:
         if kind not in wanted:
             continue
         out, n = _sub_counting(rx, out, PLACEHOLDERS[kind], accept)

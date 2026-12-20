@@ -260,8 +260,8 @@ async def _act(ctx: RunContext, decision: dict, meta: dict) -> str:
     # router's trace shows the target's own model and tool calls, and the span lasts as long as the hand-off.
     target = ctx.handoff_targets[kind]
     span = ctx.recorder.start_tool(
-        name=f"handoff_to_{kind}_agent", tool_type=T.TOOL_TYPE_EXTENSION, transfer_target=target,
-        description=f"Hands the request to the hosted {kind} agent, which answers it as its own governed turn",
+        name=f"handoff_to_{target}", tool_type=T.TOOL_TYPE_EXTENSION, transfer_target=target,
+        description=f"Hands the request to {target} (a {kind} agent), which answers it as its own governed turn",
         args={"kind": kind, **{k: decision.get(k) for k in ("intent", "domain", "band", "difficulty")}})
     try:
         result = await ctx.handoff(kind, signal=ctx.route_signal, trace_parent=span.context)

@@ -18,6 +18,7 @@ import { Banner, ErrorBox, Spinner } from '../ui';
 import { SpecIssueList } from './HostedAgentForm';
 import RevisionDiff from './RevisionDiff';
 import { TierTable } from './Tiering';
+import { EscalationBlock, type EscalationSpec } from '../agents/Escalation';
 
 const STATUS_BADGE: Record<string, string> = {
   active: 'good',
@@ -251,6 +252,12 @@ export default function HarnessPanel({ agentId }: { agentId: number }) {
           </button>
         </div>
         <TierTable spec={active?.spec} />
+        {active?.spec && (
+          <EscalationBlock
+            escalation={(active.spec as { escalation?: EscalationSpec | null }).escalation}
+            runtime="hosted"
+          />
+        )}
         {active?.spec_yaml ? (
           <pre className="output" aria-label="Active spec YAML">
             {active.spec_yaml}
