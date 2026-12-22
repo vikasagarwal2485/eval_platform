@@ -447,3 +447,53 @@ def test_a_turns_control_lists_its_decisions_usage_and_run(settings, file_sessio
     assert test["traffic"] == "test" and test["test_run_id"] == run_id.get("run_id")
     assert test["decision_counts"] == {"allow": 1} and test["decisions"][0]["test_grant"] == "valid"
     assert missing.status_code == 404
+
+
+def test_an_external_router_run_reads_like_a_hosted_one(settings, file_session_factory, monkeypatch):
+    """The Runs tab shows hosted and external runs the same way: the list row names the agent's own turns and where it
+    routed; the detail carries the router's routing record (from its `route` decision)."""
+    from app.core.playground_spawn import SpawnResult
+    from app.models import ControlDecision, utcnow
+
+    record = {"decision": {"action": "handoff", "intent": "reasoning", "routed_kind": "reasoning",
+                           "target_agent": "discovery-agent"},
+              "signal": {"intent": {"value": "reasoning", "confidence": 0.99}},
+              "catalog": {"name": "tasks", "version": 5, "hash": "h"}}
+    with new_client(settings, file_session_factory, FakeOllama()) as c:
+        router, child = _router_with_child(c, file_session_factory)
+
+        def behaviour(agent, env, task):
+            _decide(file_session_factory, child["id"], "discovery-agent__default", "child-2", "2+2?",
+                    env["EVAL_REASONING_AGENT_TEST_GRANT"])
+            _ingest(file_session_factory, child["id"], "child-2", grant=env["EVAL_REASONING_AGENT_TEST_GRANT"])
+            _ingest(file_session_factory, agent.id, "router-2", grant=env["EVAL_TEST_GRANT"])
+            with file_session_factory() as s:
+                s.add(ControlDecision(agent_id=agent.id, runtime="external", kind="route", decision="allow",
+                                      turn_external_id="router-2", group="catalog:tasks@v5", mode="enforce",
+                                      reason="handoff -> reasoning", reasons={}, policies=[record], ts=utcnow()))
+                s.commit()
+            return SpawnResult("ok", returncode=0)
+
+        _fake_spawn(monkeypatch, file_session_factory, behaviour)
+        body = c.post(f"/api/agents/{router['id']}/test-runs", json={"input": "2+2?"}).json()
+        run = c.get(f"/api/agents/{router['id']}/test-runs/{body['run_id']}").json()
+        (row,) = c.get(f"/api/agents/{router['id']}/test-runs").json()
+        # the agent it routed to lists the run too, as its part: its own turn, and where it came from
+        (child_row,) = c.get(f"/api/agents/{child['id']}/test-runs").json()
+        child_detail = c.get(f"/api/agents/{child['id']}/test-runs/{body['run_id']}").json()
+
+    routed = next(t for t in run["turns"] if t["role"] == "handoff")
+    assert child_row["id"] == body["run_id"] and child_row["turn_ids"] == [routed["turn_id"]]
+    assert child_row["routed_from"]["agent_name"] == "classifier-router-agent" and child_row["routed_to"] == []
+    assert child_row["usage"]["llm_calls"] == 1 and child_row["turns"] == 1
+    # its detail is its part: its own turn only, never the router's, and no router routing record
+    assert child_detail["routed_from"]["id"] == body["run_id"]
+    assert [(t["turn_id"], t["role"]) for t in child_detail["turns"]] == [(routed["turn_id"], "own")]
+    assert child_detail["routing_signal"] is None and child_detail["input"] == routed["input"]
+    assert row["routed_from"] is None and run["routed_from"] is None
+
+    own = next(t for t in run["turns"] if t["role"] == "own")
+    assert row["turn_ids"] == [own["turn_id"]] and row["routed_to"] == ["discovery-agent"]
+    assert row["handoffs_to_person"] == [] and run["handoffs_to_person"] == []
+    assert run["routing_signal"]["decision"]["intent"] == "reasoning"
+    assert run["routing_signal"]["catalog"]["name"] == "tasks"

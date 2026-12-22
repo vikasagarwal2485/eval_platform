@@ -105,7 +105,7 @@ describe('external Runs tab', () => {
       [`GET /agents/18/test-runs/${RUN.id}`]: DETAIL,
     });
     renderApp(<ExternalRunLedger agentId={18} />);
-    const table = await screen.findByRole('table', { name: 'Test runs' });
+    const table = await screen.findByRole('table', { name: 'Runs' });
     expect(within(table).getByText('staged · 2')).toBeInTheDocument();
     expect(within(table).getByText(/3 model, 2 tool calls, 1200/)).toBeInTheDocument();
     expect(within(table).getByText('redact 3')).toHaveClass('badge', 'warn');
@@ -114,12 +114,22 @@ describe('external Runs tab', () => {
     const detail = await screen.findByRole('region', { name: 'Run detail' });
     expect(within(detail).getByText('Be brief.')).toBeInTheDocument();
     expect(within(detail).getByText('terse')).toBeInTheDocument();
-    const own = within(detail).getByRole('region', { name: 'Test turn own-1' });
+    const own = within(detail).getByRole('region', { name: 'Turn 271' });
     expect(within(own).getByText('grant valid')).toBeInTheDocument();
-    const child = within(detail).getByRole('region', { name: 'Test turn child-1' });
+    expect(within(own).getByRole('link', { name: 'Turn #271' })).toHaveAttribute(
+      'href',
+      '/agents/18?tab=conversations&turn=271',
+    );
+    // the turn of the agent it routed to: labelled, linked to that agent and to its own turn
+    const child = within(detail).getByRole('region', { name: 'Turn 300' });
+    expect(child).toHaveTextContent('routed to discovery-agent');
     expect(within(child).getByRole('link', { name: 'discovery-agent' })).toHaveAttribute(
       'href',
-      '/agents/4?tab=conversations',
+      '/agents/4',
+    );
+    expect(within(child).getByRole('link', { name: 'Turn #300' })).toHaveAttribute(
+      'href',
+      '/agents/4?tab=conversations&turn=300',
     );
     await userEvent.setup().selectOptions(screen.getByLabelText('Status'), 'error');
     await waitFor(() =>
@@ -127,6 +137,36 @@ describe('external Runs tab', () => {
         true,
       ),
     );
+  });
+
+  it('lists a run another agent started that routed here, with its turn and where it came from', async () => {
+    const from = { agent_id: 18, agent_name: 'support-agent', id: RUN.id, status: 'ok' };
+    mockApi({
+      'GET /agents/4/test-runs': [{ ...RUN, turn_ids: [300], routed_from: from }],
+      // the API sends this agent's part only: its own turn, never the router's
+      [`GET /agents/4/test-runs/${RUN.id}`]: {
+        ...DETAIL,
+        routed_from: from,
+        turns: [DETAIL.turns[1]].map((t) => ({ ...t, role: 'own' })),
+      },
+    });
+    renderApp(<ExternalRunLedger agentId={4} />);
+    const table = await screen.findByRole('table', { name: 'Runs' });
+    expect(within(table).getByRole('link', { name: '#300' })).toHaveAttribute(
+      'href',
+      '/agents/4?tab=conversations&turn=300',
+    );
+    await userEvent.setup().click(within(table).getByRole('button', { name: 'run0000a (routed)' }));
+    const detail = await screen.findByRole('region', { name: 'Run detail' });
+    const routing = within(detail).getByRole('table', { name: 'Routing' });
+    expect(within(routing).getByText('Routed from')).toBeInTheDocument();
+    expect(
+      within(routing).getByRole('link', { name: /support-agent run run0000a/ }),
+    ).toHaveAttribute('href', `/agents/18?tab=runs&run=${RUN.id}`);
+    const own = within(detail).getByRole('region', { name: 'Turn 300' });
+    expect(own).not.toHaveTextContent('routed to');
+    expect(within(detail).queryByRole('region', { name: 'Turn 271' })).not.toBeInTheDocument();
+    expect(within(detail).getByText('Turns (1)')).toBeInTheDocument();
   });
 
   it('marks a live run and its turn as live traffic', async () => {
@@ -140,11 +180,11 @@ describe('external Runs tab', () => {
       },
     });
     renderApp(<ExternalRunLedger agentId={18} initialRunId={RUN.id} />);
-    const table = await screen.findByRole('table', { name: 'Test runs' });
+    const table = await screen.findByRole('table', { name: 'Runs' });
     expect(within(table).getByText('live')).toHaveClass('badge', 'good');
     const detail = await screen.findByRole('region', { name: 'Run detail' });
     expect(within(detail).getAllByText('live traffic')).toHaveLength(2); // the run and its turn
-    const card = within(detail).getByRole('region', { name: 'Test turn own-1' });
+    const card = within(detail).getByRole('region', { name: 'Turn 271' });
     expect(within(card).getByText('live traffic')).toHaveClass('badge', 'good');
     expect(within(card).queryByText('test traffic')).not.toBeInTheDocument();
   });
@@ -162,7 +202,7 @@ describe('external Runs tab', () => {
     });
     renderApp(<ExternalRunLedger agentId={18} initialRunId={RUN.id} />);
     expect(await screen.findByLabelText('Process stderr')).toHaveTextContent('Traceback: boom');
-    expect(screen.getByText('The script reported no turn.')).toBeInTheDocument();
+    expect(screen.getByText('This run recorded no turn.')).toBeInTheDocument();
   });
 
   it('opens a run from a ?tab=runs&run= link on an external agent', async () => {

@@ -349,6 +349,14 @@ async def test_a_routed_hand_off_shows_on_the_routers_runs_and_turns(session, se
     (brief,) = row["handoffs_to_person"]
     assert {k: brief[k] for k in expected} == expected
     assert detail["handoffs"] == [] and [b["id"] for b in detail["handoffs_to_person"]] == [h.id]
+    # the run's turns, shaped as an external run's: the router's own, then the target's, each with its spans
+    own, routed = detail["turns"]
+    assert (own["role"], own["turn_id"], own["agent_id"], own["run_id"]) == (
+        "own", result.turn_id, agent.id, result.run_id)
+    assert (routed["role"], routed["turn_id"], routed["run_id"]) == ("handoff", target_turn.id, h.run_id)
+    assert routed["agent_name"] == target_name and routed["spans"] and "decisions" in routed
+    assert any(s["name"] == "handoff_to_chat-target" for s in own["spans"])
+    assert isinstance(row["decision_counts"], dict)
     assert [b["id"] for b in turns[result.turn_id]["handoffs_to_person"]] == [h.id]
     assert reply_id not in turns  # the reply is the target's turn, never a copy in the router's conversation
     assert target_turns[reply_id]["author"] == "person"

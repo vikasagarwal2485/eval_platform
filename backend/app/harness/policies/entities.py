@@ -87,7 +87,8 @@ def warm() -> bool:
         try:
             import spacy
 
-            _nlp = spacy.load(name, exclude=["tagger", "parser", "lemmatizer", "attribute_ruler", "senter"])
+            # the tagger stays: it tells a prompt's label ("Problem:") from a speaker's name ("Priya:")
+            _nlp = spacy.load(name, exclude=["parser", "lemmatizer", "attribute_ruler", "senter"])
             _error = None
             log.info("pii entity detection ready (%s)", name)
             return True
@@ -113,8 +114,25 @@ def reset() -> None:
         _nlp, _error = None, None
 
 
+# a word opening a line and followed by a colon - a heading or field label ("Problem:", "- Context:", "## Plan:")
+_LABEL_BEFORE = re.compile(r"(?:^|\n)[ \t]*(?:[-*>#]+[ \t]*|\d+[.)][ \t]*)?$")
+_LABEL_AFTER = re.compile(r"[ \t]*:")
+_COMMON_NOUN_TAGS = frozenset({"NN", "NNS"})
+
+
+def _is_label_noun(text: str, ent) -> bool:
+    """A single word the model calls a person only because it opens a line as a label - "Problem: ...", the way a
+    transcript's speaker opens one ("John: ...") - and that the tagger reads as a common noun, not a proper one.
+    A prompt's field labels (Problem, Story, Context) are template text, never a person; a speaker's name is tagged
+    a proper noun (John, Priya) and stays one."""
+    if len(ent) != 1 or ent[0].tag_ not in _COMMON_NOUN_TAGS:
+        return False
+    return bool(_LABEL_BEFORE.search(text, 0, ent.start_char) and _LABEL_AFTER.match(text, ent.end_char))
+
+
 def _entities(text: str) -> list[tuple[int, int, str]]:
-    """The model's entities over `text`, chunked with overlap so a long text is fully covered."""
+    """The model's entities over `text`, chunked with overlap so a long text is fully covered. A label the model
+    takes for a person (`_is_label_noun`) is not one."""
     if _nlp is None and not warm():
         raise DetectionFailed(_error or "entity model unavailable")
     out: set[tuple[int, int, str]] = set()
@@ -122,6 +140,8 @@ def _entities(text: str) -> list[tuple[int, int, str]]:
     while True:
         piece = text[start:start + CHUNK]
         for ent in _nlp(piece).ents:
+            if ent.label_ == "PERSON" and _is_label_noun(piece, ent):
+                continue
             out.add((start + ent.start_char, start + ent.end_char, ent.label_))
         if start + CHUNK >= len(text):
             break

@@ -254,12 +254,15 @@ function TraceDetail({ summary }: { summary: TraceSummary }) {
 export default function TraceView({
   traceId,
   defaultOpen = false,
+  defaultExpanded = false,
 }: {
   traceId: string | null;
   defaultOpen?: boolean;
+  /** open the span waterfall straight away (the Runs tab's turn cards), not only the search row */
+  defaultExpanded?: boolean;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
-  const [expanded, setExpanded] = useState(false);
+  const [open, setOpen] = useState(defaultOpen || defaultExpanded);
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const { data, error, isLoading } = useTrace(traceId, open);
   const summary = useMemo(
     () => (traceId && data ? summarizeTrace(traceId, data) : null),
@@ -269,7 +272,7 @@ export default function TraceView({
   return (
     <details
       className="small mt-sm trace"
-      open={defaultOpen || undefined}
+      open={defaultOpen || defaultExpanded || undefined}
       onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
     >
       <summary>Trace</summary>

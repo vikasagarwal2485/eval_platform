@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app import repo
@@ -602,8 +602,8 @@ async def create_test_run(agent_id: int, body: TestRunIn, request: Request, acto
 
 
 @router.get("/{agent_id}/test-runs")
-def list_test_runs(agent_id: int, response: Response, status: str | None = None, limit: int = 50, offset: int = 0,
-                   session: Session = Depends(get_session)):
+def list_test_runs(agent_id: int, response: Response, status: str | None = None, traffic: str | None = None,
+                   limit: int = 50, offset: int = 0, session: Session = Depends(get_session)):
     """add-external-test-run-ledger (D4, D6): an external agent's Test console runs, newest first, each with a summary
     over its turns (model and tool calls, tokens, decision counts by outcome)."""
     from app.core import test_runs
@@ -611,27 +611,46 @@ def list_test_runs(agent_id: int, response: Response, status: str | None = None,
 
     repo.get_agent(session, agent_id)
     limit = max(1, min(limit, 100))
-    q = select(ExternalTestRun).where(ExternalTestRun.agent_id == agent_id)
+    # its own runs, and runs another agent started that routed to it - as a hosted agent's ledger lists the runs
+    # routed to it
+    routed_in = _routed_in_runs(agent_id)
+    q = select(ExternalTestRun).where(or_(ExternalTestRun.agent_id == agent_id, ExternalTestRun.id.in_(routed_in)))
     if status:
         q = q.where(ExternalTestRun.status == status)
+    if traffic:
+        q = q.where(ExternalTestRun.traffic == traffic)
     total = session.scalar(select(func.count()).select_from(q.subquery()))
     rows = list(session.scalars(q.order_by(ExternalTestRun.started_at.desc(), ExternalTestRun.id)
                                 .limit(limit).offset(max(0, offset))))
     response.headers["X-Total-Count"] = str(total or 0)
-    return test_runs.summaries(session, rows)
+    return test_runs.summaries(session, rows, viewer=agent_id)
+
+
+def _routed_in_runs(agent_id: int):
+    """The ids of the Test console runs another agent started in which this agent answered a turn: a router grants
+    every target it might route to, so a grant alone does not mean the run came here - a turn under it does."""
+    from app.models import AgentTurn, ControlTestGrant
+
+    return (select(ControlTestGrant.test_run_id)
+            .join(AgentTurn, AgentTurn.test_grant_id == ControlTestGrant.id)
+            .where(ControlTestGrant.agent_id == agent_id, AgentTurn.agent_id == agent_id,
+                   ControlTestGrant.test_run_id.is_not(None)))
 
 
 @router.get("/{agent_id}/test-runs/{run_id}")
 def get_test_run(agent_id: int, run_id: str, session: Session = Depends(get_session)):
     """One Test console run with each of its turns - the agent's own and its hand-off children's."""
     from app.core import test_runs
-    from app.models import ExternalTestRun
+    from app.models import ControlTestGrant, ExternalTestRun
 
     repo.get_agent(session, agent_id)
     run = session.get(ExternalTestRun, run_id)
-    if run is None or run.agent_id != agent_id:
+    routed_here = run is not None and run.agent_id != agent_id and session.scalar(
+        _routed_in_runs(agent_id).where(ControlTestGrant.test_run_id == run.id).limit(1)) is not None
+    if run is None or (run.agent_id != agent_id and not routed_here):
         return _err(404, "not_found", f"test run '{run_id}' not found for agent {agent_id}")
-    return test_runs.detail(session, run)
+    return {**test_runs.detail(session, run, viewer=agent_id),
+            "routed_from": test_runs.routed_from(session, run, agent_id)}
 
 
 @router.post("/{agent_id}/playground/spawn")

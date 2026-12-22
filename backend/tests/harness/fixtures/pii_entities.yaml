@@ -281,6 +281,22 @@ cases:
     must_not_match: true
   - text: "Step 4 park the car in level 2"
     must_not_match: true
+  # ---------------------------------------------------------------- an agent's prompt template: field labels opening
+  # a line are text, never a person (the small model reads "Problem:" as a speaker) - a speaker's name stays one
+  - text: "Classify the following problem by domain. Do not solve it.\n\nProblem: A sequence starts 2, 6, 18, 54. What is the 7th term?"
+    must_not_match: true
+  - text: "Break the following problem into a short numbered plan. Do not solve it yet.\n\nProblem: What is 2 + 2?"
+    must_not_match: true
+  - text: "Read this.\n\nStory: a fox jumped over the fence.\n\nQuestion: what did the fox do?"
+    must_not_match: true
+  - text: "- Context: the order shipped late\n- Task: write a short apology"
+    must_not_match: true
+  - text: "John: my card was charged twice and nobody answers"
+    person: [John]
+  - text: "Agent: how can I help?\nRiya Sharma: please cancel my plan"
+    person: [Riya Sharma]
+  - text: "Do not solve it.\n\nStory: John went home after work."
+    person: [John]
 
 # ---------------------------------------------------------------- held out: written after the rules were tuned on
 # the cases above, and scored separately so the reported figures are not only the tuning set's.

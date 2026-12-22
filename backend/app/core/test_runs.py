@@ -224,48 +224,89 @@ def _run_out(run: ExternalTestRun) -> dict:
     }
 
 
-def summaries(session: Session, runs: list[ExternalTestRun]) -> list[dict]:
+def routed_from(session: Session, run: ExternalTestRun, viewer: int | None) -> dict | None:
+    """For a run another agent started that routed to `viewer`: that agent and its run, else None."""
+    if viewer is None or viewer == run.agent_id:
+        return None
+    return {"agent_id": run.agent_id, "agent_name": session.scalar(select(Agent.name).where(Agent.id == run.agent_id)),
+            "id": run.id, "status": run.status}
+
+
+def summaries(session: Session, runs: list[ExternalTestRun], viewer: int | None = None) -> list[dict]:
     """List entries: the run plus a summary over its turns - turn count, model and tool calls, tokens, and decision
-    counts by outcome (D4)."""
+    counts by outcome (D4). Seen from `viewer`, an agent another agent's run routed to, the row is that agent's part
+    of the run: its turns and what it routed on, as a hosted child run's row is."""
     by_run = turns_of(session, [r.id for r in runs])
     keys = [k for ts in by_run.values() for k in _keys(ts)]
     usage, decisions = _usage(session, keys), _decision_counts(session, keys)
+    from app.core.run_view import external_handoffs
+
+    names = dict(session.execute(select(Agent.id, Agent.name).where(
+        Agent.id.in_({t.agent_id for ts in by_run.values() for t in ts} or {0}))).all())
     out = []
     for run in runs:
         totals = {"llm_calls": 0, "tool_calls": 0, "tokens": 0}
         counts: dict[str, int] = defaultdict(int)
+        me = run.agent_id if viewer is None else viewer
         turns = by_run.get(run.id, [])
+        if me != run.agent_id:  # routed here: only the part below the agent that started it
+            turns = [t for t in turns if t.agent_id != run.agent_id]
         for key in _keys(turns):
             for k, v in usage.get(key, {}).items():
                 totals[k] += v
             for d, n in decisions.get(key, {}).items():
                 counts[d] += n
         out.append({**_run_out(run), "has_stderr": bool(run.stderr), "turns": len(turns),
-                    "usage": totals, "decisions": dict(counts)})
+                    "usage": totals, "decisions": dict(counts),
+                    # as a hosted run's row: the agent's own turns, where it routed, and hand-offs to a person
+                    "turn_ids": [t.id for t in turns if t.agent_id == me],
+                    "routed_to": list(dict.fromkeys(names.get(t.agent_id) or f"agent {t.agent_id}"
+                                                    for t in turns if t.agent_id != me)),
+                    "routed_from": routed_from(session, run, me),
+                    "handoffs_to_person": external_handoffs(session, [
+                        {"agent_id": t.agent_id, "external_id": t.external_id} for t in turns])})
     return out
 
 
-def detail(session: Session, run: ExternalTestRun) -> dict:
+def detail(session: Session, run: ExternalTestRun, viewer: int | None = None) -> dict:
     """One run with each of its turns: the agent, `own` or `handoff`, status, answer, output findings, decisions (with
-    revision and grant result), usage and trace id."""
+    revision and grant result), usage and trace id.
+
+    Seen from `viewer`, an agent another agent's run routed to, it is that agent's part of the run, as a hosted child
+    run is: its own turns and those it routed on, never the turns of the agent that started the run (nor that agent's
+    routing, process stderr or Test console overrides); its input is what it was asked."""
+    me = run.agent_id if viewer is None else viewer
     turns = turns_of(session, [run.id]).get(run.id, [])
+    if me != run.agent_id:
+        turns = [t for t in turns if t.agent_id != run.agent_id]
     keys = _keys(turns)
     usage = _usage(session, keys)
     names = dict(session.execute(select(Agent.id, Agent.name).where(Agent.id.in_({t.agent_id for t in turns}
                                                                                   or {run.agent_id}))).all())
     decisions = _decisions(session, keys)
-    return {
-        **_run_out(run), "stderr": run.stderr,
-        "turns": [{
+    from app.core.run_view import external_handoffs, route_record
+
+    own = [t for t in turns if t.agent_id == me]
+    routing = next((r for r in (route_record(decisions.get((t.agent_id, t.external_id), [])) for t in own) if r),
+                   None)
+    entries = [{
             "turn_id": t.id, "external_id": t.external_id, "agent_id": t.agent_id,
-            "agent_name": names.get(t.agent_id), "role": "own" if t.agent_id == run.agent_id else "handoff",
+            "agent_name": names.get(t.agent_id), "role": "own" if t.agent_id == me else "handoff",
             "status": t.status, "input": t.input, "output": t.output, "error": t.error,
             "traffic": t.traffic, "governance_revision": t.governance_revision,
             "governance_detail": t.governance_detail, "trace_id": t.trace_id,
             "usage": usage.get((t.agent_id, t.external_id), {"llm_calls": 0, "tool_calls": 0, "tokens": 0}),
             "decisions": decisions.get((t.agent_id, t.external_id), []),
-        } for t in turns],
+        } for t in turns]
+    out = {
+        **_run_out(run), "stderr": run.stderr, "turns": entries,
+        # as a hosted run's detail: how the router routed it (its `route` decision) and hand-offs to a person
+        "routing_signal": routing,
+        "handoffs_to_person": external_handoffs(session, entries),
     }
+    if me != run.agent_id:  # the router's own process and overrides are not this agent's
+        out.update(stderr=None, system_prompt=None, skills=[], input=own[0].input if own else out["input"])
+    return out
 
 
 def own_turn_ids(session: Session, run_id: str, agent_id: int) -> list[int]:

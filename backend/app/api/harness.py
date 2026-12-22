@@ -174,6 +174,11 @@ def _run_out(session: Session, run: HarnessRun, *, detail: bool = False) -> dict
 
         out["handoffs_to_person"] = list(handoff_briefs(
             session, handoffs_by_run(session, [run.id]).get(run.id, [])).values())
+        # the turns of the run - its own and those of the runs it routed to - shaped as an external run's turns, so
+        # the Runs tab shows one card per turn for both runtimes
+        from app.core.run_view import hosted_turns
+
+        out["turns"] = hosted_turns(session, run)
         if run.parent_run_id:
             parent = session.get(HarnessRun, run.parent_run_id)
             out["parent"] = (
@@ -442,8 +447,12 @@ def list_runs(agent_id: int, response: Response, traffic: str | None = None, sta
             routed.setdefault(parent, []).append(names.get(child_agent) or f"agent {child_agent}")
     by_run = handoffs_by_run(session, [r.id for r in runs])
     briefs = handoff_briefs(session, [h for hs in by_run.values() for h in hs])
+    from app.core.run_view import hosted_decision_counts
+
+    counts = hosted_decision_counts(session, runs)
     return [{**_run_out(session, r), "turn_id": turn_ids.get(r.turn_external_id), "routed_to": routed.get(r.id, []),
-             "handoffs_to_person": [briefs[h.id] for h in by_run.get(r.id, [])]} for r in runs]
+             "handoffs_to_person": [briefs[h.id] for h in by_run.get(r.id, [])],
+             "decision_counts": counts.get(r.id, {})} for r in runs]
 
 
 @router.get("/agents/{agent_id}/runs/{run_id}")

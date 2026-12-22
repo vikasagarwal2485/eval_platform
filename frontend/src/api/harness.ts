@@ -183,6 +183,8 @@ export interface HarnessRun {
   routed_to?: string[];
   /** hand-offs to a person raised by this run or by a run it routed to */
   handoffs_to_person?: HandoffBrief[];
+  /** run lists: decision counts by outcome over the run and the runs it routed to (control plane and policies) */
+  decision_counts?: Record<string, number>;
 }
 
 export interface HarnessRunDetail extends HarnessRun {
@@ -198,6 +200,17 @@ export interface HarnessRunDetail extends HarnessRun {
   turn_id: number | null;
   children: RunLink[];
   parent?: RunLink | null;
+  /** the run's turns - its own and those of the runs it routed to - shaped as an external run's turns */
+  turns?: RunTurn[];
+}
+
+/** One turn of a run, hosted or external: the agent's own (`own`) or one it routed to (`handoff`). A hosted turn adds
+ * its run id, the spans the runtime recorded (messages as sent) and its policy decisions. */
+export interface RunTurn extends ExternalTestRunTurn {
+  turn_id: number;
+  run_id?: string | null;
+  spans?: RunSpan[];
+  policy_decisions?: PolicyDecision[];
 }
 
 export interface Connector {
@@ -477,11 +490,16 @@ export const useGate = (id: number, n: number | null, poll: boolean) =>
     refetchInterval: poll ? 1000 : false,
   });
 
-export const useRuns = (id: number, traffic: string) =>
+export const useRuns = (id: number, traffic: string, status = '') =>
   useQuery({
-    queryKey: hkeys.runs(id, traffic),
-    queryFn: () =>
-      api.get<HarnessRun[]>(`/harness/agents/${id}/runs${traffic ? `?traffic=${traffic}` : ''}`),
+    queryKey: [...hkeys.runs(id, traffic), status] as const,
+    queryFn: () => {
+      const q = new URLSearchParams();
+      if (traffic) q.set('traffic', traffic);
+      if (status) q.set('status', status);
+      const qs = q.toString();
+      return api.get<HarnessRun[]>(`/harness/agents/${id}/runs${qs ? `?${qs}` : ''}`);
+    },
   });
 
 export const useRun = (id: number, runId: string | null) =>
@@ -1405,6 +1423,12 @@ export interface ExternalTestRun {
   usage: TestRunUsage;
   /** control-plane decision counts by outcome (allow, redact, deny, …) */
   decisions: Record<string, number>;
+  /** the agent's own turns, the agents it routed to, and hand-offs to a person - as a hosted run's row */
+  turn_ids?: number[];
+  routed_to?: string[];
+  handoffs_to_person?: HandoffBrief[];
+  /** a run another agent started that routed to this one: that agent and its run (this row is this agent's part) */
+  routed_from?: { agent_id: number; agent_name: string | null; id: string; status: string } | null;
 }
 
 /** One turn of a run: the agent's own, or a router's hand-off child's. */
@@ -1432,14 +1456,19 @@ export interface ExternalTestRunDetail extends Omit<
 > {
   stderr: string | null;
   turns: ExternalTestRunTurn[];
+  /** how the router routed the run (its `route` decision), as a hosted run's `routing_signal` */
+  routing_signal?: RoutingRecord | null;
+  handoffs_to_person?: HandoffBrief[];
 }
 
-export const useExternalTestRuns = (agentId: number, status?: string) =>
+export const useExternalTestRuns = (agentId: number, status?: string, traffic?: string) =>
   useQuery({
-    queryKey: ['external-test-runs', agentId, status ?? ''] as const,
+    queryKey: ['external-test-runs', agentId, status ?? '', traffic ?? ''] as const,
     queryFn: () =>
       api.get<ExternalTestRun[]>(
-        `/agents/${agentId}/test-runs?limit=50${status ? `&status=${encodeURIComponent(status)}` : ''}`,
+        `/agents/${agentId}/test-runs?limit=50${status ? `&status=${encodeURIComponent(status)}` : ''}${
+          traffic ? `&traffic=${encodeURIComponent(traffic)}` : ''
+        }`,
       ),
   });
 
